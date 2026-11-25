@@ -1,0 +1,103 @@
+/* Layout: full-bleed 3D coast; readouts top-left, settings top-right,
+   tide timeline docked along the bottom like a tide table strip. */
+:root {
+  --bg: #0b1218;
+  --panel: rgba(12, 20, 27, 0.84);
+  --panel-solid: #111c24;
+  --line: rgba(170, 200, 210, 0.16);
+  --ink: #e4edef;
+  --ink-2: #93a8af;
+  --sea: #4fb4be;
+  --swash: rgba(232, 246, 248, 0.16);
+  --sand: #e3a35a;
+  --cut: #6c7d95;
+  --accent: #f4c34f; /* navigation-buoy yellow: the playhead */
+  --alert: #ef7a55;
+  --good: #7fcf9a;
+  --font-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-display: 'IBM Plex Sans Condensed', 'Arial Narrow', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 14px/1.45 var(--font-sans); overflow: hidden; }
+#scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+#scene:active { cursor: grabbing; }
+
+.hud, .settings, .timeline, .probe {
+  position: fixed;
+  background: var(--panel);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.hud { top: calc(12px + env(safe-area-inset-top, 0px)); left: 12px; width: min(330px, calc(100vw - 24px)); padding: 12px 14px; display: grid; gap: 10px; }
+.brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+h1 { margin: 0; font: 700 22px/1 var(--font-display); letter-spacing: 0.02em; text-transform: uppercase; }
+.place { color: var(--ink-2); }
+.badge { font: 500 10px/1 var(--font-mono); letter-spacing: 0.1em; padding: 3px 6px; border-radius: 4px; background: var(--alert); color: #1a0e08; }
+.readouts { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.readouts div { min-width: 0; }
+.readouts dt { font: 500 10px/1 var(--font-mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink-2); margin-bottom: 4px; }
+.readouts dd { margin: 0; font: 500 19px/1.15 var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.readouts dd.sub { font: 400 11px/1.3 var(--font-sans); color: var(--ink-2); white-space: normal; margin-top: 2px; }
+.status { margin: 0; font-size: 13px; padding-left: 9px; border-left: 3px solid var(--sea); }
+.status[data-tone="low"] { border-color: var(--sand); }
+.status[data-tone="high"] { border-color: var(--alert); }
+.legend { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; font-size: 11.5px; color: var(--ink-2); }
+.legend li { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sw { width: 12px; height: 12px; border-radius: 3px; flex: none; border: 1px solid var(--line); }
+.sw.water { background: #1d6e86; }
+.sw.swash { background: #e8f3f5; }
+.sw.tidal { background: repeating-linear-gradient(45deg, var(--sand) 0 3px, rgba(227, 163, 90, 0.45) 3px 6px); }
+.sw.cut { background: var(--cut); }
+
+.settings { top: calc(12px + env(safe-area-inset-top, 0px)); right: 12px; width: min(260px, calc(100vw - 24px)); }
+.settings summary { cursor: pointer; padding: 10px 14px; font-weight: 600; list-style: none; }
+.settings summary::-webkit-details-marker { display: none; }
+.settings summary::after { content: '+'; float: right; color: var(--ink-2); font-family: var(--font-mono); }
+.settings[open] summary::after { content: '−'; }
+.settings-body { padding: 0 14px 14px; display: grid; gap: 6px; }
+.check { display: flex; gap: 8px; align-items: center; }
+.range { display: flex; justify-content: space-between; margin-top: 6px; font-size: 13px; }
+.range span { font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+input[type="range"] { width: 100%; accent-color: var(--sea); }
+input[type="checkbox"] { accent-color: var(--sea); }
+.fine { margin: 6px 0 0; font-size: 11px; color: var(--ink-2); }
+
+button, select {
+  font: 500 13px var(--font-sans); color: var(--ink); background: var(--panel-solid);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer;
+}
+button:hover, select:hover { border-color: var(--ink-2); }
+button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.timeline { left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); padding: 10px 12px 6px; display: grid; gap: 4px; }
+.timebar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.when { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+#when { font: 700 20px/1 var(--font-display); letter-spacing: 0.02em; text-transform: uppercase; }
+.rel { color: var(--ink-2); font-size: 12px; }
+.buttons { display: flex; gap: 6px; }
+#chart { width: 100%; height: 132px; display: block; cursor: ew-resize; touch-action: none; border-radius: 6px; }
+
+.probe { width: 250px; padding: 10px 12px; display: grid; gap: 4px; pointer-events: auto; }
+.probe .close { position: absolute; top: 4px; right: 4px; padding: 0 8px; border: 0; background: transparent; font-size: 18px; color: var(--ink-2); }
+.probe-elev { font: 500 16px var(--font-mono); font-variant-numeric: tabular-nums; }
+.probe-state { font-weight: 600; }
+.probe-spans { font-size: 12.5px; color: var(--ink-2); }
+
+.overlay { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); transition: opacity 400ms; z-index: 5; }
+.overlay p { max-width: 46ch; text-align: center; color: var(--ink-2); padding: 0 16px; }
+.overlay.done { opacity: 0; pointer-events: none; }
+
+@media (max-width: 720px) {
+  .legend { display: none; }
+  .hud { padding: 10px 12px; width: calc(100vw - 24px); }
+  .settings { top: auto; bottom: calc(232px + env(safe-area-inset-bottom, 0px)); }
+  #chart { height: 110px; }
+}
+@media (prefers-reduced-motion: reduce) { .overlay { transition: none; } }
