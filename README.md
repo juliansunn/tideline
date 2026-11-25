@@ -5,7 +5,9 @@ and live wave-buoy readings on seamless land and seafloor elevation, then shows
 where the water is, where waves wash up, and which reefs and tidepools are
 exposed, for any moment over the next four days.
 
-Santa Cruz is the first region.
+Any US coast point gets tides, swell, wind, weather and NWS alerts for the next
+7 days (`/` map and search, `/at/<lat>,<lon>` spot pages). Santa Cruz also has
+the 3D coastline view (`/s/santa-cruz`).
 
 ```
 npm install
@@ -73,12 +75,17 @@ half-cosine interpolation. Harmonic stations use NOAA's 6-minute curve directly.
 
 ```
 app/                 Next.js App Router
-  s/[slug]/          spot view
-  api/tides, waves   NOAA predictions and latest buoy reading (CDN-cached)
+  page.tsx           national map + search
+  at/[coords]/       conditions for any point
+  s/[slug]/          3D coastline view
+  api/conditions     tide, water level, waves, buoy, weather, alerts (CDN-cached per 5 km)
+  api/geocode        Nominatim fallback for search
+  api/tides, waves   NOAA predictions and latest buoy reading for 3D regions
 src/
   sim/               scene.ts (Three.js), shaders.ts, orbit.ts, flood.ts,
                      physics.ts, chart.ts, engine.ts (state + frame loop)
-  data/              NOAA CO-OPS and NDBC adapters, region registry
+  data/              NOAA CO-OPS, NDBC, Open-Meteo, NWS adapters; catalogs; region registry
+scripts/build-catalog.ts   refreshes public/catalog (npm run catalog)
   components/        Viewer.tsx
 tideline/            Python baking pipeline
   regions.py         bounding box, station, datums, buoys per region

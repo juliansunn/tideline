@@ -276,7 +276,7 @@ Each milestone ends with something deployed and demoable.
 | # | Milestone | Done when |
 | --- | --- | --- |
 | M0 | **Port** | Next.js + Three.js app reaches Santa Cruz parity with the current viewer, deployed. *Ported 2026-11-25; deploy pending.* |
-| M1 | **National data** | `/api/conditions` works for any US coastal point. National map, search and conditions cards are live. No 3D outside Santa Cruz yet. |
+| M1 | **National data** | `/api/conditions` works for any US coastal point. National map, search and conditions cards are live. No 3D outside Santa Cruz yet. *Built 2026-11-25 (search uses NOAA stations, buoys and Nominatim; GNIS index and STOFS surge still to come).* |
 | M2 | **On-demand scenes** | Searching any CUDEM-covered spot bakes and opens a 3D scene. Tiles are cached. |
 | M3 | **Living waves** | Refraction, shoaling, breaking, foam and swash, all driven by real swell partitions. |
 | M4 | **Time and weather** | 7-day timeline, the two clocks, exaggeration controls, sun, sky, cloud, fog, rain and wind particles. |
