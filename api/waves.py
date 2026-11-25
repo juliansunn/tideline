@@ -1,10 +1,14 @@
 """GET /api/waves?region=santa-cruz: latest buoy reading plus the region's runup settings."""
 
+import os
+import sys
 from http.server import BaseHTTPRequestHandler
 
-from _common import region_from, send_json
-from tideline import waves
-from tideline.net import FetchError
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tideline.functions import region_from, send_json  # noqa: E402
+from tideline import waves  # noqa: E402
+from tideline.net import FetchError  # noqa: E402
 
 
 class handler(BaseHTTPRequestHandler):

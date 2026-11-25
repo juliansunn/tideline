@@ -1,16 +1,12 @@
-"""Shared helpers for the Vercel functions: region lookup and JSON responses."""
+"""Helpers for the Vercel functions in api/: region lookup and JSON responses."""
 
 from __future__ import annotations
 
 import json
-import os
-import sys
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from tideline.regions import REGIONS  # noqa: E402
+from .regions import REGIONS
 
 
 def region_from(handler: BaseHTTPRequestHandler):
