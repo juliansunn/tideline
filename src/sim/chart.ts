@@ -1,31 +1,45 @@
 // Tide curve timeline: the curve, highs and lows, the wave runup band,
 // day boundaries, and a draggable playhead.
 
-import { FT } from './physics.js';
+import { FT } from './physics';
+import type { Datums, TideWindow } from './types';
 
-function css(name) {
+function css(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
 export class TideChart {
-  constructor(canvas, { timeZone, onScrub }) {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  onScrub: (t: number) => void;
+  data: TideWindow | null = null;
+  datums: Datums | null = null;
+  t = 0;
+  now = 0;
+  runup = 0;
+  start = 0;
+  end = 1;
+  minH = 0;
+  maxH = 1;
+  pad = { l: 40, r: 12, t: 18, b: 22 };
+  private dayFmt: Intl.DateTimeFormat;
+  private weekdayFmt: Intl.DateTimeFormat;
+  private hourOnly: Intl.DateTimeFormat;
+  private abort = new AbortController();
+
+  constructor(canvas: HTMLCanvasElement, { timeZone, onScrub }: { timeZone: string; onScrub: (t: number) => void }) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
-    this.timeZone = timeZone;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('2D canvas unavailable');
+    this.ctx = ctx;
     this.onScrub = onScrub;
-    this.data = null;
-    this.t = 0;
-    this.now = 0;
-    this.runup = 0;
-    this.datums = null;
-    this.pad = { l: 40, r: 12, t: 18, b: 22 };
-    this.hourFmt = new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', minute: '2-digit' });
     this.dayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', month: 'short', day: 'numeric' });
     this.weekdayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' });
     this.hourOnly = new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', hourCycle: 'h23' });
 
+    const opts = { signal: this.abort.signal };
     let dragging = false;
-    const toTime = (e) => {
+    const toTime = (e: PointerEvent) => {
       const r = canvas.getBoundingClientRect();
       const x = e.clientX - r.left;
       const { l, r: pr } = this.pad;
@@ -37,11 +51,11 @@ export class TideChart {
       dragging = true;
       canvas.setPointerCapture(e.pointerId);
       this.onScrub(toTime(e));
-    });
-    canvas.addEventListener('pointermove', (e) => dragging && this.onScrub(toTime(e)));
+    }, opts);
+    canvas.addEventListener('pointermove', (e) => dragging && this.onScrub(toTime(e)), opts);
     const stop = () => (dragging = false);
-    canvas.addEventListener('pointerup', stop);
-    canvas.addEventListener('pointercancel', stop);
+    canvas.addEventListener('pointerup', stop, opts);
+    canvas.addEventListener('pointercancel', stop, opts);
     canvas.addEventListener('keydown', (e) => {
       if (!this.data) return;
       const step = e.shiftKey ? 3600 : 900;
@@ -49,10 +63,14 @@ export class TideChart {
       else if (e.key === 'ArrowLeft') this.onScrub(Math.max(this.start, this.t - step));
       else return;
       e.preventDefault();
-    });
+    }, opts);
   }
 
-  setData(data, datums) {
+  dispose() {
+    this.abort.abort();
+  }
+
+  setData(data: TideWindow, datums: Datums) {
     this.data = data;
     this.datums = datums;
     this.start = data.start;
@@ -73,12 +91,14 @@ export class TideChart {
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    if (!this.data) return;
+    const data = this.data;
+    const datums = this.datums;
+    if (!data || !datums) return;
 
     const { l, r, t: pt, b } = this.pad;
     const top = Math.max(this.maxH, this.maxH + this.runup * 0.6) + 0.15;
-    const X = (t) => l + ((t - this.start) / (this.end - this.start)) * (w - l - r);
-    const Y = (hm) => pt + ((top - hm) / (top - this.minH)) * (h - pt - b);
+    const X = (t: number) => l + ((t - this.start) / (this.end - this.start)) * (w - l - r);
+    const Y = (hm: number) => pt + ((top - hm) / (top - this.minH)) * (h - pt - b);
     const ink = css('--ink-2');
     const faint = css('--line');
     const sea = css('--sea');
@@ -108,7 +128,7 @@ export class TideChart {
     // Feet scale.
     ctx.textAlign = 'right';
     const stepFt = top / FT > 9 ? 4 : 2;
-    for (let ft = Math.ceil((this.minH / FT) / stepFt) * stepFt; ft * FT <= top; ft += stepFt) {
+    for (let ft = Math.ceil(this.minH / FT / stepFt) * stepFt; ft * FT <= top; ft += stepFt) {
       const y = Y(ft * FT);
       ctx.fillStyle = ink;
       ctx.fillText(`${ft}`, l - 8, y);
@@ -124,7 +144,7 @@ export class TideChart {
     ctx.fillText('ft', 4, pt - 6);
 
     // MHHW reference.
-    const yM = Y(this.datums.mhhw);
+    const yM = Y(datums.mhhw);
     ctx.strokeStyle = sand;
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
@@ -136,11 +156,14 @@ export class TideChart {
     ctx.textAlign = 'right';
     ctx.fillText('MHHW', w - r - 2, yM - 8);
 
-    const pts = this.data.curve.filter((p) => p.t >= this.start - 400 && p.t <= this.end + 400);
+    const pts = data.curve.filter((p) => p.t >= this.start - 400 && p.t <= this.end + 400);
+    if (!pts.length) return;
+    const trace = (lift: number) =>
+      pts.forEach((p, i) => (i ? ctx.lineTo(X(p.t), Y(p.h + lift)) : ctx.moveTo(X(p.t), Y(p.h + lift))));
     // Runup band above the tide.
     if (this.runup > 0) {
       ctx.beginPath();
-      pts.forEach((p, i) => (i ? ctx.lineTo(X(p.t), Y(p.h + this.runup)) : ctx.moveTo(X(p.t), Y(p.h + this.runup))));
+      trace(this.runup);
       for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(X(pts[i].t), Y(pts[i].h));
       ctx.closePath();
       ctx.fillStyle = swash;
@@ -148,7 +171,7 @@ export class TideChart {
     }
     // Tide area.
     ctx.beginPath();
-    pts.forEach((p, i) => (i ? ctx.lineTo(X(p.t), Y(p.h)) : ctx.moveTo(X(p.t), Y(p.h))));
+    trace(0);
     ctx.lineTo(X(pts[pts.length - 1].t), h - b);
     ctx.lineTo(X(pts[0].t), h - b);
     ctx.closePath();
@@ -160,15 +183,14 @@ export class TideChart {
     ctx.fill();
     ctx.globalAlpha = 1;
     ctx.beginPath();
-    pts.forEach((p, i) => (i ? ctx.lineTo(X(p.t), Y(p.h)) : ctx.moveTo(X(p.t), Y(p.h))));
+    trace(0);
     ctx.strokeStyle = sea;
     ctx.lineWidth = 2;
     ctx.stroke();
 
     // Highs and lows.
     ctx.textAlign = 'center';
-    ctx.fillStyle = ink;
-    for (const turn of this.data.turns) {
+    for (const turn of data.turns) {
       if (turn.t < this.start || turn.t > this.end) continue;
       const x = X(turn.t);
       const y = Y(turn.h);
@@ -178,14 +200,14 @@ export class TideChart {
       ctx.fill();
       ctx.fillStyle = ink;
       if (pxPerDay < 150 && turn.kind === 'H') continue; // narrow: label lows only
-      const label = `${(turn.h / FT).toFixed(1)}`;
-      ctx.fillText(label, x, turn.kind === 'H' ? y - 10 : y + 11);
+      ctx.fillText((turn.h / FT).toFixed(1), x, turn.kind === 'H' ? y - 10 : y + 11);
     }
 
     // Now marker.
     if (this.now >= this.start && this.now <= this.end) {
       const x = X(this.now);
       ctx.strokeStyle = ink;
+      ctx.lineWidth = 1;
       ctx.setLineDash([1, 3]);
       ctx.beginPath();
       ctx.moveTo(x, pt);

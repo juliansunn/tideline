@@ -8,13 +8,18 @@ exposed, for any moment over the next four days.
 Santa Cruz is the first region.
 
 ```
-pip install -r requirements.txt   # numpy and Pillow, nothing else
-python -m tideline                # downloads data once, opens http://127.0.0.1:8000
-python -m tideline --demo         # offline, synthetic coast and tides
+npm install
+npm run dev                       # http://localhost:3000
 ```
 
-The first real run downloads about 4 MB of elevation and 3 MB of imagery into
-`data/`. Later runs start instantly. `--refresh` downloads again.
+The baked Santa Cruz terrain and imagery are checked in under `public/regions/`,
+so the app runs without Python. To re-bake a region (or bake a new one):
+
+```
+pip install -r requirements.txt   # numpy and Pillow
+python -m tideline.build          # downloads ~7 MB once into data/, writes public/regions/santa-cruz/
+python -m tideline.build --demo   # synthetic coast, offline
+```
 
 ## Using it
 
@@ -39,9 +44,11 @@ Map key:
 
 ```
 NOAA CO-OPS ─ tide predictions (MLLW) ─┐
-NDBC/CDIP buoys ─ wave height, period ─┼─► Python server ─► browser (WebGL2)
-NOAA NCEI CUDEM ─ land + seafloor ─────┤     cache + API      flood fill + render
-USGS NAIP ─ aerial imagery ────────────┘
+NDBC/CDIP buoys ─ wave height, period ─┴─► Next.js API routes ─┐
+                                                                ├─► browser (Three.js)
+NOAA NCEI CUDEM ─ land + seafloor ─────┬─► python -m          ─┘   flood fill + render
+USGS NAIP ─ aerial imagery ────────────┘   tideline.build
+                                           (public/regions/)
 ```
 
 **One datum.** Every height is metres above MLLW at the region's tide station.
@@ -65,22 +72,23 @@ half-cosine interpolation. Harmonic stations use NOAA's 6-minute curve directly.
 ## Layout
 
 ```
-tideline/        Python server (standard library + numpy + Pillow)
-  regions.py     bounding box, station, datums, buoys per region
-  tides.py       NOAA predictions and interpolation
-  waves.py       NDBC parsing and Stockdon runup
-  terrain.py     CUDEM elevation and NAIP imagery download and cache
-  demo.py        synthetic coast for --demo
-  server.py      /api/region, /api/terrain.f32, /api/imagery.jpg, /api/tides, /api/waves
-web/             static viewer, no build step, no libraries
-  scene.js       WebGL2 terrain and water, orbit camera, picking
-  flood.js       connected flood fill and runup zone
-  chart.js       tide timeline
-  physics.js     tide interpolation, Stockdon, wet spans
-tests/
+app/                 Next.js App Router
+  s/[slug]/          spot view
+  api/tides, waves   NOAA predictions and latest buoy reading (CDN-cached)
+src/
+  sim/               scene.ts (Three.js), shaders.ts, orbit.ts, flood.ts,
+                     physics.ts, chart.ts, engine.ts (state + frame loop)
+  data/              NOAA CO-OPS and NDBC adapters, region registry
+  components/        Viewer.tsx
+tideline/            Python baking pipeline
+  regions.py         bounding box, station, datums, buoys per region
+  terrain.py         CUDEM elevation and NAIP imagery download and cache
+  build.py           writes public/regions/<id>/
+public/regions/      baked region files
+docs/DESIGN.md       the US-wide design
 ```
 
-Tests: `python -m unittest discover -s tests` and `node --test tests/web.test.mjs`.
+Tests: `npm test`, `npm run typecheck` and `python -m unittest discover -s tests`.
 
 ## Adding a region
 
@@ -88,7 +96,7 @@ Add a `Region` to `tideline/regions.py`: a bounding box (keep it within about
 10 km of the tide station), the station id, its datums from
 `https://tidesandcurrents.noaa.gov/datums.html?id=<station>`, nearby buoys, a
 typical beach slope, and a camera position. Then run
-`python -m tideline --region <id>`.
+`python -m tideline.build --region <id>` and register its `region.json` in `src/data/regions.ts`.
 
 ## Limits
 
@@ -103,16 +111,8 @@ typical beach slope, and a camera position. Then run
 
 ## Deploy
 
-The hosted version needs no long-running server. Bake the region once, then deploy:
-
-```
-python -m tideline.build          # writes web/regions/santa-cruz/
-vercel deploy
-```
-
-`web/` is served as static files. `vercel.json` maps `/api/region`, `/api/terrain.f32` and
-`/api/imagery.jpg` to the baked files, and `api/tides.py` and `api/waves.py` run as Python
-functions with edge caching (3 h for tides, 15 min for waves).
+A standard Next.js app on Vercel: `vercel deploy`. Region files are static; `/api/tides`
+and `/api/waves` are functions whose responses the CDN caches (3 h for tides, 15 min for waves).
 
 ## Data
 

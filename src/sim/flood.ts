@@ -9,10 +9,12 @@
 export const WATER = 255;
 export const SWASH = 255;
 
+export type FloodScratch = { queue?: Int32Array; dist?: Uint16Array };
+
 /** Cells on the grid edge that are clearly sea (below `seaBelow` m MLLW). */
-export function findOceanSeeds(elev, width, height, seaBelow = -0.5) {
-  const seeds = [];
-  const add = (i) => {
+export function findOceanSeeds(elev: Float32Array, width: number, height: number, seaBelow = -0.5): Int32Array {
+  const seeds: number[] = [];
+  const add = (i: number) => {
     if (elev[i] < seaBelow) seeds.push(i);
   };
   for (let x = 0; x < width; x++) {
@@ -27,22 +29,28 @@ export function findOceanSeeds(elev, width, height, seaBelow = -0.5) {
 }
 
 /**
- * @param {Float32Array} elev metres above MLLW, row-major, row 0 = north
- * @param {number} width
- * @param {number} height
- * @param {Int32Array} seeds ocean cells to start from
- * @param {number} level still-water level (m MLLW)
- * @param {number} runup extra reach of waves above the level (m)
- * @param {number} maxSwashCells how far inland (in cells) runup may travel
- * @param {Uint8Array} [out] RG pairs: R = water, G = swash zone
- * @param {object} [scratch] reusable buffers
- * @returns {{mask: Uint8Array, wet: number, swash: number}}
+ * @param elev metres above MLLW, row-major, row 0 = north
+ * @param seeds ocean cells to start from
+ * @param level still-water level (m MLLW)
+ * @param runup extra reach of waves above the level (m)
+ * @param maxSwashCells how far inland (in cells) runup may travel
+ * @param out RG pairs: R = water, G = swash zone
  */
-export function flood(elev, width, height, seeds, level, runup, maxSwashCells, out, scratch = {}) {
+export function flood(
+  elev: Float32Array,
+  width: number,
+  height: number,
+  seeds: Int32Array,
+  level: number,
+  runup: number,
+  maxSwashCells: number,
+  out?: Uint8Array,
+  scratch: FloodScratch = {},
+): { mask: Uint8Array; wet: number; swash: number } {
   const n = width * height;
   const mask = out && out.length === n * 2 ? out : new Uint8Array(n * 2);
   mask.fill(0);
-  if (!scratch.queue || scratch.queue.length < n) {
+  if (!scratch.queue || scratch.queue.length < n || !scratch.dist) {
     scratch.queue = new Int32Array(n);
     scratch.dist = new Uint16Array(n);
   }
@@ -51,20 +59,21 @@ export function flood(elev, width, height, seeds, level, runup, maxSwashCells, o
   let head = 0;
   let tail = 0;
 
-  for (let k = 0; k < seeds.length; k++) {
-    const i = seeds[k];
-    if (elev[i] < level && mask[i * 2] === 0) {
-      mask[i * 2] = WATER;
-      queue[tail++] = i;
+  const visitWater = (j: number) => {
+    if (mask[j * 2] === 0 && elev[j] < level) {
+      mask[j * 2] = WATER;
+      queue[tail++] = j;
     }
-  }
+  };
+
+  for (let k = 0; k < seeds.length; k++) visitWater(seeds[k]);
   while (head < tail) {
     const i = queue[head++];
     const x = i % width;
-    if (x > 0) tail = visitWater(i - 1, elev, level, mask, queue, tail);
-    if (x < width - 1) tail = visitWater(i + 1, elev, level, mask, queue, tail);
-    if (i >= width) tail = visitWater(i - width, elev, level, mask, queue, tail);
-    if (i < n - width) tail = visitWater(i + width, elev, level, mask, queue, tail);
+    if (x > 0) visitWater(i - 1);
+    if (x < width - 1) visitWater(i + 1);
+    if (i >= width) visitWater(i - width);
+    if (i < n - width) visitWater(i + width);
   }
   const wet = tail;
 
@@ -92,12 +101,7 @@ export function flood(elev, width, height, seeds, level, runup, maxSwashCells, o
       const d = dist[i] + 1;
       if (d > maxSwashCells) continue;
       const x = i % width;
-      const neighbours = [
-        x > 0 ? i - 1 : -1,
-        x < width - 1 ? i + 1 : -1,
-        i >= width ? i - width : -1,
-        i < n - width ? i + width : -1,
-      ];
+      const neighbours = [x > 0 ? i - 1 : -1, x < width - 1 ? i + 1 : -1, i >= width ? i - width : -1, i < n - width ? i + width : -1];
       for (const j of neighbours) {
         if (j < 0 || mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0) continue;
         if (elev[j] >= top) continue;
@@ -109,12 +113,4 @@ export function flood(elev, width, height, seeds, level, runup, maxSwashCells, o
     }
   }
   return { mask, wet, swash };
-}
-
-function visitWater(j, elev, level, mask, queue, tail) {
-  if (mask[j * 2] === 0 && elev[j] < level) {
-    mask[j * 2] = WATER;
-    queue[tail++] = j;
-  }
-  return tail;
 }

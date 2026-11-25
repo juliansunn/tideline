@@ -1,5 +1,7 @@
 # Tideline roadmap
 
+> Superseded by the milestones in [DESIGN.md](DESIGN.md) (M0–M5). Kept for the visual and usefulness ideas, which fold into M3–M5.
+
 Goal: a live, beautiful, genuinely useful coastal tide viewer worth linking from a portfolio.
 
 ## Phase 1: online

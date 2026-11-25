@@ -14,9 +14,10 @@
   --accent: #f4c34f; /* navigation-buoy yellow: the playhead */
   --alert: #ef7a55;
   --good: #7fcf9a;
-  --font-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-display: 'IBM Plex Sans Condensed', 'Arial Narrow', system-ui, sans-serif;
-  --font-mono: 'IBM Plex Mono', ui-monospace, Menlo, Consolas, monospace;
+  /* next/font sets --font-plex-* on <html>; fallbacks follow. */
+  --font-sans: var(--font-plex-sans), system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-display: var(--font-plex-condensed), 'Arial Narrow', system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, Menlo, Consolas, monospace;
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
