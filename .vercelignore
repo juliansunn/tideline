@@ -1,6 +1,6 @@
-data/
-tests/
-tideline/
+/data/
+/tests/
+/tideline/
 requirements.txt
 __pycache__/
 *.pyc
