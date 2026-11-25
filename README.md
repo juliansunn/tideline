@@ -101,6 +101,19 @@ typical beach slope, and a camera position. Then run
 - No storm surge, river flow or sand movement. Not for navigation or safety
   decisions.
 
+## Deploy
+
+The hosted version needs no long-running server. Bake the region once, then deploy:
+
+```
+python -m tideline.build          # writes web/regions/santa-cruz/
+vercel deploy
+```
+
+`web/` is served as static files. `vercel.json` maps `/api/region`, `/api/terrain.f32` and
+`/api/imagery.jpg` to the baked files, and `api/tides.py` and `api/waves.py` run as Python
+functions with edge caching (3 h for tides, 15 min for waves).
+
 ## Data
 
 - Tide predictions: NOAA CO-OPS, public domain.

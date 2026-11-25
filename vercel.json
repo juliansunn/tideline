@@ -1,0 +1,31 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "buildCommand": "",
+  "outputDirectory": "web",
+  "rewrites": [
+    {
+      "source": "/api/region",
+      "destination": "/regions/santa-cruz/region.json"
+    },
+    {
+      "source": "/api/terrain.f32",
+      "destination": "/regions/santa-cruz/terrain.f32"
+    },
+    {
+      "source": "/api/imagery.jpg",
+      "destination": "/regions/santa-cruz/imagery.jpg"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/regions/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=3600, s-maxage=604800"
+        }
+      ]
+    }
+  ]
+}
