@@ -4,10 +4,11 @@
 
 import * as THREE from 'three';
 import {
-  EARTH_FS, EARTH_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
+  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import type { LightMap } from './lighting';
 import { CLEAR, skyState, type SkyState } from './sky';
+import type { Focus } from './focus';
 
 export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
@@ -127,6 +128,12 @@ export class Scene {
   private meshes: Record<string, THREE.Mesh> = {};
   quality: Quality;
   private fog = new THREE.Color(0.36, 0.44, 0.51);
+  private focusMat!: THREE.RawShaderMaterial;
+  private focusPts: THREE.Points | null = null;
+  private labelBox: HTMLDivElement | null = null;
+  private labels: Array<{ el: HTMLDivElement; pos: THREE.Vector3; u: number; v: number }> = [];
+  private tmpV = new THREE.Vector3();
+  showFocus = true;
 
   constructor(canvas: HTMLCanvasElement, opts: {
     elev: Float32Array; width: number; height: number; extent: [number, number];
@@ -238,6 +245,13 @@ export class Scene {
     this.waterMat = mat(WATER_VS, WATER_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
     this.seaWallMat = mat(SEA_WALL_VS, SEA_WALL_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
     this.rainMat = mat(RAIN_VS, RAIN_FS, { transparent: true, depthWrite: false, depthTest: false });
+    this.focusMat = mat(FOCUS_VS, FOCUS_FS, { transparent: true, depthWrite: false });
+    this.disposables.push(this.focusMat);
+    if (canvas.parentElement) {
+      this.labelBox = document.createElement('div');
+      this.labelBox.className = 'peak-labels';
+      canvas.parentElement.appendChild(this.labelBox);
+    }
 
     const step = Math.max(1, opts.terrainStep);
     const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step));
@@ -336,6 +350,59 @@ export class Scene {
     this.useImagery = true;
   }
 
+  /** Waterline dots coloured by breaking height, and labels on the peaks. */
+  setFocus(focus: Focus | null, label: (h: number) => string) {
+    if (this.focusPts) {
+      this.scene.remove(this.focusPts);
+      this.focusPts.geometry.dispose();
+      this.focusPts = null;
+    }
+    for (const l of this.labels) l.el.remove();
+    this.labels = [];
+    if (!focus || !focus.points.length) return;
+    const n = focus.points.length / 3;
+    const uv = new Float32Array(n * 2);
+    const h = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      uv[i * 2] = focus.points[i * 3];
+      uv[i * 2 + 1] = focus.points[i * 3 + 1];
+      h[i] = focus.points[i * 3 + 2];
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('aUV', new THREE.BufferAttribute(uv, 2));
+    g.setAttribute('aH', new THREE.BufferAttribute(h, 1));
+    // three needs a position attribute to know the vertex count
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+    this.focusPts = new THREE.Points(g, this.focusMat);
+    this.focusPts.frustumCulled = false;
+    this.focusPts.renderOrder = 3;
+    this.focusPts.visible = this.showFocus;
+    this.scene.add(this.focusPts);
+    if (!this.labelBox) return;
+    for (const p of focus.peaks) {
+      const el = document.createElement('div');
+      el.className = 'peak';
+      el.innerHTML = `<b>${label(p.h)}</b><span>peak</span>`;
+      this.labelBox.appendChild(el);
+      this.labels.push({ el, pos: new THREE.Vector3(), u: p.u, v: p.v });
+    }
+  }
+
+  private placeLabels() {
+    const on = this.showFocus;
+    if (this.focusPts) this.focusPts.visible = on;
+    const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
+    for (const l of this.labels) {
+      const x = l.u * this.extent[0], z = l.v * this.extent[1];
+      const g = this.elevationAtWorld(x, z);
+      this.tmpV.set(x, (Math.max(g ?? 0, this.level) + 3) * this.exag, z).project(this.view);
+      const visible = on && this.tmpV.z < 1 && Math.abs(this.tmpV.x) < 1.05 && Math.abs(this.tmpV.y) < 1.05;
+      l.el.style.display = visible ? '' : 'none';
+      if (visible) l.el.style.transform = `translate(${((this.tmpV.x + 1) / 2) * w}px, ${((1 - this.tmpV.y) / 2) * h}px)`;
+    }
+  }
+
   setMask(mask: Uint8Array) {
     (this.maskTex.image.data as Uint8Array).set(mask);
     this.maskTex.needsUpdate = true;
@@ -429,6 +496,7 @@ export class Scene {
         sd[i].set(s.dir[0], s.dir[1]);
       } else sw[i].set(0, 10, 0.6, 0);
     }
+    this.placeLabels();
     this.renderer.render(this.scene, this.view);
     if (sk.rain > 0.01) {
       this.renderer.autoClear = false;
@@ -500,6 +568,8 @@ export class Scene {
   }
 
   dispose() {
+    this.setFocus(null, String);
+    this.labelBox?.remove();
     for (const d of this.disposables) d.dispose();
     this.renderer.dispose();
   }

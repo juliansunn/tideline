@@ -5,6 +5,8 @@
 import { TideChart } from './chart';
 import { findOceanSeeds, flood, type FloodScratch } from './flood';
 import { bakeLight, type LightMap } from './lighting';
+import { surfFocus } from './focus';
+import { surfRange } from '../lib/impactMap';
 import { attachOrbit } from './orbit';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
 import { Scene, type Quality } from './scene';
@@ -30,7 +32,7 @@ const BAKE_DIR = 4;
 const TAU = 2 * Math.PI;
 
 export type Mode = 'live' | 'paused' | 'playing';
-export type Layers = { imagery: boolean; intertidal: boolean; swash: boolean };
+export type Layers = { imagery: boolean; intertidal: boolean; swash: boolean; focus: boolean };
 /** Sandbox overrides. null = use live data. */
 export type Sim = { tide: number | null; surge: number; waves: Swell | null; weather: Partial<Weather> | null };
 export type QualityMode = 'auto' | 0 | 1 | 2;
@@ -112,6 +114,10 @@ export class Engine {
   private forecast: MarineHourLike[] = [];
   private calib = 1;
   private slots: Slots = [null, null, null];
+  /** Latest refraction field per slot (kept for the surf-focus overlay). */
+  private fields: Array<Float32Array | null> = [null, null, null];
+  private focusKey = '';
+  private lastFocus = 0;
   private waveGrid: WaveGrid;
   private worker: Worker | null = null;
   private bakeId = 0;
@@ -247,6 +253,11 @@ export class Engine {
   setLayers(layers: Partial<Layers>) {
     if (layers.imagery !== undefined) this.scene.useImagery = layers.imagery;
     if (layers.intertidal !== undefined) this.scene.showIntertidal = layers.intertidal;
+    if (layers.focus !== undefined) {
+      this.scene.showFocus = layers.focus;
+      this.focusKey = '';
+      this.lastFocus = 0;
+    }
     if (layers.swash !== undefined) {
       this.scene.showSwash = layers.swash;
       this.updateFlood(true);
@@ -381,7 +392,7 @@ export class Engine {
         const m = e.data;
         if (m.kind === 'waves') {
           if (m.id !== this.bakeId) return;
-          this.scene.setWaveFields(m.fields);
+          this.gotFields(m.fields);
           this.bakePending = false;
           this.requestBake();
         } else if (m.kind === 'light') {
@@ -416,10 +427,28 @@ export class Engine {
     if (this.worker) this.worker.postMessage({ type: 'bake', id, level, swells });
     else
       setTimeout(() => {
-        this.scene.setWaveFields(swells.map((s) => (s ? bakeWaveField(this.waveGrid, level, s.period, s.from) : null)));
+        this.gotFields(swells.map((s) => (s ? bakeWaveField(this.waveGrid, level, s.period, s.from) : null)));
         this.bakePending = false;
         this.requestBake();
       }, 0);
+  }
+
+  private gotFields(fields: Array<Float32Array | null>) {
+    this.scene.setWaveFields(fields);
+    fields.forEach((f, i) => f && (this.fields[i] = f));
+    this.focusKey = '';
+  }
+
+  /** Recompute where waves focus along the shore when the waves or tide change. */
+  private updateFocus(nowMs: number) {
+    if (!this.scene.showFocus || nowMs - this.lastFocus < 1500) return;
+    const sw = this.scene.swells;
+    const key = [Math.round(this.level * 5), ...sw.map((s) => (s ? Math.round(Math.log(s.h) * 10) : '-'))].join('|');
+    if (key === this.focusKey || !this.fields.some(Boolean)) return;
+    this.focusKey = key;
+    this.lastFocus = nowMs;
+    const focus = surfFocus(this.waveGrid, this.level, this.fields, sw.map((s) => (s ? { h: s.h, period: s.period } : null)));
+    this.scene.setFocus(focus, (h) => surfRange(h / 0.3048));
   }
 
   /** Re-bake shadows for the current key light (sun or moon). Keeps at most one bake in flight. */
@@ -621,7 +650,7 @@ export class Engine {
       exag: this.scene.exag,
       waveExag: this.scene.waveExag,
       waveSpeed: this.waveSpeed,
-      layers: { imagery: this.scene.useImagery, intertidal: this.scene.showIntertidal, swash: this.scene.showSwash },
+      layers: { imagery: this.scene.useImagery, intertidal: this.scene.showIntertidal, swash: this.scene.showSwash, focus: this.scene.showFocus },
       hasImagery: this.scene.hasImagery,
       probe: this.probeText,
     });
@@ -665,6 +694,7 @@ export class Engine {
     scene.camera.target[1] = Math.max(g ?? 0, this.level) * scene.exag;
 
     this.updateFlood();
+    this.updateFocus(nowMs);
     scene.render(this.waveClock);
     this.chart.t = this.t;
     this.chart.now = Date.now() / 1000;

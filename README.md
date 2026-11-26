@@ -44,6 +44,9 @@ python -m tideline.build --demo   # synthetic coast, offline
 - **Time of day is real.** Scrub or play the timeline and the sun and moon move
   for that place and date: sunrise, golden hour, night with stars and city lights.
   The weather follows the forecast hour by hour.
+- **Surf peaks** (on by default in 3D): dots along the waterline coloured by
+  breaking height, break lines over offshore reefs, and labels on the spots
+  where refraction focuses the swell (`src/sim/focus.ts`).
 - **View & layers** turns layers on and off and sets the vertical and wave
   exaggeration and wave motion speed (real time or slow motion).
 

@@ -369,7 +369,7 @@ export default function NationalMap() {
         )}
       </aside>
       {showTime && surf && (
-        <div className="timebar" role="group" aria-label="Forecast time">
+        <div className="map-time" role="group" aria-label="Forecast time">
           <div className="days">
             {days.map((d) => (
               <button key={d.first} type="button" className={d.label === curDay ? 'on' : ''} onClick={() => setStep(Math.min(surf.header.steps - 1, d.first + (step % 8)))}>{d.label}</button>

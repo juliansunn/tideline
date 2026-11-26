@@ -266,6 +266,10 @@ export default function Viewer(props: Source) {
               <input type="checkbox" checked={s?.layers.swash ?? true}
                 onChange={(e) => engine()?.setLayers({ swash: e.target.checked })} /> Wave runup
             </label>
+            <label className="check" title="Breaking height along the waterline from refraction and shoaling; labels mark where waves focus">
+              <input type="checkbox" checked={s?.layers.focus ?? true}
+                onChange={(e) => engine()?.setLayers({ focus: e.target.checked })} /> Surf peaks
+            </label>
             <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×</span></label>
             <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
               onChange={(e) => engine()?.setExag(Number(e.target.value))} />

@@ -338,6 +338,8 @@ void main() {
     vec3 img = texture(uImagery, vUV).rgb;
     // Steep faces: imagery is smeared there, so blend toward rock.
     albedo = mix(img, vec3(0.52, 0.47, 0.40) * (0.8 + 0.4 * vnoise(vPos.xz * 0.2 + vPos.y * 0.3)), smoothstep(0.35, 0.7, slope) * 0.6);
+    // Outside the aerial photo's coverage (offshore rocks) the image is black.
+    albedo = mix(ramp(e), albedo, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
   } else {
     albedo = ramp(e);
   }
@@ -628,4 +630,46 @@ void main() {
     a += streak * step(1.0 - uRain * 0.5, r) * (0.5 - float(layer) * 0.12);
   }
   fragColor = vec4(mix(vec3(0.75, 0.8, 0.85), uAmbient * 2.0, 0.4), clamp(a, 0.0, 0.5) * uRain);
+}`;
+
+// Wave focus: glowing dots along the waterline, coloured by breaking height
+// on the same scale as the national surf map.
+export const FOCUS_VS = /* glsl */ `${COMMON}
+in vec2 aUV;
+in float aH;
+uniform mat4 projectionMatrix;
+uniform mat4 modelViewMatrix;
+uniform float uLevel;
+uniform float uPixelAngle;
+out float vH;
+out vec3 vPos;
+void main() {
+  float e = elevSmooth(aUV);
+  vec3 pos = vec3(aUV.x * uExtent.x, (max(e, uLevel) + 0.8) * uExag, aUV.y * uExtent.y);
+  vPos = pos;
+  vH = aH;
+  vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+  gl_Position = projectionMatrix * mv;
+  gl_PointSize = clamp(22.0 / (-mv.z * uPixelAngle), 2.5, 18.0);
+}`;
+
+export const FOCUS_FS = /* glsl */ `${COMMON}
+in float vH;
+in vec3 vPos;
+out vec4 outColor;
+vec3 ramp(float ft) {
+  vec3 c = mix(vec3(0.18, 0.44, 0.56), vec3(0.18, 0.65, 0.63), smoothstep(1.0, 2.0, ft));
+  c = mix(c, vec3(0.48, 0.83, 0.54), smoothstep(2.0, 4.0, ft));
+  c = mix(c, vec3(0.95, 0.84, 0.29), smoothstep(4.0, 6.0, ft));
+  c = mix(c, vec3(0.95, 0.57, 0.22), smoothstep(6.0, 10.0, ft));
+  c = mix(c, vec3(0.89, 0.28, 0.25), smoothstep(10.0, 15.0, ft));
+  return mix(c, vec3(0.75, 0.25, 0.75), smoothstep(15.0, 25.0, ft));
+}
+void main() {
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float r = dot(p, p);
+  if (r > 1.0) discard;
+  vec3 col = ramp(vH / 0.3048) * (1.15 + 0.35 * uNight);
+  float a = smoothstep(1.0, 0.25, r) * 0.9;
+  outColor = vec4(applyFog(col, vPos), a);
 }`;
