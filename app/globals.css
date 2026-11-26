@@ -62,6 +62,7 @@ h1 { margin: 0; font: 700 22px/1 var(--font-display); letter-spacing: 0.02em; te
 }
 .panels .settings { position: static; }
 .presets { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 4px 0 6px; }
+.presets button:nth-last-child(1):nth-child(odd) { grid-column: span 2; }
 .presets button { padding: 6px 8px; font-size: 12px; }
 button.primary { margin-top: 8px; }
 button:disabled { opacity: 0.45; cursor: default; }
@@ -236,3 +237,5 @@ button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-
 .settings .row { display: flex; align-items: center; gap: 8px; margin: 6px 0 10px; }
 .settings .row .inline { font-size: 12px; color: var(--ink-2); }
 .settings .row select { flex: 1; }
+
+.sky-line { margin: 0; font-size: 12px; color: var(--ink-2); }

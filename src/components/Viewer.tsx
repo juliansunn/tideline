@@ -138,9 +138,11 @@ export default function Viewer(props: Source) {
       if (process.env.NODE_ENV !== 'production') (window as unknown as { __tideline: Engine }).__tideline = engine;
       // Swell partitions over time (Open-Meteo) for the scene's centre. Optional.
       const [w, s, e, n] = region.bbox;
-      getJSON<{ marine: { hourly: MarineHourLike[] } | null }>(`/api/conditions?lat=${((s + n) / 2).toFixed(4)}&lon=${((w + e) / 2).toFixed(4)}`)
+      getJSON<{ marine: { hourly: MarineHourLike[] } | null; weather: { hourly: Parameters<Engine['setWeather']>[0] } | null }>(`/api/conditions?lat=${((s + n) / 2).toFixed(4)}&lon=${((w + e) / 2).toFixed(4)}`)
         .then((c) => {
-          if (!cancelled && c.marine) engine.setForecast(c.marine.hourly);
+          if (cancelled) return;
+          if (c.marine) engine.setForecast(c.marine.hourly);
+          if (c.weather) engine.setWeather(c.weather.hourly);
         })
         .catch((err: Error) => console.warn('wave forecast unavailable:', err.message));
     })().catch((err: Error) => {
@@ -174,8 +176,10 @@ export default function Viewer(props: Source) {
   const presets = s ? [
     { label: 'Flat calm', apply: () => engine()?.setSim({ waves: { h: 0.4, period: 9, from: wave!.from } }) },
     { label: 'Big winter swell', apply: () => engine()?.setSim({ waves: { h: 6, period: 18, from: 290 } }) },
-    { label: 'Storm surge', apply: () => engine()?.setSim({ surge: 1.5, waves: { h: 5, period: 11, from: 200 } }) },
+    { label: 'Storm surge', apply: () => engine()?.setSim({ surge: 1.5, waves: { h: 5, period: 11, from: 200 }, weather: { cloud: 1, rainMm: 8, windMs: 20, windFrom: 190, visKm: 4 } }) },
     { label: 'King tide', apply: () => engine()?.setSim({ tide: s.datums.mhhw + 0.45 }) },
+    { label: 'Sea fog', apply: () => engine()?.setSim({ weather: { cloud: 0.9, rainMm: 0, windMs: 2, visKm: 1.5 } }) },
+    { label: 'Clear skies', apply: () => engine()?.setSim({ weather: { cloud: 0, rainMm: 0, visKm: 40 } }) },
   ] : [];
 
   return (
@@ -194,6 +198,7 @@ export default function Viewer(props: Source) {
           <div><dt>Waves</dt><dd>{s?.waves ?? '—'}</dd><dd className="sub">{s?.swells}</dd><dd className="sub">{s?.buoy}</dd></div>
           <div><dt>Runup</dt><dd>{s?.runup ?? '—'}</dd><dd className="sub">{s?.reach}</dd></div>
         </dl>
+        <p className="sky-line">{s ? `${s.weather} · ${s.sunText}` : ''}</p>
         <p className="status" data-tone={s?.status.tone ?? ''}>{s?.status.text}</p>
         <ul className="legend" aria-label="Map key">
           <li><i className="sw water" />Sea at this tide</li>
@@ -230,6 +235,18 @@ export default function Viewer(props: Source) {
             <label className="range" htmlFor="sim-d">Coming from <span>{wave ? `${compass(wave.from)} · ${Math.round(wave.from)}°` : ''}</span></label>
             <input type="range" id="sim-d" min={0} max={359} step={1} value={wave ? Math.round(wave.from) : 270}
               onChange={(e) => engine()?.setSimWave({ from: Number(e.target.value) })} />
+            <label className="range" htmlFor="sim-cloud">Cloud cover <span>{s ? `${Math.round(s.wx.cloud * 100)}%` : ''}</span></label>
+            <input type="range" id="sim-cloud" min={0} max={1} step={0.05} value={s?.wx.cloud ?? 0}
+              onChange={(e) => engine()?.setSimWeather({ cloud: Number(e.target.value) })} />
+            <label className="range" htmlFor="sim-rain">Rain <span>{s ? `${s.wx.rainMm.toFixed(1)} mm/h` : ''}</span></label>
+            <input type="range" id="sim-rain" min={0} max={10} step={0.5} value={s?.wx.rainMm ?? 0}
+              onChange={(e) => engine()?.setSimWeather({ rainMm: Number(e.target.value) })} />
+            <label className="range" htmlFor="sim-wind">Wind <span>{s ? `${Math.round(s.wx.windMs * 1.944)} kt ${compass(s.wx.windFrom)}` : ''}</span></label>
+            <input type="range" id="sim-wind" min={0} max={30} step={0.5} value={s?.wx.windMs ?? 4}
+              onChange={(e) => engine()?.setSimWeather({ windMs: Number(e.target.value) })} />
+            <label className="range" htmlFor="sim-vis">Visibility <span>{s ? `${s.wx.visKm.toFixed(1)} km` : ''}</span></label>
+            <input type="range" id="sim-vis" min={0.5} max={40} step={0.5} value={s?.wx.visKm ?? 30}
+              onChange={(e) => engine()?.setSimWeather({ visKm: Number(e.target.value) })} />
             <button type="button" className="primary" disabled={!s?.simulated} onClick={() => engine()?.resetSim()}>Back to live data</button>
           </div>
         </details>
@@ -269,7 +286,18 @@ export default function Viewer(props: Source) {
             </label>
             <input type="range" id="opt-shelter" min="0.1" max="1" step="0.05" value={s?.shelter ?? 0.85}
               onChange={(e) => engine()?.setShelter(Number(e.target.value))} />
-            <p className="fine">{meta?.sources}</p>
+            <div className="row">
+              <label className="inline" htmlFor="opt-quality">Quality</label>
+              <select id="opt-quality" value={String(s?.quality.mode ?? 'auto')}
+                onChange={(e) => engine()?.setQualityMode(e.target.value === 'auto' ? 'auto' : (Number(e.target.value) as 0 | 1 | 2))}>
+                <option value="auto">Auto{s && s.quality.mode === 'auto' ? ` (${s.quality.level})` : ''}</option>
+                <option value="0">High</option>
+                <option value="1">Medium</option>
+                <option value="2">Low</option>
+              </select>
+              <span className="fine">{s ? `${s.quality.fps} fps` : ''}</span>
+            </div>
+            <p className="fine">{meta?.sources} Weather: Open-Meteo (CC BY 4.0). Sun and moon computed for this place and time.</p>
           </div>
         </details>
       </div>

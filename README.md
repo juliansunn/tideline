@@ -31,8 +31,12 @@ python -m tideline.build --demo   # synthetic coast, offline
   **Play** runs the tide forward, and **Now** goes back to live.
 - **Click a spot** to get its elevation and when the tide or waves will reach it
   in the next 24 hours.
-- **What if…** lets you set the tide, add a storm surge, or set the wave height,
-  period and direction yourself (or pick a preset) and watch the coast respond.
+- **What if…** lets you set the tide, add a storm surge, set the wave height,
+  period and direction, or the cloud, rain, wind and visibility yourself (or pick
+  a preset) and watch the coast respond.
+- **Time of day is real.** Scrub or play the timeline and the sun and moon move
+  for that place and date: sunrise, golden hour, night with stars and city lights.
+  The weather follows the forecast hour by hour.
 - **View & layers** turns layers on and off and sets the vertical and wave
   exaggeration and wave motion speed (real time or slow motion).
 
@@ -141,4 +145,5 @@ and `/api/waves` are functions whose responses the CDN caches (3 h for tides, 15
 - Tide predictions: NOAA CO-OPS, public domain.
 - Elevation: NOAA NCEI Continuously Updated DEM (CUDEM) 1/9 arc-second, public domain.
 - Imagery: USDA NAIP via USGS The National Map, public domain.
-- Waves: NOAA NDBC and Scripps CDIP buoys.
+- Waves: NOAA NDBC and Scripps CDIP buoys; forecasts from Open-Meteo (CC BY 4.0).
+- Weather: Open-Meteo forecast API (CC BY 4.0).

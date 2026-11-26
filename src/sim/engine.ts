@@ -7,7 +7,9 @@ import { findOceanSeeds, flood, type FloodScratch } from './flood';
 import { bakeLight, type LightMap } from './lighting';
 import { attachOrbit } from './orbit';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
-import { Scene } from './scene';
+import { Scene, type Quality } from './scene';
+import { moonPhase } from './astro';
+import { CLEAR, moonPosition, skyState, sunPosition, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import {
   bakeWaveField, combinedHs, downsample, peakPeriod, swellsAt, travelVector,
@@ -30,7 +32,15 @@ const TAU = 2 * Math.PI;
 export type Mode = 'live' | 'paused' | 'playing';
 export type Layers = { imagery: boolean; intertidal: boolean; swash: boolean };
 /** Sandbox overrides. null = use live data. */
-export type Sim = { tide: number | null; surge: number; waves: Swell | null };
+export type Sim = { tide: number | null; surge: number; waves: Swell | null; weather: Partial<Weather> | null };
+export type QualityMode = 'auto' | 0 | 1 | 2;
+const QUALITY: Quality[] = [
+  { dpr: 2, waterGrid: 420, terrainStep: 1 },
+  { dpr: 1, waterGrid: 300, terrainStep: 1 },
+  { dpr: 0.75, waterGrid: 200, terrainStep: 2 },
+];
+const QUALITY_NAMES = ['High', 'Medium', 'Low'];
+type WeatherRow = { t: number; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null; airC?: number | null; code?: number | null };
 
 export type Snapshot = {
   when: string;
@@ -50,6 +60,10 @@ export type Snapshot = {
   sim: Sim;
   simulated: boolean;
   datums: { mhhw: number; msl: number };
+  weather: string;
+  sunText: string;
+  wx: Weather; // weather now (live or simulated), for the sandbox sliders
+  quality: { mode: QualityMode; level: string; fps: number };
   exag: number;
   waveExag: number;
   waveSpeed: number;
@@ -107,6 +121,19 @@ export class Engine {
   private lightTimer = 0;
   private waveClock = 0;
   private phaseAcc = new Float64Array(6);
+  private weatherRows: WeatherRow[] = [];
+  private lat: number;
+  private lon: number;
+  private lightPending = false;
+  private litKey: [number, number, number] = [0, 1, 0];
+  private qualityMode: QualityMode = 'auto';
+  private qualityLevel = 0;
+  private baseTerrainStep = 1;
+  private frames = 0;
+  private fpsWindowStart = 0;
+  private fps = 60;
+  private lastQualityChange = 0;
+  private goodSince = 0;
   private fmt: { clock: Intl.DateTimeFormat; hm: Intl.DateTimeFormat; dayHm: Intl.DateTimeFormat };
 
   t = Date.now() / 1000;
@@ -114,7 +141,7 @@ export class Engine {
   speed = 3600;
   waveSpeed = 1;
   shelter: number;
-  sim: Sim = { tide: null, surge: 0, waves: null };
+  sim: Sim = { tide: null, surge: 0, waves: null, weather: null };
   level = 0;
   runup = 0;
   private floodedLevel = NaN;
@@ -145,13 +172,18 @@ export class Engine {
     };
 
     const tier = pickTier();
+    this.lat = (region.bbox[1] + region.bbox[3]) / 2;
+    this.lon = (region.bbox[0] + region.bbox[2]) / 2;
+    this.qualityLevel = tier === 'high' ? 0 : 1;
     this.waveGrid = downsample(elev, width, height, terrain.cell_m, tier === 'high' ? 2 : 3);
     const scene = new Scene(canvas, {
       elev, width, height, extent,
       waveGrid: [this.waveGrid.width, this.waveGrid.height],
-      waterGrid: tier === 'high' ? 420 : 220,
+      waterGrid: QUALITY[this.qualityLevel].waterGrid,
       terrainStep: tier === 'high' && width * height <= 1_100_000 ? 1 : 2,
     });
+    this.baseTerrainStep = scene.quality.terrainStep;
+    scene.setQuality({ ...QUALITY[this.qualityLevel], dpr: Math.min(window.devicePixelRatio || 1, QUALITY[this.qualityLevel].dpr), terrainStep: this.baseTerrainStep });
     this.scene = scene;
     scene.mhhw = region.datums.mhhw;
     const [tx, tz_] = Scene.lonLatToWorld(region.bbox, extent, ...region.camera.target);
@@ -193,6 +225,7 @@ export class Engine {
     this.updateSwells();
     this.recomputeRunup();
     this.updateFlood(true);
+    this.updateSky();
     this.requestLight();
     this.prev = performance.now();
     this.raf = requestAnimationFrame(this.frame);
@@ -259,8 +292,21 @@ export class Engine {
     const base = this.sim.waves ?? this.primaryNow();
     this.setSim({ waves: { ...base, ...w } });
   }
+  /** Sandbox: override cloud, rain, wind or visibility. */
+  setSimWeather(w: Partial<Weather>) {
+    this.setSim({ weather: { ...(this.sim.weather ?? {}), ...w } });
+  }
+  setWeather(rows: WeatherRow[]) {
+    this.weatherRows = rows;
+    this.emit(true);
+  }
+  setQualityMode(mode: QualityMode) {
+    this.qualityMode = mode;
+    if (mode !== 'auto') this.applyQuality(mode);
+    this.emit(true);
+  }
   resetSim() {
-    this.sim = { tide: null, surge: 0, waves: null };
+    this.sim = { tide: null, surge: 0, waves: null, weather: null };
     this.setSim({});
   }
   /** Open-Meteo hourly partitions for the region; calibrated to the buoy when it is live. */
@@ -338,7 +384,11 @@ export class Engine {
           this.scene.setWaveFields(m.fields);
           this.bakePending = false;
           this.requestBake();
-        } else if (m.kind === 'light' && m.id === this.lightId) this.scene.setLight(m.map as LightMap);
+        } else if (m.kind === 'light') {
+          if (m.id === this.lightId) this.scene.setLight(m.map as LightMap);
+          this.lightPending = false;
+          this.requestLight(false);
+        }
       };
       this.worker.onerror = (err) => {
         console.warn('[waves] worker failed', err.message);
@@ -346,6 +396,7 @@ export class Engine {
         this.bakePending = false;
         this.bakedKey = '';
         this.requestBake();
+        this.lightPending = false;
         this.requestLight();
       };
     } catch {
@@ -371,15 +422,80 @@ export class Engine {
       }, 0);
   }
 
-  private requestLight() {
-    clearTimeout(this.lightTimer);
-    this.lightTimer = window.setTimeout(() => {
-      const id = ++this.lightId;
-      const { width, height, cell_m } = this.info.terrain;
-      const args = { elev: this.elev, width, height, cell: cell_m, exag: this.scene.exag, sun: this.scene.sun };
-      if (this.worker) this.worker.postMessage({ type: 'light', id, ...args });
-      else this.scene.setLight(bakeLight(args.elev, width, height, cell_m, args.exag, args.sun));
-    }, 250);
+  /** Re-bake shadows for the current key light (sun or moon). Keeps at most one bake in flight. */
+  private requestLight(force = true) {
+    if (this.lightPending) return;
+    const k = this.scene.sky.key;
+    const d = k[0] * this.litKey[0] + k[1] * this.litKey[1] + k[2] * this.litKey[2];
+    if (!force && d > Math.cos((1.5 * Math.PI) / 180)) return;
+    this.litKey = [...k];
+    this.lightPending = true;
+    const id = ++this.lightId;
+    const { width, height, cell_m } = this.info.terrain;
+    const sun: [number, number, number] = [...k];
+    const args = { elev: this.elev, width, height, cell: cell_m, exag: this.scene.exag, sun };
+    if (this.worker) this.worker.postMessage({ type: 'light', id, ...args });
+    else
+      this.lightTimer = window.setTimeout(() => {
+        this.scene.setLight(bakeLight(args.elev, width, height, cell_m, args.exag, sun));
+        this.lightPending = false;
+      }, 0);
+  }
+
+  private weatherNow(): Weather {
+    const live = weatherAt(this.weatherRows, this.t) ?? CLEAR;
+    return { ...live, ...(this.sim.weather ?? {}) };
+  }
+
+  private updateSky() {
+    const sun = sunPosition(this.t, this.lat, this.lon);
+    const moon = moonPosition(this.t, this.lat, this.lon);
+    const w = this.weatherNow();
+    this.scene.sky = skyState(sun, moon, moonPhase(this.t), w);
+    const wind = w.windMs;
+    const sea = this.slots[2];
+    this.scene.chop = Math.min(0.45, Math.max(sea ? sea.h * 0.25 : 0.05, wind / 30));
+  }
+
+  private applyQuality(level: number) {
+    this.qualityLevel = level;
+    const q = QUALITY[level];
+    this.scene.setQuality({ dpr: Math.min(window.devicePixelRatio || 1, q.dpr), waterGrid: q.waterGrid, terrainStep: level === 2 ? 2 : this.baseTerrainStep });
+    this.lastQualityChange = performance.now();
+  }
+
+  /** Frame-time governor: step quality down below ~40 fps, back up after a steady 57+. */
+  private govern(nowMs: number) {
+    this.frames++;
+    if (!this.fpsWindowStart) this.fpsWindowStart = nowMs;
+    const span = nowMs - this.fpsWindowStart;
+    if (span < 1500) return;
+    this.fps = (this.frames * 1000) / span;
+    this.frames = 0;
+    this.fpsWindowStart = nowMs;
+    if (this.qualityMode !== 'auto' || document.hidden) return;
+    if (nowMs - this.lastQualityChange < 3000) return;
+    if (this.fps < 40 && this.qualityLevel < 2) {
+      this.applyQuality(this.qualityLevel + 1);
+      this.goodSince = 0;
+    } else if (this.fps > 57 && this.qualityLevel > 0) {
+      if (!this.goodSince) this.goodSince = nowMs;
+      else if (nowMs - this.goodSince > 8000) {
+        this.applyQuality(this.qualityLevel - 1);
+        this.goodSince = 0;
+      }
+    } else this.goodSince = 0;
+  }
+
+  private sunText(): string {
+    const { hm } = this.fmt;
+    const alt = (t: number) => sunPosition(t, this.lat, this.lon).alt;
+    const up = alt(this.t) > -0.83;
+    for (let dt = 600; dt <= 26 * 3600; dt += 600) {
+      const a = alt(this.t + dt);
+      if (up ? a <= -0.83 : a > -0.83) return `${up ? 'Sunset' : 'Sunrise'} ${hm.format(new Date((this.t + dt) * 1000))}`;
+    }
+    return up ? 'Sun up all day' : 'Sun down all day';
   }
 
   private recomputeRunup() {
@@ -456,7 +572,10 @@ export class Engine {
     const trend = tideTrend(this.tides.turns, t);
     const live = this.slots.filter((s): s is Swell => !!s);
     const hs = combinedHs(live);
-    const simulated = this.sim.tide !== null || this.sim.surge !== 0 || this.sim.waves !== null;
+    const simulated = this.sim.tide !== null || this.sim.surge !== 0 || this.sim.waves !== null || this.sim.weather !== null;
+    const wx = this.weatherNow();
+    const sky = wx.rainMm > 2 ? 'Rain' : wx.rainMm > 0.2 ? 'Showers' : wx.cloud > 0.85 ? 'Overcast' : wx.cloud > 0.5 ? 'Mostly cloudy' : wx.cloud > 0.2 ? 'Partly cloudy' : this.scene.sky.night > 0.5 ? 'Clear night' : 'Clear';
+    const weather = `${sky} · wind ${Math.round(wx.windMs * 1.944)} kt ${compass(wx.windFrom)}${wx.visKm < 5 ? ` · fog, ${wx.visKm.toFixed(1)} km` : ''}`;
     let buoy: string;
     if (this.sim.waves) buoy = 'Your waves';
     else if (this.forecast.length)
@@ -495,6 +614,10 @@ export class Engine {
       sim: { ...this.sim },
       simulated,
       datums: { mhhw: datums.mhhw, msl: datums.msl },
+      weather,
+      sunText: this.sunText(),
+      wx,
+      quality: { mode: this.qualityMode, level: QUALITY_NAMES[this.qualityLevel], fps: Math.round(this.fps) },
       exag: this.scene.exag,
       waveExag: this.scene.waveExag,
       waveSpeed: this.waveSpeed,
@@ -535,6 +658,9 @@ export class Engine {
     scene.phases.set(this.phaseAcc);
     scene.level = this.level;
     scene.runup = this.runup;
+    this.updateSky();
+    this.requestLight(false);
+    this.govern(nowMs);
     const g = scene.elevationAtWorld(scene.camera.target[0], scene.camera.target[2]);
     scene.camera.target[1] = Math.max(g ?? 0, this.level) * scene.exag;
 

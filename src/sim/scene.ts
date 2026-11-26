@@ -4,9 +4,12 @@
 
 import * as THREE from 'three';
 import {
-  EARTH_FS, EARTH_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
+  EARTH_FS, EARTH_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import type { LightMap } from './lighting';
+import { CLEAR, skyState, type SkyState } from './sky';
+
+export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
 export type OrbitCamera = { target: [number, number, number]; yaw: number; pitch: number; distance: number };
 export type Pick = { x: number; z: number; u: number; v: number; cell: number };
@@ -94,6 +97,7 @@ export class Scene {
   /** Integrated omega * t mod 2pi per component (two per slot). */
   phases = new Float32Array(6);
   sun: [number, number, number] = [-0.8, 0.36, 0.42];
+  sky: SkyState = skyState({ alt: 20, az: 250 }, { alt: -20, az: 0 }, 0, CLEAR);
   camera: OrbitCamera;
 
   private renderer: THREE.WebGLRenderer;
@@ -104,6 +108,9 @@ export class Scene {
   private skyMat: THREE.RawShaderMaterial;
   private earthMat: THREE.RawShaderMaterial;
   private seaWallMat: THREE.RawShaderMaterial;
+  private rainMat: THREE.RawShaderMaterial;
+  private rainScene = new THREE.Scene();
+  private rainCam = new THREE.Camera();
   private uniforms: Record<string, THREE.IUniform>;
   private elevTex: THREE.DataTexture;
   private maskTex: THREE.DataTexture;
@@ -118,6 +125,7 @@ export class Scene {
   private invViewProj = new THREE.Matrix4();
   private disposables: Array<{ dispose(): void }> = [];
   private meshes: Record<string, THREE.Mesh> = {};
+  quality: Quality;
   private fog = new THREE.Color(0.36, 0.44, 0.51);
 
   constructor(canvas: HTMLCanvasElement, opts: {
@@ -206,6 +214,21 @@ export class Scene {
       uGridAngle: { value: 0.01 },
       uPixelAngle: { value: 0.001 },
       uBase: { value: 0 },
+      uSunColor: { value: new THREE.Vector3(1, 1, 1) },
+      uSunDisc: { value: new THREE.Vector3(0, 1, 0) },
+      uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
+      uMoonLit: { value: 0 },
+      uZenith: { value: new THREE.Vector3() },
+      uHorizon: { value: new THREE.Vector3() },
+      uAmbient: { value: new THREE.Vector3(0.5, 0.55, 0.6) },
+      uNight: { value: 0 },
+      uCloud: { value: 0 },
+      uRain: { value: 0 },
+      uWind: { value: new THREE.Vector2() },
+      uFogNear: { value: 5000 },
+      uFogFar: { value: 32000 },
+      uWindScreen: { value: new THREE.Vector2() },
+      uResolution: { value: new THREE.Vector2(1, 1) },
     };
     const mat = (vs: string, fs: string, extra: Partial<THREE.ShaderMaterialParameters> = {}) =>
       new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, uniforms: this.uniforms, ...extra });
@@ -214,6 +237,7 @@ export class Scene {
     this.earthMat = mat(EARTH_VS, EARTH_FS, { side: THREE.DoubleSide });
     this.waterMat = mat(WATER_VS, WATER_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
     this.seaWallMat = mat(SEA_WALL_VS, SEA_WALL_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
+    this.rainMat = mat(RAIN_VS, RAIN_FS, { transparent: true, depthWrite: false, depthTest: false });
 
     const step = Math.max(1, opts.terrainStep);
     const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step));
@@ -230,9 +254,35 @@ export class Scene {
     water.renderOrder = 1;
     seaWall.renderOrder = 2;
     this.scene.add(sky, terrain, earth, water, seaWall);
-    this.meshes = { sky, terrain, earth, water, seaWall };
+    const rainGeom = gridGeometry(2, 2);
+    const rain = new THREE.Mesh(rainGeom, this.rainMat);
+    rain.frustumCulled = false;
+    this.rainScene.add(rain);
+    this.meshes = { sky, terrain, earth, water, seaWall, rain };
+    this.quality = { dpr: this.renderer.getPixelRatio(), waterGrid: opts.waterGrid, terrainStep: step };
+    this.disposables.push(rainGeom, this.rainMat);
     this.disposables.push(terrainGeom, waterGeom, skyGeom, wallGeom, this.skyMat, this.terrainMat, this.earthMat,
       this.waterMat, this.seaWallMat, this.elevTex, this.maskTex, this.lightTex, this.imageTex, ...this.waveTex, ...this.prevTex);
+  }
+
+  /** Trade detail for speed: pixel ratio, water grid density, terrain mesh step. */
+  setQuality(q: Quality) {
+    const prev = this.quality;
+    this.quality = q;
+    if (q.dpr !== prev.dpr) this.renderer.setPixelRatio(q.dpr);
+    if (q.waterGrid !== prev.waterGrid) {
+      const g = gridGeometry(q.waterGrid, q.waterGrid);
+      this.meshes.water.geometry.dispose();
+      this.meshes.water.geometry = g;
+      this.gridRows = q.waterGrid;
+      this.disposables.push(g);
+    }
+    if (q.terrainStep !== prev.terrainStep) {
+      const g = gridGeometry(Math.ceil(this.width / q.terrainStep), Math.ceil(this.height / q.terrainStep));
+      this.meshes.terrain.geometry.dispose();
+      this.meshes.terrain.geometry = g;
+      this.disposables.push(g);
+    }
   }
 
   /** Upload new refraction fields (see waves.ts) for all three slots, cross-fading from the last ones. */
@@ -336,7 +386,27 @@ export class Scene {
     u.uLevel.value = this.level;
     u.uTime.value = time;
     (u.uEye.value as THREE.Vector3).set(...eye);
-    (u.uSun.value as THREE.Vector3).set(...this.sun).normalize();
+    const sk = this.sky;
+    (u.uSun.value as THREE.Vector3).set(...sk.key).normalize();
+    (u.uSunColor.value as THREE.Vector3).set(...sk.keyColor);
+    (u.uSunDisc.value as THREE.Vector3).set(...sk.sunDir);
+    (u.uMoonDir.value as THREE.Vector3).set(...sk.moonDir);
+    u.uMoonLit.value = sk.moonLit;
+    (u.uZenith.value as THREE.Vector3).set(...sk.zenith);
+    (u.uHorizon.value as THREE.Vector3).set(...sk.horizon);
+    (u.uAmbient.value as THREE.Vector3).set(...sk.ambient);
+    (u.uFogColor.value as THREE.Vector3).set(...sk.horizon);
+    this.renderer.setClearColor(new THREE.Color(...sk.horizon), 1);
+    u.uNight.value = sk.night;
+    u.uCloud.value = sk.cloud;
+    u.uRain.value = sk.rain;
+    (u.uWind.value as THREE.Vector2).set(...sk.wind);
+    u.uFogNear.value = sk.fogNear;
+    u.uFogFar.value = sk.fogFar;
+    // Wind across the screen, for the rain's slant.
+    const right = new THREE.Vector3().setFromMatrixColumn(this.view.matrixWorld, 0);
+    (u.uWindScreen.value as THREE.Vector2).set(right.x * sk.wind[0] + right.z * sk.wind[1], 0);
+    (u.uResolution.value as THREE.Vector2).set(this.canvas.clientWidth, this.canvas.clientHeight);
     u.uUseImagery.value = this.hasImagery && this.useImagery;
     u.uShowIntertidal.value = this.showIntertidal;
     u.uShowSwash.value = this.showSwash;
@@ -360,6 +430,11 @@ export class Scene {
       } else sw[i].set(0, 10, 0.6, 0);
     }
     this.renderer.render(this.scene, this.view);
+    if (sk.rain > 0.01) {
+      this.renderer.autoClear = false;
+      this.renderer.render(this.rainScene, this.rainCam);
+      this.renderer.autoClear = true;
+    }
   }
 
   elevationAtWorld(x: number, z: number): number | null {
