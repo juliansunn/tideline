@@ -6,6 +6,8 @@ import { autoFrame } from '@/sim/frame';
 import { FT } from '@/sim/physics';
 import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
 import type { MarineHourLike } from '@/sim/waves';
+import { World } from '@/sim/world';
+import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 
 async function getJSON<T>(url: string): Promise<T> {
   const res = await fetch(url);
@@ -42,8 +44,11 @@ export type SceneManifest = {
   imagery: string;
 };
 
-type Source = { regionId: string } | { spot: { lat: number; lon: number; name?: string } };
-type Loaded = { info: RegionInfo; elev: Float32Array; tides: TideWindow; waves: WavesPayload | { error: string }; imagery: HTMLImageElement | null };
+type Source = { regionId: string } | { spot: { lat: number; lon: number; name?: string } } | { explore: { lat: number; lon: number; name?: string } };
+type Loaded = {
+  info: RegionInfo; elev: Float32Array; tides: TideWindow; waves: WavesPayload | { error: string };
+  imagery: HTMLImageElement | HTMLCanvasElement | null; world?: World; explore?: { waveFactor: number };
+};
 
 async function loadRegion(id: string, progress: (s: string) => void): Promise<Loaded> {
   const base = `/regions/${id}`;
@@ -97,6 +102,114 @@ async function loadSpot(lat: number, lon: number, name: string | undefined, prog
   return { info, elev, tides, waves: wv, imagery };
 }
 
+/** Explore mode: a streamed 3×3 window of grid tiles around the point. */
+async function loadExplore(lat: number, lon: number, name: string | undefined, progress: (s: string) => void): Promise<Loaded> {
+  progress('Sketching the coast…');
+  const { band, i, j } = gridIndex(lat, lon);
+  const small = window.innerWidth < 720 || (navigator.hardwareConcurrency ?? 8) <= 4;
+  const world = new World({
+    band, dLon: gridDLon(band), dLat: GRID_DLAT, ci: i, cj: j, navd88: 0,
+    res: small ? 2 : 1, imgW: small ? 1024 : 1536, latRef: (j + 0.5) * GRID_DLAT,
+  });
+  // The coarse sketch and the tide station lookup run side by side; full
+  // tiles stream in after the first frame.
+  const sketch = world.sketch();
+  const m = await getJSON<SceneManifest>(`/api/scene?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`);
+  const [tides, waves] = await Promise.all([
+    getJSON<TideWindow>(`/api/tides?station=${m.tide_station}`),
+    m.buoys.length
+      ? getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}`).catch((err: Error) => ({ error: err.message }))
+      : Promise.resolve({ error: 'no buoy nearby' }),
+    sketch,
+  ]);
+  world.start(m.datums.navd88);
+  const bbox = world.bbox();
+  const cell = world.cell;
+  const extent: [number, number] = [cell[0] * (world.W - 1), cell[1] * (world.H - 1)];
+  const tx = ((lon - bbox[0]) / (bbox[2] - bbox[0])) * extent[0];
+  const tz = ((bbox[3] - lat) / (bbox[3] - bbox[1])) * extent[1];
+  const f = autoFrame(world.elev, world.W, world.H, cell, tx, tz);
+  const shelter = 0.85;
+  const info: RegionInfo = {
+    region: {
+      id: `explore-${band}-${i}-${j}`, name: name || m.name, bbox, tide_station: m.tide_station, tide_station_name: m.tide_station_name,
+      datums: m.datums, datum_source: m.datum_source, buoys: m.buoys, shelter, beach_slope: f.slope, time_zone: m.time_zone,
+      camera: { target: [lon, lat], heading: (-f.yaw * 180) / Math.PI, pitch: (f.pitch * 180) / Math.PI, distance: f.distance },
+    },
+    terrain: { width: world.W, height: world.H, cell_m: cell, sources: ['NOAA NCEI DEM mosaic'], imagery: true },
+    demo: false,
+  };
+  const wv = 'error' in waves ? waves : { ...waves, shelter, beach_slope: f.slope };
+  return { info, elev: world.elev, tides, waves: wv, imagery: world.canvas, world, explore: { waveFactor: small ? 2 : 4 } };
+}
+
+/** Keeps the tile window centred on the camera and streams tiles into the engine. */
+function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void) {
+  let pending = { elev: false, image: false };
+  let timer = 0;
+  const flush = () => {
+    timer = 0;
+    if (pending.elev) engine.terrainChanged();
+    if (pending.image) engine.imageryChanged();
+    pending = { elev: false, image: false };
+    onTiles(`${world.loadedCount()}/9 tiles`);
+  };
+  world.onChange = (w) => {
+    pending.elev ||= w.elev;
+    pending.image ||= w.image;
+    if (!timer) timer = window.setTimeout(flush, 350);
+  };
+  const check = window.setInterval(() => {
+    const t = engine.scene.camera.target;
+    const ext = engine.scene.extent;
+    const fx = t[0] / ext[0], fz = t[2] / ext[1];
+    const m = 0.08; // hysteresis: go a little past the tile edge before shifting
+    const di = fx < 1 / 3 - m ? -1 : fx > 2 / 3 + m ? 1 : 0;
+    const dj = fz < 1 / 3 - m ? 1 : fz > 2 / 3 + m ? -1 : 0;
+    if (!world.shift(di, dj)) return;
+    engine.shiftWorld(di, dj, world.tileM, world.bbox());
+    engine.terrainChanged();
+    engine.imageryChanged();
+    onTiles(`${world.loadedCount()}/9 tiles`);
+  }, 250);
+  // WASD / arrow-free travel: glide the camera target along the view.
+  const keys = new Set<string>();
+  let raf = 0, prev = 0;
+  const step = (now: number) => {
+    const dt = Math.min(0.05, (now - prev) / 1000);
+    prev = now;
+    const cam = engine.scene.camera;
+    const f = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
+    const r = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+    if (f || r) {
+      const v = cam.distance * 0.45 * dt * (keys.has('ShiftLeft') ? 3 : 1);
+      cam.target[0] += (Math.cos(cam.yaw) * r - Math.sin(cam.yaw) * f) * v;
+      cam.target[2] += (-Math.sin(cam.yaw) * r - Math.cos(cam.yaw) * f) * v;
+      const ext = engine.scene.extent;
+      cam.target[0] = Math.min(ext[0], Math.max(0, cam.target[0]));
+      cam.target[2] = Math.min(ext[1], Math.max(0, cam.target[2]));
+    }
+    raf = keys.size ? requestAnimationFrame(step) : 0;
+  };
+  const down = (e: KeyboardEvent) => {
+    if ((e.target as HTMLElement).closest('input, select, textarea')) return;
+    if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft'].includes(e.code)) return;
+    keys.add(e.code);
+    if (!raf) { prev = performance.now(); raf = requestAnimationFrame(step); }
+  };
+  const up = (e: KeyboardEvent) => keys.delete(e.code);
+  window.addEventListener('keydown', down);
+  window.addEventListener('keyup', up);
+  return () => {
+    window.clearInterval(check);
+    window.clearTimeout(timer);
+    cancelAnimationFrame(raf);
+    window.removeEventListener('keydown', down);
+    window.removeEventListener('keyup', up);
+    world.dispose();
+  };
+}
+
 const SPEEDS = [
   { value: 1800, label: '30 min/s' },
   { value: 3600, label: '1 h/s' },
@@ -110,31 +223,41 @@ export default function Viewer(props: Source) {
   const chartRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<Engine | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
-  const [meta, setMeta] = useState<{ name: string; demo: boolean; sources: string; spot: boolean } | null>(null);
+  const [meta, setMeta] = useState<{ name: string; demo: boolean; sources: string; spot: boolean; exploreHref: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState('Loading…');
   const [viewOpen, setViewOpen] = useState(false);
   const [simOpen, setSimOpen] = useState(false);
-  const key = 'regionId' in props ? props.regionId : `${props.spot.lat},${props.spot.lon}`;
+  const [tiles, setTiles] = useState<string | null>(null);
+  const key = 'regionId' in props ? props.regionId : 'spot' in props ? `${props.spot.lat},${props.spot.lon}` : `x${props.explore.lat},${props.explore.lon}`;
 
   useEffect(() => {
     let cancelled = false;
+    let cleanupWorld: (() => void) | null = null;
     (async () => {
       const data = 'regionId' in props
         ? await loadRegion(props.regionId, setProgress)
-        : await loadSpot(props.spot.lat, props.spot.lon, props.spot.name, setProgress);
+        : 'spot' in props
+          ? await loadSpot(props.spot.lat, props.spot.lon, props.spot.name, setProgress)
+          : await loadExplore(props.explore.lat, props.explore.lon, props.explore.name, setProgress);
       if (cancelled || !sceneRef.current || !chartRef.current) return;
       const { region, terrain } = data.info;
       setMeta({
         name: region.name,
         demo: data.info.demo,
         spot: !('regionId' in props),
+        exploreHref: 'explore' in props ? null : `/explore/${region.camera.target[1].toFixed(4)},${region.camera.target[0].toFixed(4)}?name=${encodeURIComponent(region.name)}`,
         sources:
           `Elevation: ${terrain.sources.join('; ')}. Tides: ${data.tides.method}, station ${data.tides.station} (${region.tide_station_name}). ` +
           `Datums: ${region.datum_source}.` + (terrain.imagery ? ' Imagery: USGS NAIP.' : ''),
       });
       const engine = new Engine(sceneRef.current, chartRef.current, data, setSnap);
       engineRef.current = engine;
+      if (data.world) {
+        const detach = attachWorld(engine, data.world, setTiles);
+        cleanupWorld = detach;
+        setTiles(`${data.world.loadedCount()}/9 tiles`);
+      }
       if (process.env.NODE_ENV !== 'production') (window as unknown as { __tideline: Engine }).__tideline = engine;
       // Swell partitions over time (Open-Meteo) for the scene's centre. Optional.
       const [w, s, e, n] = region.bbox;
@@ -162,6 +285,7 @@ export default function Viewer(props: Source) {
     window.addEventListener('keydown', onKey);
     return () => {
       cancelled = true;
+      cleanupWorld?.();
       window.removeEventListener('keydown', onKey);
       engineRef.current?.dispose();
       engineRef.current = null;
@@ -199,6 +323,8 @@ export default function Viewer(props: Source) {
           <div><dt>Runup</dt><dd>{s?.runup ?? '—'}</dd><dd className="sub">{s?.reach}</dd></div>
         </dl>
         <p className="sky-line">{s ? `${s.weather} · ${s.sunText}` : ''}</p>
+        {tiles && <p className="explore-line">Exploring · {tiles} loaded · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or right-drag to travel</p>}
+        {meta?.exploreHref && <p className="explore-line"><a href={meta.exploreHref}>Explore along the coast →</a></p>}
         <p className="status" data-tone={s?.status.tone ?? ''}>{s?.status.text}</p>
         <ul className="legend" aria-label="Map key">
           <li><i className="sw water" />Sea at this tide</li>

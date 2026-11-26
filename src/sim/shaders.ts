@@ -29,6 +29,7 @@ uniform float uFogNear;
 uniform float uFogFar;
 uniform float uTime;
 uniform vec3 uFogColor;
+uniform float uEdgeFade; // explore mode: haze over the last metres of the loaded world
 float elevAt(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
 float elevSmooth(vec2 uv) {
   vec2 f = clamp(uv, 0.0, 1.0) * vec2(uSize - 1);
@@ -85,6 +86,10 @@ vec3 applyFog(vec3 col, vec3 pos) {
   float d = length(pos - uEye);
   // Exponential haze scaled to visibility (stretched 2x so a foggy scene stays readable).
   float f = (1.0 - exp(-2.2 * max(d - uFogNear, 0.0) / (uFogFar * 2.0))) * 0.9;
+  if (uEdgeFade > 0.0) {
+    float e = min(min(pos.x, uExtent.x - pos.x), min(pos.z, uExtent.y - pos.z));
+    f = max(f, 1.0 - smoothstep(0.0, uEdgeFade, e));
+  }
   return mix(col, uFogColor, f);
 }
 `;
@@ -650,7 +655,7 @@ void main() {
   vH = aH;
   vec4 mv = modelViewMatrix * vec4(pos, 1.0);
   gl_Position = projectionMatrix * mv;
-  gl_PointSize = clamp(22.0 / (-mv.z * uPixelAngle), 2.5, 18.0);
+  gl_PointSize = clamp(12.0 / (-mv.z * uPixelAngle), 2.0, 10.0);
 }`;
 
 export const FOCUS_FS = /* glsl */ `${COMMON}

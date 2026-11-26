@@ -79,7 +79,9 @@ export type EngineData = {
   elev: Float32Array;
   tides: TideWindow;
   waves: WavesPayload | { error: string };
-  imagery: HTMLImageElement | null;
+  imagery: HTMLImageElement | HTMLCanvasElement | null;
+  /** Explore mode: a streamed 3×3 tile window (see world.ts). */
+  explore?: { waveFactor: number };
 };
 
 export type Tier = 'high' | 'medium';
@@ -91,7 +93,7 @@ export function pickTier(): Tier {
 type Slots = Array<Swell | null>;
 
 export class Engine {
-  private scene: Scene;
+  readonly scene: Scene;
   private chart: TideChart;
   private tides: TideWindow;
   private waves: WavesPayload | null;
@@ -119,6 +121,7 @@ export class Engine {
   private focusKey = '';
   private lastFocus = 0;
   private waveGrid: WaveGrid;
+  private waveFactor: number;
   private worker: Worker | null = null;
   private bakeId = 0;
   private bakePending = false;
@@ -181,7 +184,8 @@ export class Engine {
     this.lat = (region.bbox[1] + region.bbox[3]) / 2;
     this.lon = (region.bbox[0] + region.bbox[2]) / 2;
     this.qualityLevel = tier === 'high' ? 0 : 1;
-    this.waveGrid = downsample(elev, width, height, terrain.cell_m, tier === 'high' ? 2 : 3);
+    this.waveFactor = data.explore?.waveFactor ?? (tier === 'high' ? 2 : 3);
+    this.waveGrid = downsample(elev, width, height, terrain.cell_m, this.waveFactor);
     const scene = new Scene(canvas, {
       elev, width, height, extent,
       waveGrid: [this.waveGrid.width, this.waveGrid.height],
@@ -200,6 +204,7 @@ export class Engine {
       distance: region.camera.distance,
     });
     if (data.imagery) scene.setImagery(data.imagery);
+    if (data.explore) scene.setExplore(true);
 
     this.seeds = findOceanSeeds(elev, width, height);
     this.mask = new Uint8Array(width * height * 2);
@@ -235,6 +240,62 @@ export class Engine {
     this.requestLight();
     this.prev = performance.now();
     this.raf = requestAnimationFrame(this.frame);
+  }
+
+  // --- explore mode ---
+  imageryChanged() {
+    this.scene.imageryChanged();
+  }
+
+  /** The elevation array changed in place: re-derive everything built on it. */
+  terrainChanged() {
+    const { width, height, cell_m } = this.info.terrain;
+    this.scene.elevChanged();
+    this.waveGrid = downsample(this.elev, width, height, cell_m, this.waveFactor);
+    this.worker?.postMessage({ type: 'grid', grid: this.waveGrid });
+    // Ignore bakes in flight for the old terrain.
+    this.bakeId++;
+    this.bakePending = false;
+    this.bakedKey = '';
+    this.lightId++;
+    this.lightPending = false;
+    this.seeds = findOceanSeeds(this.elev, width, height);
+    const hi = flood(this.elev, width, height, this.seeds, this.info.region.datums.mhhw, 0, 0).mask;
+    for (let i = 0; i < this.reachMhhw.length; i++) this.reachMhhw[i] = hi[i * 2];
+    this.updateFlood(true);
+    this.requestBake();
+    this.requestLight(true);
+    this.focusKey = '';
+    this.lastFocus = 0;
+  }
+
+  /** The tile window moved by (di, dj) tiles east/north: move the camera and the
+   *  baked fields with it so nothing on screen jumps. Call terrainChanged() after. */
+  shiftWorld(di: number, dj: number, tileM: [number, number], bbox: [number, number, number, number]) {
+    const t = this.scene.camera.target;
+    t[0] -= di * tileM[0];
+    t[2] += dj * tileM[1];
+    this.info.region.bbox = bbox;
+    const { width: gw, height: gh } = this.waveGrid;
+    const gx = Math.round((di * gw) / 3), gy = Math.round((-dj * gh) / 3);
+    const shifted = this.fields.map((f) => {
+      if (!f) return null;
+      const out = new Float32Array(f.length);
+      for (let y = 0; y < gh; y++) {
+        const sy = y + gy;
+        if (sy < 0 || sy >= gh) continue;
+        for (let x = 0; x < gw; x++) {
+          const sx = x + gx;
+          if (sx < 0 || sx >= gw) continue;
+          out.set(f.subarray((sy * gw + sx) * 4, (sy * gw + sx) * 4 + 4), (y * gw + x) * 4);
+        }
+      }
+      return out;
+    });
+    this.fields = shifted;
+    this.scene.setWaveFields(shifted, true);
+    this.scene.shiftLight(di / 3, -dj / 3);
+    this.closeProbe();
   }
 
   // --- controls ---

@@ -234,6 +234,7 @@ export class Scene {
       uWind: { value: new THREE.Vector2() },
       uFogNear: { value: 5000 },
       uFogFar: { value: 32000 },
+      uEdgeFade: { value: 0 },
       uWindScreen: { value: new THREE.Vector2() },
       uResolution: { value: new THREE.Vector2(1, 1) },
     };
@@ -300,7 +301,7 @@ export class Scene {
   }
 
   /** Upload new refraction fields (see waves.ts) for all three slots, cross-fading from the last ones. */
-  setWaveFields(fields: Array<Float32Array | null>) {
+  setWaveFields(fields: Array<Float32Array | null>, instant = false) {
     // Whatever is on screen right now becomes "previous".
     const showing = this.fade >= 0.5 ? this.waveTex : this.prevTex;
     const spare = showing === this.waveTex ? this.prevTex : this.waveTex;
@@ -321,6 +322,14 @@ export class Scene {
     [u.uWave0, u.uWave1, u.uWave2].forEach((x, i) => (x.value = this.waveTex[i]));
     [u.uWaveP0, u.uWaveP1, u.uWaveP2].forEach((x, i) => (x.value = this.prevTex[i]));
     this.fade = 0;
+    if (instant) {
+      // A world shift: no cross-fade from the old (now misplaced) fields.
+      this.prevTex.forEach((t, i) => {
+        (t.image.data as Float32Array).set(this.waveTex[i].image.data as Float32Array);
+        t.needsUpdate = true;
+      });
+      this.fade = 1;
+    }
   }
 
   setLight(map: LightMap) {
@@ -334,7 +343,47 @@ export class Scene {
     this.uniforms.uLight.value = tex;
   }
 
-  setImagery(image: HTMLImageElement) {
+  /** Explore mode: no cut-away walls; the world's edge dissolves into haze. */
+  setExplore(on: boolean) {
+    this.meshes.earth.visible = !on;
+    this.meshes.seaWall.visible = !on;
+    this.uniforms.uEdgeFade.value = on ? Math.min(this.extent[0], this.extent[1]) * 0.22 : 0;
+  }
+
+  /** The elevation array was edited in place (explore mode streaming). */
+  elevChanged() {
+    let mn = Infinity;
+    for (let i = 0; i < this.elev.length; i += 7) mn = Math.min(mn, this.elev[i]);
+    this.minElev = mn;
+    this.elevTex.needsUpdate = true;
+  }
+
+  imageryChanged() {
+    this.imageTex.needsUpdate = true;
+  }
+
+  /** Shift the shadow map with the world (fractions of the extent), until it re-bakes. */
+  shiftLight(fx: number, fz: number) {
+    const img = this.lightTex.image as { data: Uint8Array; width: number; height: number };
+    if (img.width < 2) return;
+    const { data, width: w, height: h } = img;
+    const dx = Math.round(fx * w), dz = Math.round(fz * h);
+    const out = new Uint8Array(data.length).fill(255);
+    for (let y = 0; y < h; y++) {
+      const sy = y + dz;
+      if (sy < 0 || sy >= h) continue;
+      for (let x = 0; x < w; x++) {
+        const sx = x + dx;
+        if (sx < 0 || sx >= w) continue;
+        out[(y * w + x) * 2] = data[(sy * w + sx) * 2];
+        out[(y * w + x) * 2 + 1] = data[(sy * w + sx) * 2 + 1];
+      }
+    }
+    data.set(out);
+    this.lightTex.needsUpdate = true;
+  }
+
+  setImagery(image: HTMLImageElement | HTMLCanvasElement) {
     const tex = new THREE.Texture(image);
     tex.flipY = false; // row 0 is north, like the heightmap
     tex.generateMipmaps = true;

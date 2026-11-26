@@ -1,0 +1,281 @@
+// Explore mode: a 3×3 window of fixed grid tiles around the camera, stitched
+// into one elevation array and one imagery canvas that the engine renders as
+// a single scene. Tiles stream in (centre first), a coarse 3×3 block fills
+// the gaps meanwhile, the next ring is prefetched, and crossing into a
+// neighbouring tile shifts the window by one tile (see Engine.shiftWorld).
+
+export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
+const COARSE = { w: 360, h: 240 }; // the 3×3 block at 1/8 resolution
+const MAX_TILES = 30;
+
+export type WorldOpts = { band: number; dLon: number; dLat: number; ci: number; cj: number; navd88: number; res: 1 | 2; imgW: number; latRef: number };
+type Key = string;
+const key = (i: number, j: number): Key => i + ',' + j;
+
+export class World {
+  readonly W: number;
+  readonly H: number;
+  readonly tw: number;
+  readonly th: number;
+  readonly iw: number;
+  readonly ih: number;
+  readonly elev: Float32Array;
+  readonly canvas: HTMLCanvasElement;
+  /** Tile size in metres (x east, z south). */
+  readonly tileM: [number, number];
+  ci: number;
+  cj: number;
+  onChange: (what: { elev: boolean; image: boolean }) => void = () => {};
+  sources = new Set<string>();
+  private ctx: CanvasRenderingContext2D;
+  private full = new Map<Key, Float32Array>();
+  private imgs = new Map<Key, ImageBitmap | null>();
+  private coarse = new Map<Key, Float32Array>();
+  private coarseImg = new Map<Key, ImageBitmap | null>();
+  private failed = new Set<string>();
+  private queue: string[] = [];
+  private inflight = new Set<string>();
+  private disposed = false;
+
+  constructor(readonly opts: WorldOpts) {
+    const r = opts.res;
+    this.tw = TILE.w / r;
+    this.th = TILE.h / r;
+    this.W = this.tw * 3;
+    this.H = this.th * 3;
+    this.elev = new Float32Array(this.W * this.H).fill(-30);
+    const M = 111_132;
+    this.tileM = [opts.dLon * M * Math.cos((opts.latRef * Math.PI) / 180), opts.dLat * M];
+    this.iw = opts.imgW;
+    this.ih = Math.round((opts.imgW * this.tileM[1]) / this.tileM[0]);
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.iw * 3;
+    this.canvas.height = this.ih * 3;
+    this.ctx = this.canvas.getContext('2d')!;
+    this.ctx.fillStyle = '#5d6b70';
+    this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    this.ci = opts.ci;
+    this.cj = opts.cj;
+  }
+
+  /** Metres per composite cell. */
+  get cell(): [number, number] {
+    return [this.tileM[0] / this.tw, this.tileM[1] / this.th];
+  }
+
+  /** Lon/lat box of the current 3×3 window. */
+  bbox(): [number, number, number, number] {
+    const { dLon, dLat } = this.opts;
+    return [(this.ci - 1) * dLon, (this.cj - 1) * dLat, (this.ci + 2) * dLon, (this.cj + 2) * dLat];
+  }
+
+  private url(kind: 'terrain' | 'imagery', i: number, j: number, coarse = false) {
+    return `/api/scene/${kind}?band=${this.opts.band}&i=${i}&j=${j}${coarse ? '&coarse=1' : ''}`;
+  }
+
+  /** Fetch the coarse 3×3 block (fast: one small request). */
+  sketch() {
+    return this.loadCoarse(this.ci, this.cj);
+  }
+
+  /** First paint from what is in (the coarse block), then stream the tiles. */
+  start(navd88: number) {
+    (this.opts as { navd88: number }).navd88 = navd88;
+    this.rebuild();
+    this.schedule();
+  }
+
+  /** Coarse terrain resolves the promise; the coarse image paints when it lands. */
+  private async loadCoarse(i: number, j: number) {
+    const k = key(i, j);
+    if (this.coarse.has(k)) return;
+    if (!this.coarseImg.has(k)) {
+      this.coarseImg.set(k, null);
+      void this.bitmap(this.url('imagery', i, j, true)).then((img) => {
+        if (!img || this.disposed) return;
+        this.coarseImg.set(k, img);
+        let any = false;
+        for (let dj = -1; dj <= 1; dj++)
+          for (let di = -1; di <= 1; di++)
+            if (!this.imgs.get(key(this.ci + di, this.cj + dj))) { this.place(this.ci + di, this.cj + dj, false, true); any = true; }
+        if (any) this.onChange({ elev: false, image: true });
+      });
+    }
+    const elev = await fetch(this.url('terrain', i, j, true)).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+    if (elev) this.coarse.set(k, new Float32Array(elev));
+  }
+
+  private async bitmap(url: string): Promise<ImageBitmap | null> {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) return null;
+      return await createImageBitmap(await r.blob());
+    } catch {
+      return null;
+    }
+  }
+
+  /** kind t = terrain, i = imagery. */
+  private async loadTile(kind: 't' | 'i', i: number, j: number) {
+    const k = key(i, j);
+    const id = kind + k;
+    if (this.inflight.has(id) || this.failed.has(id) || (kind === 't' ? this.full.has(k) : this.imgs.has(k))) return;
+    this.inflight.add(id);
+    try {
+      if (kind === 't') {
+        const r = await fetch(this.url('terrain', i, j));
+        if (!r.ok) throw new Error('terrain ' + r.status);
+        (r.headers.get('x-sources') ?? '').split('; ').filter(Boolean).forEach((s) => this.sources.add(s));
+        this.full.set(k, new Float32Array(await r.arrayBuffer()));
+        this.trim(this.full);
+      } else {
+        this.imgs.set(k, await this.bitmap(this.url('imagery', i, j)));
+        this.trim(this.imgs);
+      }
+    } catch {
+      this.failed.add(id);
+    } finally {
+      this.inflight.delete(id);
+    }
+    if (this.disposed) return;
+    if (Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1) {
+      this.place(i, j, kind === 't', kind === 'i');
+      this.onChange({ elev: kind === 't', image: kind === 'i' });
+    }
+  }
+
+  /** Least recently added first; never drop tiles in the current window. */
+  private trim<T>(m: Map<Key, T>) {
+    if (m.size <= MAX_TILES) return;
+    for (const k of m.keys()) {
+      const [i, j] = k.split(',').map(Number);
+      if (Math.abs(i - this.ci) > 2 || Math.abs(j - this.cj) > 2) m.delete(k);
+      if (m.size <= MAX_TILES) break;
+    }
+  }
+
+  /** Download order: the window (nearest first), then the ring around it. */
+  private schedule() {
+    const want: Array<[number, number, number]> = [];
+    for (let dj = -2; dj <= 2; dj++)
+      for (let di = -2; di <= 2; di++) want.push([this.ci + di, this.cj + dj, Math.max(Math.abs(di), Math.abs(dj)) * 10 + Math.abs(di) + Math.abs(dj)]);
+    want.sort((a, b) => a[2] - b[2]);
+    this.queue = want.flatMap(([i, j]) => ['t' + key(i, j), 'i' + key(i, j)]);
+    this.pump();
+  }
+
+  private pump() {
+    while (this.inflight.size < 4 && this.queue.length && !this.disposed) {
+      const id = this.queue.shift()!;
+      const [i, j] = id.slice(1).split(',').map(Number);
+      void this.loadTile(id[0] as 't' | 'i', i, j).then(() => this.pump());
+    }
+  }
+
+  /** Move the window by whole tiles; returns false if nothing moved. */
+  shift(di: number, dj: number) {
+    if (!di && !dj) return false;
+    this.ci += di;
+    this.cj += dj;
+    void this.loadCoarse(this.ci, this.cj).then(() => {
+      // Fill any gaps in the new window from the fresh coarse block.
+      let any = false;
+      for (let dj2 = -1; dj2 <= 1; dj2++)
+        for (let di2 = -1; di2 <= 1; di2++)
+          if (!this.full.has(key(this.ci + di2, this.cj + dj2))) { this.place(this.ci + di2, this.cj + dj2, true, true); any = true; }
+      if (any) this.onChange({ elev: true, image: true });
+    });
+    this.rebuild();
+    this.schedule();
+    return true;
+  }
+
+  /** Redraw the whole window from what is cached. */
+  rebuild() {
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) this.place(this.ci + di, this.cj + dj, true, true);
+  }
+
+  /** Window slot of tile (i, j): column from the west, row from the north. */
+  private slot(i: number, j: number): [number, number] {
+    return [i - (this.ci - 1), this.cj + 1 - j];
+  }
+
+  private place(i: number, j: number, elev: boolean, image: boolean) {
+    const [col, row] = this.slot(i, j);
+    if (col < 0 || col > 2 || row < 0 || row > 2) return;
+    const k = key(i, j);
+    if (elev) {
+      const full = this.full.get(k);
+      const off = this.opts.navd88;
+      const { tw, th, W } = this;
+      const r = this.opts.res;
+      if (full) {
+        for (let y = 0; y < th; y++) {
+          const o = (row * th + y) * W + col * tw;
+          if (r === 1) for (let x = 0; x < tw; x++) this.elev[o + x] = full[y * TILE.w + x] + off;
+          else
+            for (let x = 0; x < tw; x++) {
+              const s = 2 * y * TILE.w + 2 * x;
+              this.elev[o + x] = (full[s] + full[s + 1] + full[s + TILE.w] + full[s + TILE.w + 1]) / 4 + off;
+            }
+        }
+      } else this.placeCoarse(i, j, col, row);
+    }
+    if (image) {
+      const img = this.imgs.get(k);
+      const x = col * this.iw, y = row * this.ih;
+      if (img) this.ctx.drawImage(img, x, y, this.iw, this.ih);
+      else {
+        const c = this.coarseFor(i, j, this.coarseImg);
+        if (c) {
+          const [bi, bj, bm] = c;
+          const sx = ((i - (bi - 1)) * bm.width) / 3, sy = ((bj + 1 - j) * bm.height) / 3;
+          this.ctx.drawImage(bm, sx, sy, bm.width / 3, bm.height / 3, x, y, this.iw, this.ih);
+        }
+      }
+    }
+  }
+
+  private coarseFor<T>(i: number, j: number, m: Map<Key, T | null>): [number, number, T] | null {
+    for (const [k, v] of m) {
+      if (!v) continue;
+      const [bi, bj] = k.split(',').map(Number);
+      if (Math.abs(i - bi) <= 1 && Math.abs(j - bj) <= 1) return [bi, bj, v];
+    }
+    return null;
+  }
+
+  /** Bilinear upsample of the coarse block into a slot that has no full tile yet. */
+  private placeCoarse(i: number, j: number, col: number, row: number) {
+    const c = this.coarseFor(i, j, this.coarse);
+    if (!c) return;
+    const [bi, bj, g] = c;
+    const { tw, th, W } = this;
+    const ox = (i - (bi - 1)) * (COARSE.w / 3), oy = (bj + 1 - j) * (COARSE.h / 3);
+    const sx = COARSE.w / 3 / tw, sy = COARSE.h / 3 / th;
+    const off = this.opts.navd88;
+    for (let y = 0; y < th; y++) {
+      const fy = Math.min(COARSE.h - 1.001, Math.max(0, oy + (y + 0.5) * sy - 0.5));
+      const y0 = Math.floor(fy), ty = fy - y0;
+      const o = (row * th + y) * W + col * tw;
+      for (let x = 0; x < tw; x++) {
+        const fx = Math.min(COARSE.w - 1.001, Math.max(0, ox + (x + 0.5) * sx - 0.5));
+        const x0 = Math.floor(fx), tx = fx - x0;
+        const a = g[y0 * COARSE.w + x0], b = g[y0 * COARSE.w + x0 + 1], c2 = g[(y0 + 1) * COARSE.w + x0], d = g[(y0 + 1) * COARSE.w + x0 + 1];
+        this.elev[o + x] = (a * (1 - tx) + b * tx) * (1 - ty) + (c2 * (1 - tx) + d * tx) * ty + off;
+      }
+    }
+  }
+
+  /** How many of the 9 window tiles have full-resolution terrain. */
+  loadedCount() {
+    let n = 0;
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) if (this.full.has(key(this.ci + di, this.cj + dj))) n++;
+    return n;
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.queue = [];
+  }
+}

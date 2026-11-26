@@ -47,6 +47,10 @@ python -m tideline.build --demo   # synthetic coast, offline
 - **Surf peaks** (on by default in 3D): dots along the waterline coloured by
   breaking height, break lines over offshore reefs, and labels on the spots
   where refraction focuses the swell (`src/sim/focus.ts`).
+- **Explore along the coast** (`/explore/<lat>,<lon>`, or the button in any 3D
+  view): travel with **W A S D** or right-drag; the world streams in fixed 6×4 km
+  tiles around you (`src/sim/world.ts`), a coarse sketch first, detail after,
+  with the next ring of tiles prefetched.
 - **View & layers** turns layers on and off and sets the vertical and wave
   exaggeration and wave motion speed (real time or slow motion).
 

@@ -35,6 +35,8 @@ const PAGES = [
   { name: 'spot', path: '/at/36.9517,-122.0275', ready: '.cards, .spot-error' },
   { name: 'santa-cruz', path: '/s/santa-cruz', three: true },
   { name: 'huntington', path: '/3d/33.6553,-118.0050', three: true },
+  // Streams tiles, so no pixel baseline: errors, contrast and frame rate only.
+  { name: 'explore', path: '/explore/36.9600,-122.0200', three: true, noBaseline: true },
 ];
 
 let server;
@@ -130,7 +132,7 @@ for (const p of PAGES) {
     const sd = spread(px);
     console.log('  contrast', sd.toFixed(1));
     if (sd < 8) fail(p.name, 'looks blank (contrast ' + sd.toFixed(1) + ')');
-    if (p.three) {
+    if (p.three && !p.noBaseline) {
       const bp = BASE_DIR + '/' + p.name + '.jpg';
       if (UPDATE) await writeFile(bp, shot);
       else if (await exists(bp)) {

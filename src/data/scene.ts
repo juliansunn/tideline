@@ -10,6 +10,9 @@ import { approxMhhw, stationDatums } from './coops';
 import { nearest } from './geo';
 import { FetchError, USER_AGENT, getJSON } from './net';
 import { tideWindow } from './tides';
+import { GRID_DLAT, M_PER_DEG, SCENE, gridDLon } from './grid';
+
+export { SCENE };
 
 const DEM = 'https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage';
 const NAIP = 'https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage';
@@ -18,10 +21,8 @@ const CUDEM_RULE = { where: "Name LIKE 'ncei19%'" };
 const NAVD88_RULE = { where: "VerticalDatum = 'NAVD 88'" };
 const NODATA = -99999;
 
-export const SCENE = { halfX: 3000, halfZ: 2000, width: 960, height: 640 }; // metres, cells
 const MAX_STATION_KM = 60;
 const MAX_BUOY_KM = 120;
-const M_PER_DEG = 111_132;
 
 export type Tile = { lat: number; lon: number; bbox: [number, number, number, number]; cell: [number, number] };
 
@@ -39,9 +40,23 @@ export function sceneTile(lat: number, lon: number): Tile {
   };
 }
 
+// --- Explore mode: a fixed world grid of tiles that tessellate exactly (grid.ts) ---
+/** Tile (i, j) in a band; with span > 1, the span×span block centred on it. */
+export function gridTile(band: number, i: number, j: number, span = 1): Tile {
+  const dLon = gridDLon(band);
+  const h = (span - 1) / 2;
+  const bbox: Tile['bbox'] = [(i - h) * dLon, (j - h) * GRID_DLAT, (i + 1 + h) * dLon, (j + 1 + h) * GRID_DLAT];
+  const lat = (bbox[1] + bbox[3]) / 2;
+  const mx = dLon * M_PER_DEG * Math.cos((lat * Math.PI) / 180);
+  const my = GRID_DLAT * M_PER_DEG;
+  return { lat, lon: (bbox[0] + bbox[2]) / 2, bbox: bbox.map((v) => +v.toFixed(6)) as Tile['bbox'], cell: [mx / SCENE.width, my / SCENE.height] };
+}
+
 async function exportBytes(service: string, bbox: Tile['bbox'], w: number, h: number, extra: Record<string, string>): Promise<Response> {
+  // ArcGIS widens the box to keep pixels square unless told not to; that would
+  // misplace rows and leave steps where tiles meet.
   const params = new URLSearchParams({
-    bbox: bbox.join(','), bboxSR: '4326', imageSR: '4326', size: `${w},${h}`, f: 'image', ...extra,
+    bbox: bbox.join(','), bboxSR: '4326', imageSR: '4326', size: `${w},${h}`, f: 'image', adjustAspectRatio: 'false', ...extra,
   });
   const res = await fetch(`${service}?${params}`, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(90_000) });
   if (!res.ok) throw new FetchError(`${new URL(service).host} returned HTTP ${res.status}`);
@@ -89,8 +104,7 @@ export function fillGaps(a: Float32Array, w: number, h: number) {
 }
 
 /** Elevation in metres above NAVD88, row 0 north. */
-export async function sceneElevation(tile: Tile): Promise<{ grid: Float32Array; sources: string[] }> {
-  const { width: w, height: h } = SCENE;
+export async function sceneElevation(tile: Tile, w = SCENE.width, h = SCENE.height): Promise<{ grid: Float32Array; sources: string[] }> {
   const sources: string[] = [];
   let grid = await demLayer(tile.bbox, w, h, CUDEM_RULE).catch(() => null);
   const missing = (g: Float32Array | null) => {
@@ -113,10 +127,14 @@ export async function sceneElevation(tile: Tile): Promise<{ grid: Float32Array; 
   return { grid, sources };
 }
 
-export async function sceneImagery(tile: Tile): Promise<ArrayBuffer | null> {
-  const w = 2048;
-  const h = Math.round((w * SCENE.height) / SCENE.width);
-  for (const [service, extra] of [[NAIP, { format: 'jpg', compressionQuality: '85' }], [USGS_IMAGERY, { format: 'jpg' }]] as const) {
+export async function sceneImagery(tile: Tile, w = 2048, preferBasemap = false): Promise<ArrayBuffer | null> {
+  // Square pixels in degrees: map services that ignore adjustAspectRatio then
+  // have nothing to adjust, so the image covers exactly the box asked for.
+  const h = Math.round((w * (tile.bbox[3] - tile.bbox[1])) / (tile.bbox[2] - tile.bbox[0]));
+  // NAIP is sharper but a slow dynamic mosaic; the USGS basemap is pre-tiled
+  // and ~3× faster, which suits the coarse first-paint block.
+  const sources = [[NAIP, { format: 'jpg', compressionQuality: '85' }], [USGS_IMAGERY, { format: 'jpg' }]] as const;
+  for (const [service, extra] of preferBasemap ? [...sources].reverse() : sources) {
     try {
       const res = await exportBytes(service, tile.bbox, w, h, extra);
       if (!(res.headers.get('content-type') ?? '').includes('image')) continue;
