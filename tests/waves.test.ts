@@ -77,10 +77,12 @@ describe('partitions over time', () => {
       { t: 3600, sea: p(3, 13, 0), swell: p(3, 14, 10), swell2: none, wind: p(0.02, 5, 270) },
     ];
     const s = swellsAt(hours, 1800);
-    expect(s).toHaveLength(2);
-    expect(s[0].h).toBeCloseTo(2.5, 6);
-    expect(s[0].period).toBeCloseTo(13, 6);
-    expect(s[0].from).toBeCloseTo(0, 6);
+    expect(s).toHaveLength(3);
+    expect(s[1]).toBeNull();
+    expect(s[2]!.h).toBeCloseTo(0.5, 6); // too small at the end hour: holds the last valid value
+    expect(s[0]!.h).toBeCloseTo(2.5, 6);
+    expect(s[0]!.period).toBeCloseTo(13, 6);
+    expect(s[0]!.from).toBeCloseTo(0, 6);
     expect(combinedHs([{ h: 3, period: 1, from: 0 }, { h: 4, period: 1, from: 0 }])).toBeCloseTo(5, 6);
   });
 });

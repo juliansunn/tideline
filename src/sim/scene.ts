@@ -1,14 +1,18 @@
-// Three.js terrain + water renderer. The camera is an orbit around a target
-// (see orbit.ts); picking ray-marches the heightmap so it matches the shader.
+// Three.js renderer: sky, terrain, projected-grid water and the cut-away
+// walls of the region block. The camera is an orbit around a target (see
+// orbit.ts); picking ray-marches the heightmap so it matches the shader.
 
 import * as THREE from 'three';
-import { TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS } from './shaders';
+import {
+  EARTH_FS, EARTH_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
+} from './shaders';
+import type { LightMap } from './lighting';
 
 export type OrbitCamera = { target: [number, number, number]; yaw: number; pitch: number; distance: number };
 export type Pick = { x: number; z: number; u: number; v: number; cell: number };
 
-/** A grid of UVs, indexed as triangles. Uses a custom `aUV` attribute, no positions. */
-function gridGeometry(cols: number, rows: number, extent: [number, number]): THREE.BufferGeometry {
+/** A grid of UVs in [0,1]², indexed as triangles. Uses a custom `aUV` attribute, no positions. */
+function gridGeometry(cols: number, rows: number): THREE.BufferGeometry {
   const uv = new Float32Array(cols * rows * 2);
   for (let y = 0; y < rows; y++)
     for (let x = 0; x < cols; x++) {
@@ -29,11 +33,45 @@ function gridGeometry(cols: number, rows: number, extent: [number, number]): THR
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('aUV', new THREE.BufferAttribute(uv, 2));
   geom.setIndex(new THREE.BufferAttribute(idx, 1));
-  // No position attribute, so give Three a bound for sorting.
-  const r = Math.hypot(extent[0], extent[1]) / 2;
-  geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(extent[0] / 2, 0, extent[1] / 2), r);
+  geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
   return geom;
 }
+
+/** Four vertical strips around the region boundary (top and bottom vertex per sample). */
+function wallGeometry(samplesX: number, samplesZ: number): THREE.BufferGeometry {
+  const uv: number[] = [];
+  const bottom: number[] = [];
+  const normal: number[] = [];
+  const idx: number[] = [];
+  const edge = (n: number, at: (t: number) => [number, number], nrm: [number, number, number]) => {
+    const base = bottom.length;
+    for (let i = 0; i <= n; i++) {
+      const [u, v] = at(i / n);
+      for (const b of [0, 1]) {
+        uv.push(u, v);
+        bottom.push(b);
+        normal.push(...nrm);
+      }
+      if (i < n) {
+        const a = base + i * 2;
+        idx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3);
+      }
+    }
+  };
+  edge(samplesX, (t) => [t, 0], [0, 0, -1]);
+  edge(samplesX, (t) => [t, 1], [0, 0, 1]);
+  edge(samplesZ, (t) => [0, t], [-1, 0, 0]);
+  edge(samplesZ, (t) => [1, t], [1, 0, 0]);
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('aUV', new THREE.Float32BufferAttribute(uv, 2));
+  geom.setAttribute('aBottom', new THREE.Float32BufferAttribute(bottom, 1));
+  geom.setAttribute('aNormal', new THREE.Float32BufferAttribute(normal, 3));
+  geom.setIndex(idx);
+  geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+  return geom;
+}
+
+const FADE_S = 1.0; // cross-fade between refraction bakes
 
 export class Scene {
   readonly canvas: HTMLCanvasElement;
@@ -45,35 +83,46 @@ export class Scene {
   level = 0;
   runup = 0;
   mhhw = 1.6;
-  swashReach = 1;
   showIntertidal = true;
   showSwash = true;
   useImagery = false;
   hasImagery = false;
   waveExag = 3;
   chop = 0.1;
-  /** Offshore partitions as drawn: H0 (m, real, at the region edge), period, travel direction. */
-  swells: Array<{ h: number; period: number; dir: [number, number] }> = [];
-  /** omega * t mod 2pi per component (two per partition), computed in double precision. */
+  /** Swell slots as drawn: H0 (m, real, at the region edge), period, travel direction; null = off. */
+  swells: Array<{ h: number; period: number; dir: [number, number] } | null> = [null, null, null];
+  /** Integrated omega * t mod 2pi per component (two per slot). */
   phases = new Float32Array(6);
   sun: [number, number, number] = [-0.8, 0.36, 0.42];
   camera: OrbitCamera;
 
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
-  private view = new THREE.PerspectiveCamera(45, 1, 1, 50000);
+  private view = new THREE.PerspectiveCamera(45, 1, 1, 80000);
   private terrainMat: THREE.RawShaderMaterial;
   private waterMat: THREE.RawShaderMaterial;
+  private skyMat: THREE.RawShaderMaterial;
+  private earthMat: THREE.RawShaderMaterial;
+  private seaWallMat: THREE.RawShaderMaterial;
+  private uniforms: Record<string, THREE.IUniform>;
   private elevTex: THREE.DataTexture;
   private maskTex: THREE.DataTexture;
+  private lightTex: THREE.DataTexture;
   private imageTex: THREE.Texture;
   private waveTex: THREE.DataTexture[] = [];
+  private prevTex: THREE.DataTexture[] = [];
+  private fade = 1;
+  private lastRender = 0;
+  private gridRows: number;
+  private minElev: number;
+  private invViewProj = new THREE.Matrix4();
   private disposables: Array<{ dispose(): void }> = [];
-  private fog = new THREE.Color(0.07, 0.11, 0.15);
+  private meshes: Record<string, THREE.Mesh> = {};
+  private fog = new THREE.Color(0.36, 0.44, 0.51);
 
   constructor(canvas: HTMLCanvasElement, opts: {
     elev: Float32Array; width: number; height: number; extent: [number, number];
-    waveGrid: [number, number]; waterGrid: number;
+    waveGrid: [number, number]; waterGrid: number; terrainStep: number;
   }) {
     const { elev, width, height, extent } = opts;
     this.canvas = canvas;
@@ -81,6 +130,10 @@ export class Scene {
     this.width = width;
     this.height = height;
     this.extent = extent;
+    this.gridRows = opts.waterGrid;
+    let mn = Infinity;
+    for (let i = 0; i < elev.length; i++) mn = Math.min(mn, elev[i]);
+    this.minElev = mn;
     this.camera = { target: [extent[0] / 2, 0, extent[1] / 2], yaw: 0, pitch: 0.55, distance: 4000 };
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -97,82 +150,124 @@ export class Scene {
     this.maskTex.unpackAlignment = 1;
     this.maskTex.needsUpdate = true;
 
+    this.lightTex = new THREE.DataTexture(new Uint8Array([255, 255]), 1, 1, THREE.RGFormat, THREE.UnsignedByteType);
+    this.lightTex.minFilter = this.lightTex.magFilter = THREE.LinearFilter;
+    this.lightTex.unpackAlignment = 1;
+    this.lightTex.needsUpdate = true;
+
     this.imageTex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
     this.imageTex.needsUpdate = true;
 
     const [ww, wh] = opts.waveGrid;
-    for (let i = 0; i < 3; i++) {
+    const makeWaveTex = () => {
       const tex = new THREE.DataTexture(new Float32Array(ww * wh * 4), ww, wh, THREE.RGBAFormat, THREE.FloatType);
       tex.minFilter = tex.magFilter = THREE.NearestFilter;
       tex.needsUpdate = true;
-      this.waveTex.push(tex);
+      return tex;
+    };
+    for (let i = 0; i < 3; i++) {
+      this.waveTex.push(makeWaveTex());
+      this.prevTex.push(makeWaveTex());
     }
 
-    const shared = {
+    // One set of uniform objects shared by every material: one update feeds all.
+    this.uniforms = {
       uElev: { value: this.elevTex },
       uMask: { value: this.maskTex },
+      uLight: { value: this.lightTex },
+      uImagery: { value: this.imageTex },
       uSize: { value: new THREE.Vector2(width, height) },
       uExtent: { value: new THREE.Vector2(extent[0], extent[1]) },
       uExag: { value: this.exag },
       uLevel: { value: 0 },
       uTime: { value: 0 },
       uEye: { value: new THREE.Vector3() },
+      uSun: { value: new THREE.Vector3() },
       uFogColor: { value: new THREE.Vector3(this.fog.r, this.fog.g, this.fog.b) },
-    };
-    const waterUniforms = {
-      ...shared,
+      uInvViewProj: { value: this.invViewProj },
+      uUseImagery: { value: false },
+      uShowIntertidal: { value: true },
+      uShowSwash: { value: true },
+      uRunup: { value: 0 },
+      uMhhw: { value: this.mhhw },
       uWave0: { value: this.waveTex[0] },
       uWave1: { value: this.waveTex[1] },
       uWave2: { value: this.waveTex[2] },
+      uWaveP0: { value: this.prevTex[0] },
+      uWaveP1: { value: this.prevTex[1] },
+      uWaveP2: { value: this.prevTex[2] },
+      uFade: { value: 1 },
       uWaveSize: { value: new THREE.Vector2(ww, wh) },
       uSwell: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
       uSwellDir: { value: [new THREE.Vector2(1, 0), new THREE.Vector2(1, 0), new THREE.Vector2(1, 0)] },
       uPhase: { value: this.phases },
       uWaveExag: { value: this.waveExag },
-      uSun: { value: new THREE.Vector3() },
       uChop: { value: 0.1 },
+      uGridAngle: { value: 0.01 },
+      uPixelAngle: { value: 0.001 },
+      uBase: { value: 0 },
     };
-    this.terrainMat = new THREE.RawShaderMaterial({
-      glslVersion: THREE.GLSL3,
-      vertexShader: TERRAIN_VS,
-      fragmentShader: TERRAIN_FS,
-      uniforms: {
-        ...shared,
-        uImagery: { value: this.imageTex },
-        uUseImagery: { value: false },
-        uShowIntertidal: { value: true },
-        uShowSwash: { value: true },
-        uRunup: { value: 0 },
-        uMhhw: { value: this.mhhw },
-        uSwashReach: { value: 1 },
-      },
-    });
-    this.waterMat = new THREE.RawShaderMaterial({
-      glslVersion: THREE.GLSL3,
-      vertexShader: WATER_VS,
-      fragmentShader: WATER_FS,
-      uniforms: waterUniforms, // shares the terrain's uniform objects: one update feeds both
-      transparent: true,
-      depthWrite: false,
-    });
+    const mat = (vs: string, fs: string, extra: Partial<THREE.ShaderMaterialParameters> = {}) =>
+      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, uniforms: this.uniforms, ...extra });
+    this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: false });
+    this.terrainMat = mat(TERRAIN_VS, TERRAIN_FS);
+    this.earthMat = mat(EARTH_VS, EARTH_FS, { side: THREE.DoubleSide });
+    this.waterMat = mat(WATER_VS, WATER_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
+    this.seaWallMat = mat(SEA_WALL_VS, SEA_WALL_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
 
-    const step = Math.max(1, Math.ceil(Math.sqrt((width * height) / 260000)));
-    const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step), extent);
-    const wcols = opts.waterGrid;
-    const waterGeom = gridGeometry(wcols, Math.max(2, Math.round((wcols * extent[1]) / extent[0])), extent);
+    const step = Math.max(1, opts.terrainStep);
+    const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step));
+    const waterGeom = gridGeometry(opts.waterGrid, opts.waterGrid);
+    const skyGeom = gridGeometry(2, 2);
+    const wallGeom = wallGeometry(Math.ceil(width / 2), Math.ceil(height / 2));
+    const sky = new THREE.Mesh(skyGeom, this.skyMat);
     const terrain = new THREE.Mesh(terrainGeom, this.terrainMat);
+    const earth = new THREE.Mesh(wallGeom, this.earthMat);
     const water = new THREE.Mesh(waterGeom, this.waterMat);
-    terrain.frustumCulled = water.frustumCulled = false;
+    const seaWall = new THREE.Mesh(wallGeom, this.seaWallMat);
+    for (const m of [sky, terrain, earth, water, seaWall]) m.frustumCulled = false;
+    sky.renderOrder = -1;
     water.renderOrder = 1;
-    this.scene.add(terrain, water);
-    this.disposables.push(terrainGeom, waterGeom, this.terrainMat, this.waterMat, this.elevTex, this.maskTex, this.imageTex, ...this.waveTex);
+    seaWall.renderOrder = 2;
+    this.scene.add(sky, terrain, earth, water, seaWall);
+    this.meshes = { sky, terrain, earth, water, seaWall };
+    this.disposables.push(terrainGeom, waterGeom, skyGeom, wallGeom, this.skyMat, this.terrainMat, this.earthMat,
+      this.waterMat, this.seaWallMat, this.elevTex, this.maskTex, this.lightTex, this.imageTex, ...this.waveTex, ...this.prevTex);
   }
 
-  /** Upload a baked refraction field (see waves.ts) for partition i. */
-  setWaveField(i: number, data: Float32Array) {
-    const tex = this.waveTex[i];
-    (tex.image.data as Float32Array).set(data);
+  /** Upload new refraction fields (see waves.ts) for all three slots, cross-fading from the last ones. */
+  setWaveFields(fields: Array<Float32Array | null>) {
+    // Whatever is on screen right now becomes "previous".
+    const showing = this.fade >= 0.5 ? this.waveTex : this.prevTex;
+    const spare = showing === this.waveTex ? this.prevTex : this.waveTex;
+    fields.forEach((f, i) => {
+      if (!f) return;
+      (spare[i].image.data as Float32Array).set(f);
+      spare[i].needsUpdate = true;
+    });
+    // Slots with no new field keep their old data in both.
+    fields.forEach((f, i) => {
+      if (f) return;
+      (spare[i].image.data as Float32Array).set(showing[i].image.data as Float32Array);
+      spare[i].needsUpdate = true;
+    });
+    this.waveTex = spare;
+    this.prevTex = showing;
+    const u = this.uniforms;
+    [u.uWave0, u.uWave1, u.uWave2].forEach((x, i) => (x.value = this.waveTex[i]));
+    [u.uWaveP0, u.uWaveP1, u.uWaveP2].forEach((x, i) => (x.value = this.prevTex[i]));
+    this.fade = 0;
+  }
+
+  setLight(map: LightMap) {
+    const tex = new THREE.DataTexture(map.data, map.width, map.height, THREE.RGFormat, THREE.UnsignedByteType);
+    tex.minFilter = tex.magFilter = THREE.LinearFilter;
+    tex.unpackAlignment = 1;
     tex.needsUpdate = true;
+    this.lightTex.dispose();
+    this.lightTex = tex;
+    this.disposables.push(tex);
+    this.uniforms.uLight.value = tex;
   }
 
   setImagery(image: HTMLImageElement) {
@@ -181,11 +276,12 @@ export class Scene {
     tex.generateMipmaps = true;
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
     tex.needsUpdate = true;
     this.imageTex.dispose();
     this.imageTex = tex;
     this.disposables.push(tex);
-    this.terrainMat.uniforms.uImagery.value = tex;
+    this.uniforms.uImagery.value = tex;
     this.hasImagery = true;
     this.useImagery = true;
   }
@@ -219,8 +315,8 @@ export class Scene {
     const d = this.camera.distance;
     const v = this.view;
     v.aspect = w / Math.max(1, h);
-    v.near = Math.max(1, d / 500);
-    v.far = d * 12 + 40000;
+    v.near = Math.max(0.5, d / 800);
+    v.far = d * 12 + 60000;
     v.updateProjectionMatrix();
     const eye = this.eye();
     v.position.set(...eye);
@@ -231,23 +327,31 @@ export class Scene {
 
   render(time: number) {
     const eye = this.syncCamera();
-    const u = this.terrainMat.uniforms;
+    const now = performance.now() / 1000;
+    const dt = this.lastRender ? Math.min(0.1, now - this.lastRender) : 0;
+    this.lastRender = now;
+    this.fade = Math.min(1, this.fade + dt / FADE_S);
+    const u = this.uniforms;
     u.uExag.value = this.exag;
     u.uLevel.value = this.level;
     u.uTime.value = time;
     (u.uEye.value as THREE.Vector3).set(...eye);
+    (u.uSun.value as THREE.Vector3).set(...this.sun).normalize();
     u.uUseImagery.value = this.hasImagery && this.useImagery;
     u.uShowIntertidal.value = this.showIntertidal;
     u.uShowSwash.value = this.showSwash;
     u.uRunup.value = this.runup;
     u.uMhhw.value = this.mhhw;
-    u.uSwashReach.value = this.swashReach;
-    const w = this.waterMat.uniforms;
-    w.uWaveExag.value = this.waveExag;
-    w.uChop.value = this.chop;
-    (w.uSun.value as THREE.Vector3).set(...this.sun).normalize();
-    const sw = w.uSwell.value as THREE.Vector4[];
-    const sd = w.uSwellDir.value as THREE.Vector2[];
+    u.uFade.value = this.fade;
+    u.uWaveExag.value = this.waveExag;
+    u.uChop.value = this.chop;
+    u.uBase.value = (this.minElev - 12) * this.exag;
+    this.invViewProj.multiplyMatrices(this.view.matrixWorld, this.view.projectionMatrixInverse);
+    const tanHalf = Math.tan((this.view.fov * Math.PI) / 360);
+    u.uGridAngle.value = (2 * tanHalf * 1.12) / this.gridRows;
+    u.uPixelAngle.value = (2 * tanHalf) / Math.max(1, this.canvas.clientHeight);
+    const sw = u.uSwell.value as THREE.Vector4[];
+    const sd = u.uSwellDir.value as THREE.Vector2[];
     for (let i = 0; i < 3; i++) {
       const s = this.swells[i];
       if (s) {

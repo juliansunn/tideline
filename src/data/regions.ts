@@ -9,5 +9,6 @@ export const REGIONS: Record<string, RegionInfo['region']> = {
 };
 
 export function regionFrom(url: URL) {
-  return REGIONS[url.searchParams.get('region') ?? 'santa-cruz'] ?? null;
+  const id = url.searchParams.get('region');
+  return id ? REGIONS[id] ?? null : null;
 }

@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Engine, type Snapshot } from '@/sim/engine';
+import { Engine, compass, type Snapshot } from '@/sim/engine';
+import { autoFrame } from '@/sim/frame';
 import { FT } from '@/sim/physics';
 import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
 import type { MarineHourLike } from '@/sim/waves';
@@ -16,10 +17,84 @@ async function getJSON<T>(url: string): Promise<T> {
 function loadImage(url: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image();
+    img.crossOrigin = 'anonymous';
     img.onload = () => resolve(img);
     img.onerror = () => resolve(null);
     img.src = url;
   });
+}
+
+export type SceneManifest = {
+  id: string;
+  name: string;
+  bbox: [number, number, number, number];
+  target: [number, number];
+  width: number;
+  height: number;
+  cell_m: [number, number];
+  tide_station: string;
+  tide_station_name: string;
+  datums: RegionInfo['region']['datums'];
+  datum_source: string;
+  buoys: string[];
+  time_zone: string;
+  terrain: string;
+  imagery: string;
+};
+
+type Source = { regionId: string } | { spot: { lat: number; lon: number; name?: string } };
+type Loaded = { info: RegionInfo; elev: Float32Array; tides: TideWindow; waves: WavesPayload | { error: string }; imagery: HTMLImageElement | null };
+
+async function loadRegion(id: string, progress: (s: string) => void): Promise<Loaded> {
+  const base = `/regions/${id}`;
+  progress('Loading terrain…');
+  const [info, terrainBuf, tides, waves] = await Promise.all([
+    getJSON<RegionInfo>(`${base}/region.json`),
+    fetch(`${base}/terrain.f32`).then((r) => {
+      if (!r.ok) throw new Error('Terrain download failed');
+      return r.arrayBuffer();
+    }),
+    getJSON<TideWindow>(`/api/tides?region=${id}`),
+    getJSON<WavesPayload>(`/api/waves?region=${id}`).catch((err: Error) => ({ error: err.message })),
+  ]);
+  const imagery = info.terrain.imagery ? await loadImage(`${base}/imagery.jpg`) : null;
+  return { info, elev: new Float32Array(terrainBuf), tides, waves, imagery };
+}
+
+async function loadSpot(lat: number, lon: number, name: string | undefined, progress: (s: string) => void): Promise<Loaded> {
+  progress('Finding the nearest tide station…');
+  const m = await getJSON<SceneManifest>(`/api/scene?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`);
+  progress('Building this coastline: land and seafloor elevation from NOAA (can take ~20 s the first time)…');
+  const [buf, tides, waves, imagery] = await Promise.all([
+    fetch(m.terrain).then(async (r) => {
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || 'No elevation data for this stretch of coast');
+      return { buf: await r.arrayBuffer(), sources: r.headers.get('x-sources') ?? 'NOAA NCEI DEM' };
+    }),
+    getJSON<TideWindow>(`/api/tides?station=${m.tide_station}`),
+    m.buoys.length
+      ? getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}`).catch((err: Error) => ({ error: err.message }))
+      : Promise.resolve({ error: 'no buoy nearby' }),
+    loadImage(m.imagery),
+  ]);
+  const elev = new Float32Array(buf.buf);
+  for (let i = 0; i < elev.length; i++) elev[i] += m.datums.navd88; // NAVD88 -> metres above MLLW
+  const extent: [number, number] = [m.cell_m[0] * (m.width - 1), m.cell_m[1] * (m.height - 1)];
+  const [w, s, e, n] = m.bbox;
+  const tx = ((m.target[0] - w) / (e - w)) * extent[0];
+  const tz = ((n - m.target[1]) / (n - s)) * extent[1];
+  const f = autoFrame(elev, m.width, m.height, m.cell_m, tx, tz);
+  const shelter = 0.85;
+  const info: RegionInfo = {
+    region: {
+      id: m.id, name: name || m.name, bbox: m.bbox, tide_station: m.tide_station, tide_station_name: m.tide_station_name,
+      datums: m.datums, datum_source: m.datum_source, buoys: m.buoys, shelter, beach_slope: f.slope, time_zone: m.time_zone,
+      camera: { target: m.target, heading: (-f.yaw * 180) / Math.PI, pitch: (f.pitch * 180) / Math.PI, distance: f.distance },
+    },
+    terrain: { width: m.width, height: m.height, cell_m: m.cell_m, sources: buf.sources.split('; '), imagery: !!imagery },
+    demo: false,
+  };
+  const wv = 'error' in waves ? waves : { ...waves, shelter, beach_slope: f.slope };
+  return { info, elev, tides, waves: wv, imagery };
 }
 
 const SPEEDS = [
@@ -28,43 +103,40 @@ const SPEEDS = [
   { value: 10800, label: '3 h/s' },
 ];
 
-export default function Viewer({ regionId }: { regionId: string }) {
+const ftLabel = (m: number) => `${(m / FT).toFixed(1)} ft`;
+
+export default function Viewer(props: Source) {
   const sceneRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<Engine | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
-  const [meta, setMeta] = useState<{ name: string; demo: boolean; sources: string } | null>(null);
+  const [meta, setMeta] = useState<{ name: string; demo: boolean; sources: string; spot: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [progress, setProgress] = useState('Loading…');
+  const [viewOpen, setViewOpen] = useState(false);
+  const [simOpen, setSimOpen] = useState(false);
+  const key = 'regionId' in props ? props.regionId : `${props.spot.lat},${props.spot.lon}`;
 
   useEffect(() => {
     let cancelled = false;
-    const base = `/regions/${regionId}`;
     (async () => {
-      const [info, terrainBuf, tides, waves] = await Promise.all([
-        getJSON<RegionInfo>(`${base}/region.json`),
-        fetch(`${base}/terrain.f32`).then((r) => {
-          if (!r.ok) throw new Error('Terrain download failed');
-          return r.arrayBuffer();
-        }),
-        getJSON<TideWindow>(`/api/tides?region=${regionId}`),
-        getJSON<WavesPayload>(`/api/waves?region=${regionId}`).catch((err: Error) => ({ error: err.message })),
-      ]);
-      const imagery = info.terrain.imagery ? await loadImage(`${base}/imagery.jpg`) : null;
+      const data = 'regionId' in props
+        ? await loadRegion(props.regionId, setProgress)
+        : await loadSpot(props.spot.lat, props.spot.lon, props.spot.name, setProgress);
       if (cancelled || !sceneRef.current || !chartRef.current) return;
-      const { region, terrain } = info;
+      const { region, terrain } = data.info;
       setMeta({
         name: region.name,
-        demo: info.demo,
+        demo: data.info.demo,
+        spot: !('regionId' in props),
         sources:
-          `Elevation: ${terrain.sources.join('; ')}. Tides: ${tides.method}, station ${tides.station}. ` +
+          `Elevation: ${terrain.sources.join('; ')}. Tides: ${data.tides.method}, station ${data.tides.station} (${region.tide_station_name}). ` +
           `Datums: ${region.datum_source}.` + (terrain.imagery ? ' Imagery: USGS NAIP.' : ''),
       });
-      const engine = new Engine(sceneRef.current, chartRef.current,
-        { info, elev: new Float32Array(terrainBuf), tides, waves, imagery }, setSnap);
+      const engine = new Engine(sceneRef.current, chartRef.current, data, setSnap);
       engineRef.current = engine;
       if (process.env.NODE_ENV !== 'production') (window as unknown as { __tideline: Engine }).__tideline = engine;
-      // Swell partitions over time (Open-Meteo), for the region's centre. Optional.
+      // Swell partitions over time (Open-Meteo) for the scene's centre. Optional.
       const [w, s, e, n] = region.bbox;
       getJSON<{ marine: { hourly: MarineHourLike[] } | null }>(`/api/conditions?lat=${((s + n) / 2).toFixed(4)}&lon=${((w + e) / 2).toFixed(4)}`)
         .then((c) => {
@@ -73,9 +145,11 @@ export default function Viewer({ regionId }: { regionId: string }) {
         .catch((err: Error) => console.warn('wave forecast unavailable:', err.message));
     })().catch((err: Error) => {
       console.error(err);
-      if (!cancelled) setError(`Tideline could not start: ${err.message}`);
+      if (!cancelled) setError(`Couldn't build this scene: ${err.message}`);
     });
-    setSettingsOpen(window.innerWidth > 720);
+    const wide = window.innerWidth > 720;
+    setViewOpen(wide);
+    setSimOpen(wide);
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest('input, select, textarea')) return;
       if (e.code === 'Space') {
@@ -90,21 +164,30 @@ export default function Viewer({ regionId }: { regionId: string }) {
       engineRef.current?.dispose();
       engineRef.current = null;
     };
-  }, [regionId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
 
   const engine = () => engineRef.current;
   const s = snap;
   const playing = s?.mode === 'playing';
+  const wave = s?.wave;
+  const presets = s ? [
+    { label: 'Flat calm', apply: () => engine()?.setSim({ waves: { h: 0.4, period: 9, from: wave!.from } }) },
+    { label: 'Big winter swell', apply: () => engine()?.setSim({ waves: { h: 6, period: 18, from: 290 } }) },
+    { label: 'Storm surge', apply: () => engine()?.setSim({ surge: 1.5, waves: { h: 5, period: 11, from: 200 } }) },
+    { label: 'King tide', apply: () => engine()?.setSim({ tide: s.datums.mhhw + 0.45 }) },
+  ] : [];
 
   return (
     <>
-      <canvas id="scene" ref={sceneRef} aria-label="3D coastline with water level" />
+      <canvas id="scene" ref={sceneRef} aria-label="3D coastline with water level and waves" />
 
       <header className="hud" aria-live="polite">
         <div className="brand">
-          <h1>Tideline</h1>
+          <h1><a href="/">Tideline</a></h1>
           <span className="place">{meta?.name ?? 'Loading…'}</span>
           {meta?.demo && <span className="badge">DEMO DATA</span>}
+          {s?.simulated && <span className="badge sim">WHAT-IF</span>}
         </div>
         <dl className="readouts">
           <div><dt>Tide</dt><dd>{s?.tide ?? '—'}</dd><dd className="sub">{s?.trend}</dd></div>
@@ -120,53 +203,76 @@ export default function Viewer({ regionId }: { regionId: string }) {
         </ul>
       </header>
 
-      <details className="settings" open={settingsOpen} onToggle={(e) => setSettingsOpen(e.currentTarget.open)}>
-        <summary>Layers &amp; waves</summary>
-        <div className="settings-body">
-          <label className="check">
-            <input type="checkbox" checked={s?.layers.imagery ?? true} disabled={!s?.hasImagery}
-              onChange={(e) => engine()?.setLayers({ imagery: e.target.checked })} /> Aerial imagery
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={s?.layers.intertidal ?? true}
-              onChange={(e) => engine()?.setLayers({ intertidal: e.target.checked })} /> Intertidal zone
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={s?.layers.swash ?? true}
-              onChange={(e) => engine()?.setLayers({ swash: e.target.checked })} /> Wave runup
-          </label>
-          <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×</span></label>
-          <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
-            onChange={(e) => engine()?.setExag(Number(e.target.value))} />
-          <label className="range" htmlFor="opt-wexag">Wave exaggeration <span>{s?.waveExag ?? 3}×</span></label>
-          <input type="range" id="opt-wexag" min="1" max="5" step="0.5" value={s?.waveExag ?? 3}
-            onChange={(e) => engine()?.setWaveExag(Number(e.target.value))} />
-          <div className="row">
-            <label className="inline" htmlFor="opt-wspeed">Wave motion</label>
-            <select id="opt-wspeed" value={s?.waveSpeed ?? 1} onChange={(e) => engine()?.setWaveSpeed(Number(e.target.value))}>
-              <option value={1}>Real time</option>
-              <option value={0.5}>Slow ½×</option>
-              <option value={0.25}>Slow ¼×</option>
-            </select>
-            <button type="button" onClick={() => engine()?.trueScale()}>True scale</button>
+      <div className="panels">
+        <details className="settings" open={simOpen} onToggle={(e) => setSimOpen(e.currentTarget.open)}>
+          <summary>What if…</summary>
+          <div className="settings-body">
+            <p className="fine">Change the sea yourself and watch the coast respond.</p>
+            <div className="presets">
+              {presets.map((p) => <button type="button" key={p.label} onClick={p.apply}>{p.label}</button>)}
+            </div>
+            <label className="check">
+              <input type="checkbox" checked={s?.sim.tide != null}
+                onChange={(e) => engine()?.setSim({ tide: e.target.checked ? s!.level : null })} /> Set the tide myself
+            </label>
+            <label className="range" htmlFor="sim-tide">Tide level <span>{s ? ftLabel(s.level) : ''}</span></label>
+            <input type="range" id="sim-tide" min={-0.8} max={s ? s.datums.mhhw + 2.5 : 4} step={0.02}
+              value={s?.level ?? 0} onChange={(e) => engine()?.setSim({ tide: Number(e.target.value) })} />
+            <label className="range" htmlFor="sim-surge">Storm surge <span>{s ? `+${ftLabel(s.sim.surge)}` : ''}</span></label>
+            <input type="range" id="sim-surge" min={0} max={3} step={0.05} value={s?.sim.surge ?? 0}
+              disabled={s?.sim.tide != null} onChange={(e) => engine()?.setSim({ surge: Number(e.target.value) })} />
+            <label className="range" htmlFor="sim-h">Wave height <span>{wave ? `${wave.h.toFixed(1)} m · ${(wave.h / FT).toFixed(0)} ft` : ''}</span></label>
+            <input type="range" id="sim-h" min={0} max={10} step={0.1} value={wave?.h ?? 2}
+              onChange={(e) => engine()?.setSimWave({ h: Number(e.target.value) })} />
+            <label className="range" htmlFor="sim-p">Wave period <span>{wave ? `${Math.round(wave.period)} s` : ''}</span></label>
+            <input type="range" id="sim-p" min={4} max={22} step={1} value={wave ? Math.round(wave.period) : 12}
+              onChange={(e) => engine()?.setSimWave({ period: Number(e.target.value) })} />
+            <label className="range" htmlFor="sim-d">Coming from <span>{wave ? `${compass(wave.from)} · ${Math.round(wave.from)}°` : ''}</span></label>
+            <input type="range" id="sim-d" min={0} max={359} step={1} value={wave ? Math.round(wave.from) : 270}
+              onChange={(e) => engine()?.setSimWave({ from: Number(e.target.value) })} />
+            <button type="button" className="primary" disabled={!s?.simulated} onClick={() => engine()?.resetSim()}>Back to live data</button>
           </div>
-          <label className="range" htmlFor="opt-hs">
-            Offshore wave height <span>{s ? `${s.inputs.hs.toFixed(1)} m · ${(s.inputs.hs / FT).toFixed(0)} ft` : ''}</span>
-          </label>
-          <input type="range" id="opt-hs" min="0" max="8" step="0.1" value={s?.inputs.hs ?? 2}
-            onChange={(e) => engine()?.setInputs({ hs: Number(e.target.value) })} />
-          <label className="range" htmlFor="opt-period">Wave period <span>{s ? `${s.inputs.period} s` : ''}</span></label>
-          <input type="range" id="opt-period" min="4" max="22" step="1" value={s?.inputs.period ?? 12}
-            onChange={(e) => engine()?.setInputs({ period: Number(e.target.value) })} />
-          <label className="range" htmlFor="opt-shelter">
-            Bay shelter <span>{s ? `${Math.round(s.inputs.shelter * 100)}% reaches shore` : ''}</span>
-          </label>
-          <input type="range" id="opt-shelter" min="0.1" max="1" step="0.05" value={s?.inputs.shelter ?? 0.5}
-            onChange={(e) => engine()?.setInputs({ shelter: Number(e.target.value) })} />
-          <button type="button" disabled={!s?.inputs.manual} onClick={() => engine()?.resetInputs()}>Use forecast &amp; buoy</button>
-          <p className="fine">{meta?.sources}</p>
-        </div>
-      </details>
+        </details>
+
+        <details className="settings" open={viewOpen} onToggle={(e) => setViewOpen(e.currentTarget.open)}>
+          <summary>View &amp; layers</summary>
+          <div className="settings-body">
+            <label className="check">
+              <input type="checkbox" checked={s?.layers.imagery ?? true} disabled={!s?.hasImagery}
+                onChange={(e) => engine()?.setLayers({ imagery: e.target.checked })} /> Aerial imagery
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={s?.layers.intertidal ?? true}
+                onChange={(e) => engine()?.setLayers({ intertidal: e.target.checked })} /> Intertidal zone
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={s?.layers.swash ?? true}
+                onChange={(e) => engine()?.setLayers({ swash: e.target.checked })} /> Wave runup
+            </label>
+            <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×</span></label>
+            <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
+              onChange={(e) => engine()?.setExag(Number(e.target.value))} />
+            <label className="range" htmlFor="opt-wexag">Wave exaggeration <span>{s?.waveExag ?? 3}×</span></label>
+            <input type="range" id="opt-wexag" min="1" max="5" step="0.5" value={s?.waveExag ?? 3}
+              onChange={(e) => engine()?.setWaveExag(Number(e.target.value))} />
+            <div className="row">
+              <label className="inline" htmlFor="opt-wspeed">Wave motion</label>
+              <select id="opt-wspeed" value={s?.waveSpeed ?? 1} onChange={(e) => engine()?.setWaveSpeed(Number(e.target.value))}>
+                <option value={1}>Real time</option>
+                <option value={0.5}>Slow ½×</option>
+                <option value={0.25}>Slow ¼×</option>
+              </select>
+              <button type="button" onClick={() => engine()?.trueScale()}>True scale</button>
+            </div>
+            <label className="range" htmlFor="opt-shelter">
+              Shelter from the open sea <span>{s ? `${Math.round(s.shelter * 100)}% reaches shore` : ''}</span>
+            </label>
+            <input type="range" id="opt-shelter" min="0.1" max="1" step="0.05" value={s?.shelter ?? 0.85}
+              onChange={(e) => engine()?.setShelter(Number(e.target.value))} />
+            <p className="fine">{meta?.sources}</p>
+          </div>
+        </details>
+      </div>
 
       <section className="timeline" aria-label="Time">
         <div className="timebar">
@@ -191,7 +297,10 @@ export default function Viewer({ regionId }: { regionId: string }) {
         </div>
       )}
 
-      <div className={`overlay${s ? ' done' : ''}`}><p>{error ?? 'Loading terrain…'}</p></div>
+      <div className={`overlay${s ? ' done' : ''}`}>
+        <p>{error ?? progress}</p>
+        {error && <a className="back" href="/">← Back to the map</a>}
+      </div>
     </>
   );
 }

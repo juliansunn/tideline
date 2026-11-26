@@ -192,7 +192,8 @@ export default function SpotView({ lat, lon, name }: { lat: number; lon: number;
             {data?.moon && <> · {data.moon.name}{data.moon.cycle && data.tide ? ` · ${data.moon.cycle} tides` : ''}</>}
           </p>
         </div>
-        {region && <Link className="primary" href={`/s/${region.id}`}>Open 3D coast →</Link>}
+        {region ? <Link className="primary" href={`/s/${region.id}`}>Open 3D coast →</Link>
+          : data?.tide && data.tide.station.distanceKm < 60 ? <Link className="primary" href={`/3d/${lat.toFixed(4)},${lon.toFixed(4)}${name ? `?name=${encodeURIComponent(name)}` : ''}`}>Open 3D coast →</Link> : null}
       </section>
 
       {data?.alerts.length ? (

@@ -6,8 +6,9 @@ where the water is, where waves wash up, and which reefs and tidepools are
 exposed, for any moment over the next four days.
 
 Any US coast point gets tides, swell, wind, weather and NWS alerts for the next
-7 days (`/` map and search, `/at/<lat>,<lon>` spot pages). Santa Cruz also has
-the 3D coastline view (`/s/santa-cruz`).
+7 days (`/` map and search, `/at/<lat>,<lon>` spot pages), and a 3D coastline
+built on demand (`/3d/<lat>,<lon>`) from NOAA elevation and USGS imagery.
+Santa Cruz has a pre-baked, higher-resolution scene (`/s/santa-cruz`).
 
 ```
 npm install
@@ -30,8 +31,10 @@ python -m tideline.build --demo   # synthetic coast, offline
   **Play** runs the tide forward, and **Now** goes back to live.
 - **Click a spot** to get its elevation and when the tide or waves will reach it
   in the next 24 hours.
-- **Layers & waves** turns layers on and off, sets wave exaggeration and wave
-  motion speed (real time or slow motion), and overrides the wave height and period.
+- **What if…** lets you set the tide, add a storm surge, or set the wave height,
+  period and direction yourself (or pick a preset) and watch the coast respond.
+- **View & layers** turns layers on and off and sets the vertical and wave
+  exaggeration and wave motion speed (real time or slow motion).
 
 Map key:
 
@@ -90,7 +93,9 @@ app/                 Next.js App Router
   s/[slug]/          3D coastline view
   api/conditions     tide, water level, waves, buoy, weather, alerts (CDN-cached per 5 km)
   api/geocode        Nominatim fallback for search
-  api/tides, waves   NOAA predictions and latest buoy reading for 3D regions
+  api/tides, waves   NOAA predictions (?station=) and latest buoy reading (?buoys=)
+  api/scene          on-demand scene manifest, terrain (float32) and imagery tiles
+  3d/[coords]/       3D view for any tidal US coast point
 src/
   sim/               scene.ts (Three.js), shaders.ts, orbit.ts, flood.ts,
                      physics.ts, chart.ts, engine.ts (state + frame loop),

@@ -343,7 +343,8 @@ export function bakeWaveField(grid: WaveGrid, level: number, period: number, fro
   const filled = reached.slice();
   const ph = new Float32Array(n);
   for (let c = 0; c < n; c++) ph[c] = reached[c] ? phi[c] : 0;
-  for (let pass = 0; pass < 3; pass++) {
+  // Extend phase ~12 cells inland: the beach's swash reads the shoreline's phase.
+  for (let pass = 0; pass < 12; pass++) {
     const next = filled.slice();
     for (let c = 0; c < n; c++) {
       if (filled[c]) continue;
@@ -380,35 +381,35 @@ export type MarineHourLike = { t: number; swell: PartitionLike; swell2: Partitio
 const valid = (p: PartitionLike): p is { h: number; p: number; d: number } =>
   p.h !== null && p.p !== null && p.d !== null && p.h > 0.05 && p.p > 1;
 
-/** Up to three partitions (swell, secondary swell, wind sea) at time t, linearly interpolated between hours. */
-export function swellsAt(hours: MarineHourLike[], t: number): Swell[] {
-  if (!hours.length) return [];
+/** Swell slots [swell, secondary swell, wind sea] at time t, linearly interpolated between hours; null where absent. */
+export function swellsAt(hours: MarineHourLike[], t: number): Array<Swell | null> {
+  if (!hours.length) return [null, null, null];
   let i = hours.findIndex((h) => h.t > t);
   if (i === -1) i = hours.length - 1;
   const b = hours[i];
   const a = hours[Math.max(0, i - 1)];
   const f = b.t === a.t ? 0 : Math.min(1, Math.max(0, (t - a.t) / (b.t - a.t)));
-  const out: Swell[] = [];
-  for (const key of ['swell', 'swell2', 'wind'] as const) {
+  return (['swell', 'swell2', 'wind'] as const).map((key) => {
     const pa = a[key];
     const pb = b[key];
-    if (!valid(pa) && !valid(pb)) continue;
-    const A = valid(pa) ? pa : (pb as { h: number; p: number; d: number });
-    const B = valid(pb) ? pb : A;
-    // Interpolate direction the short way round.
+    const minP = key === 'wind' ? 2.5 : 4;
+    const ok = (p: PartitionLike): p is { h: number; p: number; d: number } => valid(p) && p.p >= minP;
+    if (!ok(pa) && !ok(pb)) return null;
+    const A = ok(pa) ? pa : (pb as { h: number; p: number; d: number });
+    const B = ok(pb) ? pb : A;
     const dd = ((((B.d - A.d) % 360) + 540) % 360) - 180;
-    out.push({ h: A.h + (B.h - A.h) * f, period: A.p + (B.p - A.p) * f, from: (A.d + dd * f + 360) % 360 });
-  }
-  return out;
+    return { h: A.h + (B.h - A.h) * f, period: A.p + (B.p - A.p) * f, from: (A.d + dd * f + 360) % 360 };
+  });
 }
 
 /** Significant height of combined partitions (energies add). */
-export function combinedHs(swells: Swell[]): number {
-  return Math.sqrt(swells.reduce((s, w) => s + w.h * w.h, 0));
+export function combinedHs(swells: Array<Swell | null>): number {
+  return Math.sqrt(swells.reduce((s, w) => s + (w ? w.h * w.h : 0), 0));
 }
 
 /** Energy-weighted period, for runup. */
-export function peakPeriod(swells: Swell[]): number {
+export function peakPeriod(all: Array<Swell | null>): number {
+  const swells = all.filter((s): s is Swell => !!s);
   if (!swells.length) return 10;
   return swells.reduce((best, w) => (w.h * w.h * w.period > best.h * best.h * best.period ? w : best)).period;
 }
