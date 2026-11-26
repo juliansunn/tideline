@@ -239,7 +239,7 @@ heightmap ─► depth d(x,y) = tide(t) − z(x,y)  ─►  local wavenumber k f
 | Wave exaggeration | 1×–5× | Rendered wave amplitude only. The breaking test and runup numbers in the info cards always use real heights. |
 | Vertical terrain | 1×–3× | Optional, for flat coasts such as the Gulf and the Outer Banks. |
 
-The defaults are tide ×3 and waves ×2 for the cinematic first impression. A "True scale" toggle sets everything to 1× with one click.
+The defaults are tide ×3 and waves ×3 for the cinematic first impression (waves were planned at ×2; at the default 3 km camera ×2 read too flat). A "True scale" button sets everything to 1× with one click.
 
 ### 5.3 Performance tiers
 
@@ -278,7 +278,7 @@ Each milestone ends with something deployed and demoable.
 | M0 | **Port** | Next.js + Three.js app reaches Santa Cruz parity with the current viewer, deployed. *Ported 2026-11-25; deploy pending.* |
 | M1 | **National data** | `/api/conditions` works for any US coastal point. National map, search and conditions cards are live. No 3D outside Santa Cruz yet. *Built 2026-11-25 (search uses NOAA stations, buoys and Nominatim; GNIS index and STOFS surge still to come).* |
 | M2 | **On-demand scenes** | Searching any CUDEM-covered spot bakes and opens a 3D scene. Tiles are cached. |
-| M3 | **Living waves** | Refraction, shoaling, breaking, foam and swash, all driven by real swell partitions. |
+| M3 | **Living waves** | Refraction, shoaling, breaking, foam and swash, all driven by real swell partitions. *Built 2026-11-25: fast-marching refraction in a Web Worker, Kr from ray-tube spreading (relaxed over 500 m so shadows stay local), two Gerstner components per partition for sets, procedural phase-locked foam (the ping-pong foam advection texture is still to do), Open-Meteo partitions calibrated to the live buoy.* |
 | M4 | **Time and weather** | 7-day timeline, the two clocks, exaggeration controls, sun, sky, cloud, fog, rain and wind particles. |
 | M5 | **Polish** | Mobile layout and performance tiers, the accuracy page, the intro camera flight, share URLs, README hero GIF. |
 

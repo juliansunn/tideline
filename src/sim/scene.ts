@@ -50,6 +50,13 @@ export class Scene {
   showSwash = true;
   useImagery = false;
   hasImagery = false;
+  waveExag = 3;
+  chop = 0.1;
+  /** Offshore partitions as drawn: H0 (m, real, at the region edge), period, travel direction. */
+  swells: Array<{ h: number; period: number; dir: [number, number] }> = [];
+  /** omega * t mod 2pi per component (two per partition), computed in double precision. */
+  phases = new Float32Array(6);
+  sun: [number, number, number] = [-0.8, 0.36, 0.42];
   camera: OrbitCamera;
 
   private renderer: THREE.WebGLRenderer;
@@ -60,10 +67,14 @@ export class Scene {
   private elevTex: THREE.DataTexture;
   private maskTex: THREE.DataTexture;
   private imageTex: THREE.Texture;
+  private waveTex: THREE.DataTexture[] = [];
   private disposables: Array<{ dispose(): void }> = [];
   private fog = new THREE.Color(0.07, 0.11, 0.15);
 
-  constructor(canvas: HTMLCanvasElement, opts: { elev: Float32Array; width: number; height: number; extent: [number, number] }) {
+  constructor(canvas: HTMLCanvasElement, opts: {
+    elev: Float32Array; width: number; height: number; extent: [number, number];
+    waveGrid: [number, number]; waterGrid: number;
+  }) {
     const { elev, width, height, extent } = opts;
     this.canvas = canvas;
     this.elev = elev;
@@ -89,6 +100,14 @@ export class Scene {
     this.imageTex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
     this.imageTex.needsUpdate = true;
 
+    const [ww, wh] = opts.waveGrid;
+    for (let i = 0; i < 3; i++) {
+      const tex = new THREE.DataTexture(new Float32Array(ww * wh * 4), ww, wh, THREE.RGBAFormat, THREE.FloatType);
+      tex.minFilter = tex.magFilter = THREE.NearestFilter;
+      tex.needsUpdate = true;
+      this.waveTex.push(tex);
+    }
+
     const shared = {
       uElev: { value: this.elevTex },
       uMask: { value: this.maskTex },
@@ -99,6 +118,19 @@ export class Scene {
       uTime: { value: 0 },
       uEye: { value: new THREE.Vector3() },
       uFogColor: { value: new THREE.Vector3(this.fog.r, this.fog.g, this.fog.b) },
+    };
+    const waterUniforms = {
+      ...shared,
+      uWave0: { value: this.waveTex[0] },
+      uWave1: { value: this.waveTex[1] },
+      uWave2: { value: this.waveTex[2] },
+      uWaveSize: { value: new THREE.Vector2(ww, wh) },
+      uSwell: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+      uSwellDir: { value: [new THREE.Vector2(1, 0), new THREE.Vector2(1, 0), new THREE.Vector2(1, 0)] },
+      uPhase: { value: this.phases },
+      uWaveExag: { value: this.waveExag },
+      uSun: { value: new THREE.Vector3() },
+      uChop: { value: 0.1 },
     };
     this.terrainMat = new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -119,20 +151,28 @@ export class Scene {
       glslVersion: THREE.GLSL3,
       vertexShader: WATER_VS,
       fragmentShader: WATER_FS,
-      uniforms: shared, // same uniform objects: one update feeds both
+      uniforms: waterUniforms, // shares the terrain's uniform objects: one update feeds both
       transparent: true,
       depthWrite: false,
     });
 
     const step = Math.max(1, Math.ceil(Math.sqrt((width * height) / 260000)));
     const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step), extent);
-    const waterGeom = gridGeometry(2, 2, extent);
+    const wcols = opts.waterGrid;
+    const waterGeom = gridGeometry(wcols, Math.max(2, Math.round((wcols * extent[1]) / extent[0])), extent);
     const terrain = new THREE.Mesh(terrainGeom, this.terrainMat);
     const water = new THREE.Mesh(waterGeom, this.waterMat);
     terrain.frustumCulled = water.frustumCulled = false;
     water.renderOrder = 1;
     this.scene.add(terrain, water);
-    this.disposables.push(terrainGeom, waterGeom, this.terrainMat, this.waterMat, this.elevTex, this.maskTex, this.imageTex);
+    this.disposables.push(terrainGeom, waterGeom, this.terrainMat, this.waterMat, this.elevTex, this.maskTex, this.imageTex, ...this.waveTex);
+  }
+
+  /** Upload a baked refraction field (see waves.ts) for partition i. */
+  setWaveField(i: number, data: Float32Array) {
+    const tex = this.waveTex[i];
+    (tex.image.data as Float32Array).set(data);
+    tex.needsUpdate = true;
   }
 
   setImagery(image: HTMLImageElement) {
@@ -202,6 +242,19 @@ export class Scene {
     u.uRunup.value = this.runup;
     u.uMhhw.value = this.mhhw;
     u.uSwashReach.value = this.swashReach;
+    const w = this.waterMat.uniforms;
+    w.uWaveExag.value = this.waveExag;
+    w.uChop.value = this.chop;
+    (w.uSun.value as THREE.Vector3).set(...this.sun).normalize();
+    const sw = w.uSwell.value as THREE.Vector4[];
+    const sd = w.uSwellDir.value as THREE.Vector2[];
+    for (let i = 0; i < 3; i++) {
+      const s = this.swells[i];
+      if (s) {
+        sw[i].set(s.h, s.period, (2 * Math.PI) / s.period, 1);
+        sd[i].set(s.dir[0], s.dir[1]);
+      } else sw[i].set(0, 10, 0.6, 0);
+    }
     this.renderer.render(this.scene, this.view);
   }
 

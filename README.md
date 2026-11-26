@@ -30,8 +30,8 @@ python -m tideline.build --demo   # synthetic coast, offline
   **Play** runs the tide forward, and **Now** goes back to live.
 - **Click a spot** to get its elevation and when the tide or waves will reach it
   in the next 24 hours.
-- **Layers & waves** turns layers on and off and overrides the buoy's wave height
-  and period.
+- **Layers & waves** turns layers on and off, sets wave exaggeration and wave
+  motion speed (real time or slow motion), and overrides the wave height and period.
 
 Map key:
 
@@ -67,6 +67,16 @@ factor), the wave period and the foreshore slope. The swash zone spreads from
 the waterline up to tide + R2%, at most 90 m inland, and animates at the wave
 period.
 
+**Living waves.** Each swell partition from the Open-Meteo forecast (swell,
+secondary swell, wind sea; scaled to match the live buoy) is baked into a
+refraction field in a Web Worker: fast marching solves |∇φ| = k(depth) from the
+edges the swell enters, so crests bend over the seafloor and wrap around points;
+ray-tube spreading along the solved directions gives the refraction coefficient.
+The shader applies shoaling and depth-limited breaking (H > 0.78·d, real heights)
+live against the tide, draws two Gerstner components per partition so waves come
+in sets, and puts whitewater where waves break. Only the drawn amplitude is
+exaggerated. See `src/sim/waves.ts`.
+
 **Tides between turns.** Santa Cruz is a NOAA subordinate station that only
 publishes highs and lows, so the curve between them uses the standard
 half-cosine interpolation. Harmonic stations use NOAA's 6-minute curve directly.
@@ -83,7 +93,8 @@ app/                 Next.js App Router
   api/tides, waves   NOAA predictions and latest buoy reading for 3D regions
 src/
   sim/               scene.ts (Three.js), shaders.ts, orbit.ts, flood.ts,
-                     physics.ts, chart.ts, engine.ts (state + frame loop)
+                     physics.ts, chart.ts, engine.ts (state + frame loop),
+                     waves.ts + waveWorker.ts (dispersion, refraction bake)
   data/              NOAA CO-OPS, NDBC, Open-Meteo, NWS adapters; catalogs; region registry
 scripts/build-catalog.ts   refreshes public/catalog (npm run catalog)
   components/        Viewer.tsx
@@ -110,9 +121,8 @@ typical beach slope, and a camera position. Then run
 - One tide station drives the whole region. Tides change phase and range along
   a coast. Over larger areas, interpolate between gauges or use NOAA's
   STOFS water-level forecasts.
-- Waves stay at the latest buoy reading for the whole timeline. Wave forecasts
-  (WaveWatch III, CDIP nowcasts) are the next step.
-- The shelter factor stands in for wave refraction into Monterey Bay.
+- Refraction is solved only inside the region; the shelter factor stands in for
+  the bay outside it. First-arrival fast marching approximates diffraction.
 - No storm surge, river flow or sand movement. Not for navigation or safety
   decisions.
 

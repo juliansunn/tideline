@@ -219,3 +219,8 @@ button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-
   .forecast-chart { height: 230px; }
   .card .big { font-size: 26px; }
 }
+
+/* Wave controls in the settings panel */
+.settings .row { display: flex; align-items: center; gap: 8px; margin: 6px 0 10px; }
+.settings .row .inline { font-size: 12px; color: var(--ink-2); }
+.settings .row select { flex: 1; }

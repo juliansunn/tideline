@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Engine, type Snapshot } from '@/sim/engine';
 import { FT } from '@/sim/physics';
 import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
+import type { MarineHourLike } from '@/sim/waves';
 
 async function getJSON<T>(url: string): Promise<T> {
   const res = await fetch(url);
@@ -59,8 +60,17 @@ export default function Viewer({ regionId }: { regionId: string }) {
           `Elevation: ${terrain.sources.join('; ')}. Tides: ${tides.method}, station ${tides.station}. ` +
           `Datums: ${region.datum_source}.` + (terrain.imagery ? ' Imagery: USGS NAIP.' : ''),
       });
-      engineRef.current = new Engine(sceneRef.current, chartRef.current,
+      const engine = new Engine(sceneRef.current, chartRef.current,
         { info, elev: new Float32Array(terrainBuf), tides, waves, imagery }, setSnap);
+      engineRef.current = engine;
+      if (process.env.NODE_ENV !== 'production') (window as unknown as { __tideline: Engine }).__tideline = engine;
+      // Swell partitions over time (Open-Meteo), for the region's centre. Optional.
+      const [w, s, e, n] = region.bbox;
+      getJSON<{ marine: { hourly: MarineHourLike[] } | null }>(`/api/conditions?lat=${((s + n) / 2).toFixed(4)}&lon=${((w + e) / 2).toFixed(4)}`)
+        .then((c) => {
+          if (!cancelled && c.marine) engine.setForecast(c.marine.hourly);
+        })
+        .catch((err: Error) => console.warn('wave forecast unavailable:', err.message));
     })().catch((err: Error) => {
       console.error(err);
       if (!cancelled) setError(`Tideline could not start: ${err.message}`);
@@ -98,7 +108,7 @@ export default function Viewer({ regionId }: { regionId: string }) {
         </div>
         <dl className="readouts">
           <div><dt>Tide</dt><dd>{s?.tide ?? '—'}</dd><dd className="sub">{s?.trend}</dd></div>
-          <div><dt>Waves</dt><dd>{s?.waves ?? '—'}</dd><dd className="sub">{s?.buoy}</dd></div>
+          <div><dt>Waves</dt><dd>{s?.waves ?? '—'}</dd><dd className="sub">{s?.swells}</dd><dd className="sub">{s?.buoy}</dd></div>
           <div><dt>Runup</dt><dd>{s?.runup ?? '—'}</dd><dd className="sub">{s?.reach}</dd></div>
         </dl>
         <p className="status" data-tone={s?.status.tone ?? ''}>{s?.status.text}</p>
@@ -128,6 +138,18 @@ export default function Viewer({ regionId }: { regionId: string }) {
           <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×</span></label>
           <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
             onChange={(e) => engine()?.setExag(Number(e.target.value))} />
+          <label className="range" htmlFor="opt-wexag">Wave exaggeration <span>{s?.waveExag ?? 3}×</span></label>
+          <input type="range" id="opt-wexag" min="1" max="5" step="0.5" value={s?.waveExag ?? 3}
+            onChange={(e) => engine()?.setWaveExag(Number(e.target.value))} />
+          <div className="row">
+            <label className="inline" htmlFor="opt-wspeed">Wave motion</label>
+            <select id="opt-wspeed" value={s?.waveSpeed ?? 1} onChange={(e) => engine()?.setWaveSpeed(Number(e.target.value))}>
+              <option value={1}>Real time</option>
+              <option value={0.5}>Slow ½×</option>
+              <option value={0.25}>Slow ¼×</option>
+            </select>
+            <button type="button" onClick={() => engine()?.trueScale()}>True scale</button>
+          </div>
           <label className="range" htmlFor="opt-hs">
             Offshore wave height <span>{s ? `${s.inputs.hs.toFixed(1)} m · ${(s.inputs.hs / FT).toFixed(0)} ft` : ''}</span>
           </label>
@@ -141,7 +163,7 @@ export default function Viewer({ regionId }: { regionId: string }) {
           </label>
           <input type="range" id="opt-shelter" min="0.1" max="1" step="0.05" value={s?.inputs.shelter ?? 0.5}
             onChange={(e) => engine()?.setInputs({ shelter: Number(e.target.value) })} />
-          <button type="button" disabled={!s?.buoyOnline} onClick={() => engine()?.resetInputs()}>Use buoy reading</button>
+          <button type="button" disabled={!s?.inputs.manual} onClick={() => engine()?.resetInputs()}>Use forecast &amp; buoy</button>
           <p className="fine">{meta?.sources}</p>
         </div>
       </details>
