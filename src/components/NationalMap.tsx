@@ -110,7 +110,8 @@ export default function NationalMap() {
         map.addSource('stations', { type: 'geojson', data: fc(catalog.stations.map((s) => pt(s.lon, s.lat, { name: s.name, detail: `${s.type === 'R' ? 'Harmonic' : 'Subordinate'} tide station ${s.id}${s.state ? ' · ' + s.state : ''}`, r: s.type === 'R' ? 1 : 0 }))) });
         map.addSource('lakes', { type: 'geojson', data: fc(catalog.gauges.filter((g) => g.greatLakes).map((g) => pt(g.lon, g.lat, { name: g.name, detail: `Great Lakes water-level gauge ${g.id}` }))) });
         map.addSource('buoys', { type: 'geojson', data: fc(catalog.buoys.map((b) => pt(b.lon, b.lat, { name: b.name || `Buoy ${b.id}`, detail: `Wave buoy ${b.id}` }))) });
-        map.addSource('coast', { type: 'geojson', data: fc([]) });
+        // tolerance 0: each 4 km segment is sub-pixel at low zoom and would be simplified away.
+        map.addSource('coast', { type: 'geojson', data: fc([]), tolerance: 0 });
         map.addSource('tidepools', { type: 'geojson', data: fc([]) });
         map.addSource('pick', { type: 'geojson', data: fc([]) });
         const width = ['interpolate', ['linear'], ['zoom'], 3, 2.2, 6, 4, 10, 8];

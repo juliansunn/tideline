@@ -264,6 +264,8 @@ export default function Viewer(props: Source) {
   const [viewOpen, setViewOpen] = useState(false);
   const [simOpen, setSimOpen] = useState(false);
   const [tiles, setTiles] = useState<string | null>(null);
+  const [touch, setTouch] = useState(false);
+  useEffect(() => setTouch(matchMedia('(pointer: coarse)').matches), []);
   const key = 'regionId' in props ? props.regionId : 'spot' in props ? `${props.spot.lat},${props.spot.lon}` : `x${props.explore.lat},${props.explore.lon}`;
 
   useEffect(() => {
@@ -358,7 +360,12 @@ export default function Viewer(props: Source) {
           <div><dt>Runup</dt><dd>{s?.runup ?? '—'}</dd><dd className="sub">{s?.reach}</dd></div>
         </dl>
         <p className="sky-line">{s ? `${s.weather} · ${s.sunText}` : ''}</p>
-        {tiles && <p className="explore-line">Exploring · {tiles} loaded · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or right-drag to travel</p>}
+        {tiles && (
+          <p className="explore-line">
+            Exploring · {tiles} loaded ·{' '}
+            {touch ? 'drag with two fingers to travel' : <><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or right-drag to travel</>}
+          </p>
+        )}
         {meta?.exploreHref && <p className="explore-line"><a href={meta.exploreHref}>Explore along the coast →</a></p>}
         <p className="status" data-tone={s?.status.tone ?? ''}>{s?.status.text}</p>
         <ul className="legend" aria-label="Map key">
