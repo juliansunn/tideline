@@ -122,6 +122,7 @@ export class Engine {
   private lastFocus = 0;
   private waveGrid: WaveGrid;
   private waveFactor: number;
+  private reachTimer = 0;
   private worker: Worker | null = null;
   private bakeId = 0;
   private bakePending = false;
@@ -243,6 +244,14 @@ export class Engine {
   }
 
   // --- explore mode ---
+  /** Swap the tide curve (explore mode re-blends stations as you travel). */
+  setTides(w: TideWindow, stationName?: string) {
+    this.tides = w;
+    if (stationName) this.info.region.tide_station_name = stationName;
+    this.chart.setData(w, this.info.region.datums);
+    this.emit(true);
+  }
+
   imageryChanged() {
     this.scene.imageryChanged();
   }
@@ -260,9 +269,15 @@ export class Engine {
     this.lightId++;
     this.lightPending = false;
     this.seeds = findOceanSeeds(this.elev, width, height);
-    const hi = flood(this.elev, width, height, this.seeds, this.info.region.datums.mhhw, 0, 0).mask;
-    for (let i = 0; i < this.reachMhhw.length; i++) this.reachMhhw[i] = hi[i * 2];
     this.updateFlood(true);
+    // The high-tide reach (for the intertidal band) is a second full flood:
+    // do it a frame later so one shift doesn't cost two floods at once.
+    clearTimeout(this.reachTimer);
+    this.reachTimer = window.setTimeout(() => {
+      const hi = flood(this.elev, width, height, this.seeds, this.info.region.datums.mhhw, 0, 0).mask;
+      for (let i = 0; i < this.reachMhhw.length; i++) this.reachMhhw[i] = hi[i * 2];
+      this.updateFlood(true);
+    }, 60);
     this.requestBake();
     this.requestLight(true);
     this.focusKey = '';

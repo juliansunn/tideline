@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { predictTurns, type TideCatalog } from '../src/lib/tidePredict';
+import { blendedWindow, predictTurns, type TideCatalog } from '../src/lib/tidePredict';
 
 const cat = JSON.parse(readFileSync('public/catalog/tides.json', 'utf8')) as TideCatalog;
 const station = (id: string) => cat.stations.find((s) => s.id === id)!;
@@ -36,5 +36,28 @@ describe('browser tide predictions', () => {
         expect(Math.abs(m[1] / 100 - ft), `${id} ${when} height`).toBeLessThan(0.3);
       }
     }
+  });
+});
+
+describe('blended tides for explore mode', () => {
+  const t0 = Date.parse('2026-11-26T00:00Z') / 1000;
+  it('at a reference station the blend follows that station', () => {
+    const st = station('9413450'); // Monterey
+    const b = blendedWindow(cat, st.lat, st.lon, t0, t0 + 2 * 86400)!;
+    expect(b.stations[0].w).toBeGreaterThan(0.95);
+    const lows = b.window.turns.filter((x) => x.kind === 'L');
+    expect(lows.length).toBeGreaterThanOrEqual(3);
+  });
+  it('changes gradually as you move along the coast', () => {
+    let prev: number | null = null;
+    let worst = 0;
+    for (let k = 0; k <= 40; k++) {
+      const lat = 36.6 + k * 0.01; // Monterey Bay, north along the shore, 0.01° steps
+      const b = blendedWindow(cat, lat, -121.95, t0, t0 + 86400)!;
+      const h = b.window.curve[100].h;
+      if (prev !== null) worst = Math.max(worst, Math.abs(h - prev));
+      prev = h;
+    }
+    expect(worst).toBeLessThan(0.08); // under 8 cm per ~1 km step
   });
 });

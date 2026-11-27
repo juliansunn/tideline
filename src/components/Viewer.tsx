@@ -7,6 +7,7 @@ import { FT } from '@/sim/physics';
 import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
 import type { MarineHourLike } from '@/sim/waves';
 import { World } from '@/sim/world';
+import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 
 async function getJSON<T>(url: string): Promise<T> {
@@ -115,8 +116,13 @@ async function loadExplore(lat: number, lon: number, name: string | undefined, p
   // tiles stream in after the first frame.
   const sketch = world.sketch();
   const m = await getJSON<SceneManifest>(`/api/scene?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`);
+  const now = Date.now() / 1000;
   const [tides, waves] = await Promise.all([
-    getJSON<TideWindow>(`/api/tides?station=${m.tide_station}`),
+    // Tides predicted here from NOAA harmonics, blended across nearby stations
+    // (no API call); the station's NOAA window is the fallback.
+    loadTideCatalog()
+      .then((cat) => blendedWindow(cat, lat, lon, now - 24 * 3600, now + 7 * 86400)?.window ?? Promise.reject(new Error('no station')))
+      .catch(() => getJSON<TideWindow>(`/api/tides?station=${m.tide_station}`)),
     m.buoys.length
       ? getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}`).catch((err: Error) => ({ error: err.message }))
       : Promise.resolve({ error: 'no buoy nearby' }),
@@ -172,6 +178,34 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void)
     engine.imageryChanged();
     onTiles(`${world.loadedCount()}/9 tiles`);
   }, 250);
+  // Tide and forecast follow the camera: re-blend stations every few hundred
+  // metres, refetch the wave/weather forecast every ~8 km.
+  const geo = () => {
+    const t = engine.scene.camera.target, ext = engine.scene.extent, [w, s, e, n] = world.bbox();
+    return { lat: n - (t[2] / ext[1]) * (n - s), lon: w + (t[0] / ext[0]) * (e - w) };
+  };
+  let lastTide = geo(), lastFc = geo();
+  const kmBetween = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) =>
+    Math.hypot((a.lat - b.lat) * 111.3, (a.lon - b.lon) * 111.3 * Math.cos((a.lat * Math.PI) / 180));
+  const follow = window.setInterval(async () => {
+    const p = geo();
+    if (kmBetween(p, lastTide) > 0.3) {
+      lastTide = p;
+      const cat = await loadTideCatalog().catch(() => null);
+      const now = Date.now() / 1000;
+      const b = cat && blendedWindow(cat, p.lat, p.lon, now - 24 * 3600, now + 7 * 86400);
+      if (b) engine.setTides(b.window, b.stations[0].name);
+    }
+    if (kmBetween(p, lastFc) > 8) {
+      lastFc = p;
+      getJSON<{ marine: { hourly: MarineHourLike[] } | null; weather: { hourly: Parameters<Engine['setWeather']>[0] } | null }>(`/api/conditions?lat=${p.lat.toFixed(4)}&lon=${p.lon.toFixed(4)}`)
+        .then((c) => {
+          if (c.marine) engine.setForecast(c.marine.hourly);
+          if (c.weather) engine.setWeather(c.weather.hourly);
+        })
+        .catch(() => {});
+    }
+  }, 500);
   // WASD / arrow-free travel: glide the camera target along the view.
   const keys = new Set<string>();
   let raf = 0, prev = 0;
@@ -202,6 +236,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void)
   window.addEventListener('keyup', up);
   return () => {
     window.clearInterval(check);
+    window.clearInterval(follow);
     window.clearTimeout(timer);
     cancelAnimationFrame(raf);
     window.removeEventListener('keydown', down);
