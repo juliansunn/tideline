@@ -7,6 +7,7 @@ import {
   EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import type { LightMap } from './lighting';
+import { shiftGrid } from './shift';
 import { CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
 
@@ -387,19 +388,7 @@ export class Scene {
     const img = this.lightTex.image as { data: Uint8Array; width: number; height: number };
     if (img.width < 2) return;
     const { data, width: w, height: h } = img;
-    const dx = Math.round(fx * w), dz = Math.round(fz * h);
-    const out = new Uint8Array(data.length).fill(255);
-    for (let y = 0; y < h; y++) {
-      const sy = y + dz;
-      if (sy < 0 || sy >= h) continue;
-      for (let x = 0; x < w; x++) {
-        const sx = x + dx;
-        if (sx < 0 || sx >= w) continue;
-        out[(y * w + x) * 2] = data[(sy * w + sx) * 2];
-        out[(y * w + x) * 2 + 1] = data[(sy * w + sx) * 2 + 1];
-      }
-    }
-    data.set(out);
+    shiftGrid(data, w, h, 2, Math.round(fx * w), Math.round(fz * h), 255);
     this.lightTex.needsUpdate = true;
   }
 

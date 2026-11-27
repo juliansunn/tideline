@@ -4,6 +4,8 @@
 // the gaps meanwhile, the next ring is prefetched, and crossing into a
 // neighbouring tile shifts the window by one tile (see Engine.shiftWorld).
 
+import { shiftGrid } from './shift';
+
 export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
 const COARSE = { w: 360, h: 240 }; // the 3×3 block at 1/8 resolution
 const MAX_TILES = 30;
@@ -172,11 +174,24 @@ export class World {
     }
   }
 
-  /** Move the window by whole tiles; returns false if nothing moved. */
+  /** Move the window by whole tiles; returns false if nothing moved. The
+   *  composite slides in place; only the newly exposed tiles are drawn. */
   shift(di: number, dj: number) {
     if (!di && !dj) return false;
+    const [oi, oj] = [this.ci, this.cj];
     this.ci += di;
     this.cj += dj;
+    shiftGrid(this.elev, this.W, this.H, 1, di * this.tw, -dj * this.th, -30);
+    this.ctx.drawImage(this.canvas, -di * this.iw, dj * this.ih);
+    for (let y = -1; y <= 1; y++)
+      for (let x = -1; x <= 1; x++) {
+        const i = this.ci + x, j = this.cj + y;
+        if (Math.abs(i - oi) > 1 || Math.abs(j - oj) > 1) {
+          const [col, row] = this.slot(i, j);
+          this.ctx.fillRect(col * this.iw, row * this.ih, this.iw, this.ih);
+          this.place(i, j, true, true);
+        }
+      }
     void this.loadCoarse(this.ci, this.cj).then(() => {
       // Fill any gaps in the new window from the fresh coarse block.
       let any = false;
@@ -185,7 +200,6 @@ export class World {
           if (!this.full.has(key(this.ci + di2, this.cj + dj2))) { this.place(this.ci + di2, this.cj + dj2, true, true); any = true; }
       if (any) this.onChange({ elev: true, image: true });
     });
-    this.rebuild();
     this.schedule();
     return true;
   }

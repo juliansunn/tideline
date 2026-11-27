@@ -3,7 +3,8 @@
 // snapshot this emits and calls its setters.
 
 import { TideChart } from './chart';
-import { findOceanSeeds, flood, type FloodScratch } from './flood';
+import { findOceanSeeds, flood, markIntertidal, reachMask, MAX_SWASH_M, type FloodScratch } from './flood';
+import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
 import { surfFocus } from './focus';
 import { surfRange } from '../lib/impactMap';
@@ -18,8 +19,6 @@ import {
   type MarineHourLike, type Swell, type WaveGrid,
 } from './waves';
 
-const INTERTIDAL = 96; // mask value: must match the shaders' 0.2..0.6 band
-const MAX_SWASH_M = 90; // runup travels at most this far inland from the waterline
 const ft = (m: number, digits = 1) => `${(m / FT).toFixed(digits)} ft`;
 const signedFt = (m: number) => `${m >= 0 ? '+' : '−'}${Math.abs(m / FT).toFixed(1)} ft`;
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
@@ -103,6 +102,11 @@ export class Engine {
   private mask: Uint8Array;
   private reachMhhw: Uint8Array; // cells the sea reaches at mean higher high water
   private scratch: FloodScratch = {};
+  // Flood fills run in the worker once it has the terrain (terrainVer).
+  private terrainVer = 0;
+  private workerHasTerrain = false;
+  private floodPending = false;
+  private floodId = 0;
   private cellM: number;
   private cleanups: Array<() => void> = [];
   private raf = 0;
@@ -209,9 +213,7 @@ export class Engine {
 
     this.seeds = findOceanSeeds(elev, width, height);
     this.mask = new Uint8Array(width * height * 2);
-    const hi = flood(elev, width, height, this.seeds, region.datums.mhhw, 0, 0).mask;
-    this.reachMhhw = new Uint8Array(width * height);
-    for (let i = 0; i < this.reachMhhw.length; i++) this.reachMhhw[i] = hi[i * 2];
+    this.reachMhhw = reachMask(elev, width, height, this.seeds, region.datums.mhhw);
 
     this.chart = new TideChart(chartCanvas, {
       timeZone: tz,
@@ -236,7 +238,7 @@ export class Engine {
     this.level = this.computeLevel();
     this.updateSwells();
     this.recomputeRunup();
-    this.updateFlood(true);
+    this.updateFlood(true, true); // first paint: flood now rather than wait for the worker
     this.updateSky();
     this.requestLight();
     this.prev = performance.now();
@@ -268,16 +270,21 @@ export class Engine {
     this.bakedKey = '';
     this.lightId++;
     this.lightPending = false;
-    this.seeds = findOceanSeeds(this.elev, width, height);
-    this.updateFlood(true);
-    // The high-tide reach (for the intertidal band) is a second full flood:
-    // do it a frame later so one shift doesn't cost two floods at once.
-    clearTimeout(this.reachTimer);
-    this.reachTimer = window.setTimeout(() => {
-      const hi = flood(this.elev, width, height, this.seeds, this.info.region.datums.mhhw, 0, 0).mask;
-      for (let i = 0; i < this.reachMhhw.length; i++) this.reachMhhw[i] = hi[i * 2];
+    if (this.worker) {
+      // The worker re-derives seeds, the high-tide reach and the flood.
+      this.postTerrain();
       this.updateFlood(true);
-    }, 60);
+    } else {
+      this.seeds = findOceanSeeds(this.elev, width, height);
+      this.updateFlood(true);
+      // The high-tide reach (for the intertidal band) is a second full flood:
+      // do it a frame later so one shift doesn't cost two floods at once.
+      clearTimeout(this.reachTimer);
+      this.reachTimer = window.setTimeout(() => {
+        this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.info.region.datums.mhhw);
+        this.updateFlood(true);
+      }, 60);
+    }
     this.requestBake();
     this.requestLight(true);
     this.focusKey = '';
@@ -293,22 +300,14 @@ export class Engine {
     this.info.region.bbox = bbox;
     const { width: gw, height: gh } = this.waveGrid;
     const gx = Math.round((di * gw) / 3), gy = Math.round((-dj * gh) / 3);
-    const shifted = this.fields.map((f) => {
-      if (!f) return null;
-      const out = new Float32Array(f.length);
-      for (let y = 0; y < gh; y++) {
-        const sy = y + gy;
-        if (sy < 0 || sy >= gh) continue;
-        for (let x = 0; x < gw; x++) {
-          const sx = x + gx;
-          if (sx < 0 || sx >= gw) continue;
-          out.set(f.subarray((sy * gw + sx) * 4, (sy * gw + sx) * 4 + 4), (y * gw + x) * 4);
-        }
-      }
-      return out;
-    });
+    const shifted = this.fields.map((f) => (f ? shiftGrid(f, gw, gh, 4, gx, gy, 0) : null));
     this.fields = shifted;
     this.scene.setWaveFields(shifted, true);
+    // Move the flood mask too, so the sea stays put until the worker re-floods.
+    const { width: W, height: H } = this.info.terrain;
+    shiftGrid(this.mask, W, H, 2, Math.round((di * W) / 3), Math.round((-dj * H) / 3), 0);
+    if (!this.worker) shiftGrid(this.reachMhhw, W, H, 1, Math.round((di * W) / 3), Math.round((-dj * H) / 3), 0);
+    this.scene.setMask(this.mask);
     this.scene.shiftLight(di / 3, -dj / 3);
     this.closeProbe();
   }
@@ -464,8 +463,18 @@ export class Engine {
     try {
       this.worker = new Worker(new URL('./waveWorker.ts', import.meta.url), { type: 'module' });
       this.worker.postMessage({ type: 'grid', grid: this.waveGrid });
+      this.postTerrain();
       this.worker.onmessage = (e: MessageEvent) => {
         const m = e.data;
+        if (m.kind === 'flood') {
+          this.floodPending = false;
+          if (m.ver !== this.terrainVer || m.id !== this.floodId) return;
+          this.mask = m.mask;
+          this.scene.setMask(m.mask);
+          this.floodedLevel = m.level;
+          this.floodedRunup = m.runup;
+          return;
+        }
         if (m.kind === 'waves') {
           if (m.id !== this.bakeId) return;
           this.gotFields(m.fields);
@@ -480,6 +489,9 @@ export class Engine {
       this.worker.onerror = (err) => {
         console.warn('[waves] worker failed', err.message);
         this.worker = null;
+        this.workerHasTerrain = false;
+        this.floodPending = false;
+        this.terrainChanged();
         this.bakePending = false;
         this.bakedKey = '';
         this.requestBake();
@@ -539,7 +551,7 @@ export class Engine {
     const { width, height, cell_m } = this.info.terrain;
     const sun: [number, number, number] = [...k];
     const args = { elev: this.elev, width, height, cell: cell_m, exag: this.scene.exag, sun };
-    if (this.worker) this.worker.postMessage({ type: 'light', id, ...args });
+    if (this.worker) this.worker.postMessage({ type: 'light', id, ...args, elev: this.workerHasTerrain ? undefined : this.elev });
     else
       this.lightTimer = window.setTimeout(() => {
         this.scene.setLight(bakeLight(args.elev, width, height, cell_m, args.exag, sun));
@@ -609,19 +621,37 @@ export class Engine {
     this.runup = stockdon(combinedHs(live) * this.shelter, peakPeriod(live), this.slope).r2;
   }
 
-  private updateFlood(force = false) {
+  /** Give the worker a copy of the heights (it floods and bakes light from it). */
+  private postTerrain() {
+    if (!this.worker) return;
+    const { width, height } = this.info.terrain;
+    const elev = this.elev.slice();
+    this.terrainVer++;
+    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, width, height, mhhw: this.info.region.datums.mhhw }, [elev.buffer]);
+    this.workerHasTerrain = true;
+  }
+
+  private updateFlood(force = false, sync = false) {
     const now = performance.now();
-    const moved = Math.abs(this.level - this.floodedLevel) > 0.004 || this.runup !== this.floodedRunup;
+    const runup = this.scene.showSwash ? this.runup : 0;
+    if (force) this.floodedLevel = NaN; // re-flood as soon as the worker is free
+    const moved = !(Math.abs(this.level - this.floodedLevel) <= 0.004) || runup !== this.floodedRunup;
+    if (this.worker && this.workerHasTerrain && !sync) {
+      // One fill in flight; the next frame asks again if the level moved meanwhile.
+      if (this.floodPending || !moved) return;
+      this.floodPending = true;
+      this.worker.postMessage({ type: 'flood', id: ++this.floodId, ver: this.terrainVer, level: this.level, runup, maxSwash: Math.ceil(MAX_SWASH_M / this.cellM) });
+      return;
+    }
     if (!force && (!moved || now - this.lastFlood < 45)) return;
     const { width, height } = this.info.terrain;
-    flood(this.elev, width, height, this.seeds, this.level, this.scene.showSwash ? this.runup : 0,
-      Math.ceil(MAX_SWASH_M / this.cellM), this.mask, this.scratch);
+    flood(this.elev, width, height, this.seeds, this.level, runup, Math.ceil(MAX_SWASH_M / this.cellM), this.mask, this.scratch);
     // R: 255 sea now, INTERTIDAL dry now but reached by the sea at MHHW, 0 otherwise.
     const m = this.mask;
-    for (let i = 0; i < this.reachMhhw.length; i++) if (m[i * 2] === 0 && this.reachMhhw[i]) m[i * 2] = INTERTIDAL;
+    markIntertidal(m, this.reachMhhw);
     this.scene.setMask(m);
     this.floodedLevel = this.level;
-    this.floodedRunup = this.runup;
+    this.floodedRunup = runup;
     this.lastFlood = now;
   }
 

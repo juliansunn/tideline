@@ -8,6 +8,8 @@
 
 export const WATER = 255;
 export const SWASH = 255;
+export const INTERTIDAL = 96; // mask value: must match the shaders' 0.2..0.6 band
+export const MAX_SWASH_M = 90; // runup travels at most this far inland from the waterline
 
 export type FloodScratch = { queue?: Int32Array; dist?: Uint16Array };
 
@@ -113,4 +115,17 @@ export function flood(
     }
   }
   return { mask, wet, swash };
+}
+
+/** Cells the sea reaches at `level` (1 = reached), e.g. mean higher high water. */
+export function reachMask(elev: Float32Array, width: number, height: number, seeds: Int32Array, level: number): Uint8Array {
+  const hi = flood(elev, width, height, seeds, level, 0, 0).mask;
+  const out = new Uint8Array(width * height);
+  for (let i = 0; i < out.length; i++) out[i] = hi[i * 2] ? 1 : 0;
+  return out;
+}
+
+/** R: dry now but reached by the sea at MHHW -> INTERTIDAL. */
+export function markIntertidal(mask: Uint8Array, reach: Uint8Array) {
+  for (let i = 0; i < reach.length; i++) if (mask[i * 2] === 0 && reach[i]) mask[i * 2] = INTERTIDAL;
 }
