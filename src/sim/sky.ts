@@ -104,16 +104,19 @@ export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather)
 
   let sunColor: RGB = mix([1.0, 0.95, 0.88], [1.0, 0.56, 0.3], golden);
   sunColor = scale(sunColor, smooth(-1.5, 2.5, el) * (1 - 0.8 * overcast) * (1.05 + 0.25 * golden));
-  const moonColor = scale([0.55, 0.64, 0.85], 0.22 * moonLit * moonUp * (1 - 0.8 * overcast));
+  // Night is lifted well above physical darkness so the coast stays readable:
+  // a faint blue key even with no moon, brighter with a high, full one.
+  const moonColor = scale([0.55, 0.64, 0.85], (0.16 + 0.34 * moonLit * moonUp) * (1 - 0.6 * overcast));
   const useSun = el > -3;
 
-  const clearZen = mix([0.02, 0.03, 0.07], mix([0.17, 0.37, 0.66], [0.12, 0.2, 0.4], golden), day);
-  const clearHor = mix([0.05, 0.07, 0.12], mix([0.62, 0.72, 0.8], [0.95, 0.6, 0.38], golden), day);
+  const clearZen = mix([0.035, 0.055, 0.11], mix([0.17, 0.37, 0.66], [0.12, 0.2, 0.4], golden), day);
+  const clearHor = mix([0.09, 0.12, 0.19], mix([0.62, 0.72, 0.8], [0.95, 0.6, 0.38], golden), day);
   const grey = scale([0.56, 0.6, 0.64], 0.15 + 0.85 * day);
   const zenith = mix(clearZen, scale(grey, 0.85), overcast * 0.9);
   const horizon = mix(clearHor, grey, overcast * 0.85);
   const ambient = mix(scale(mix(zenith, horizon, 0.5), 0.9 + 0.35 * golden * day), scale(grey, 0.9), overcast * 0.5);
 
+  const nightLift = 1 - day; // ambient floor at dusk and night
   const rain = smooth(0, 6, w.rainMm);
   const visM = Math.min(40000, Math.max(600, w.visKm * 1000)) * (1 - 0.25 * rain);
   const to = (w.windFrom + 180) * RAD; // wind blows toward
@@ -125,7 +128,7 @@ export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather)
     moonLit,
     zenith,
     horizon,
-    ambient: [ambient[0] + moonColor[0] * 0.3, ambient[1] + moonColor[1] * 0.3, ambient[2] + moonColor[2] * 0.3],
+    ambient: [0, 1, 2].map((i) => ambient[i] + moonColor[i] * 0.3 + [0.13, 0.16, 0.24][i] * nightLift) as RGB,
     night: 1 - smooth(-12, -2, el),
     cloud,
     rain,

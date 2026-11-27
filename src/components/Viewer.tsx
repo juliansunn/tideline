@@ -363,7 +363,7 @@ export default function Viewer(props: Source) {
         {tiles && (
           <p className="explore-line">
             Exploring · {tiles} loaded ·{' '}
-            {touch ? 'drag with two fingers to travel' : <><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or right-drag to travel</>}
+            {touch ? 'drag to travel · two fingers to turn' : <><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or drag to travel · Ctrl-drag to turn</>}
           </p>
         )}
         {meta?.exploreHref && <p className="explore-line"><a href={meta.exploreHref}>Explore along the coast →</a></p>}

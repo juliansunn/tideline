@@ -35,7 +35,9 @@ describe('sky state and weather', () => {
   test('night is dark with stars; overcast mutes the sun', () => {
     const night = skyState({ alt: -30, az: 0 }, { alt: -10, az: 0 }, 0, CLEAR);
     expect(night.night).toBeCloseTo(1, 3);
-    expect(Math.max(...night.keyColor)).toBeLessThan(0.05);
+    // Moonless night keeps a dim blue floor so the coast stays readable.
+    expect(Math.max(...night.keyColor)).toBeLessThan(0.2);
+    expect(night.keyColor[2]).toBeGreaterThan(night.keyColor[0]);
     const clear = skyState({ alt: 40, az: 180 }, { alt: -10, az: 0 }, 0, CLEAR);
     const grey = skyState({ alt: 40, az: 180 }, { alt: -10, az: 0 }, 0, { ...CLEAR, cloud: 1 });
     expect(grey.keyColor[0]).toBeLessThan(clear.keyColor[0] * 0.4);

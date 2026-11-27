@@ -556,6 +556,7 @@ void main() {
   body *= uAmbient * 1.1 + uSunColor * (0.35 + 0.55 * ndl);
   float crest = clamp(s.crest * 0.5 + 0.5, 0.0, 1.0);
   body *= 0.6 + 0.8 * crest; // stylised: lit crests, dark troughs, so swell lines read from afar
+  body += vec3(0.03, 0.08, 0.12) * uNight * (0.4 + 1.2 * crest); // keep the swell readable at night
   float through = pow(max(dot(-V, uSun) * 0.5 + 0.5, 0.0), 2.0);
   // Light through thin water: crests and the curling lip glow green-blue.
   body += vec3(0.05, 0.45, 0.38) * (uSunColor + uAmbient * 0.5) * (pow(crest, 3.0) * (0.25 + 0.75 * through) * (0.3 + s.surf) + s.lip * 0.6);
