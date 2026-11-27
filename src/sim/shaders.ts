@@ -18,6 +18,10 @@ uniform vec3 uSunColor;  // key light colour and strength
 uniform vec3 uSunDisc;   // true sun direction, for the disc
 uniform vec3 uMoonDir;
 uniform float uMoonLit;
+uniform vec3 uMoonNorth;  // celestial north, to orient the moon's face
+uniform float uMoonSize;  // angular radius, radians (stylised ~3.5x true size)
+uniform sampler2D uMoonTex; // near side, equirectangular lon/lat -90..90 (NASA LROC WAC)
+uniform float uMoonTexOn;
 uniform vec3 uZenith;
 uniform vec3 uHorizon;
 uniform vec3 uAmbient;
@@ -57,6 +61,60 @@ float cloudAt(vec3 r) {
   float cover = mix(0.72, 0.28, uCloud);
   return smoothstep(cover, cover + 0.18, n) * smoothstep(0.01, 0.15, r.y);
 }
+// Lunar maria as dark patches in selenographic lat/lon (degrees) and radius.
+float maria(vec3 q) {
+  // q: unit vector on the moon, x east (right as seen), y north, z toward us
+  float lat = degrees(asin(clamp(q.y, -1.0, 1.0)));
+  float lon = degrees(atan(q.x, q.z));
+  float d = 0.0;
+  // (lat, lon, radius)
+  vec3 M[12] = vec3[12](
+    vec3(33.0, -17.0, 10.0), vec3(28.0, 17.5, 6.5), vec3(8.5, 31.0, 7.5), vec3(17.0, 59.0, 4.8),
+    vec3(-8.0, 51.0, 6.5), vec3(-21.0, -17.0, 6.5), vec3(15.0, -55.0, 14.0), vec3(-2.0, -38.0, 9.0),
+    vec3(-24.0, -39.0, 3.8), vec3(-15.0, 35.0, 3.5), vec3(13.0, 4.0, 3.2), vec3(56.0, 0.0, 5.0));
+  // Irregular shores: wobble the distance with noise in lunar coordinates.
+  vec2 w = vec2(vnoise(q.xy * 7.0 + 3.0), vnoise(q.xy * 7.0 + 11.0)) - 0.5;
+  for (int i = 0; i < 12; i++) {
+    vec2 o = vec2((lon - M[i].y) * cos(radians(lat)), lat - M[i].x) + w * M[i].z * 0.9;
+    if (i == 11) o.x *= 0.25; // Mare Frigoris is long and thin
+    float r = M[i].z * 1.35;
+    d = max(d, (1.0 - smoothstep(r * 0.45, r * 1.25, length(o))) * (0.75 + 0.25 * vnoise(q.xy * 13.0 + float(i))));
+  }
+  return d;
+}
+
+// The moon as a lit sphere: phase and the tilt of the crescent come from the
+// real sun direction; earthshine faintly lights the dark side.
+vec4 moonDisc(vec3 r) {
+  vec3 f = uMoonDir;
+  vec3 up = normalize(uMoonNorth - dot(uMoonNorth, f) * f);
+  vec3 right = normalize(cross(f, up));
+  float sr = sin(uMoonSize);
+  vec2 p = vec2(dot(r, right), dot(r, up)) / sr;
+  float rr = dot(p, p);
+  if (dot(r, f) < 0.0 || rr > 1.08) return vec4(0.0);
+  float z = sqrt(max(0.0, 1.0 - rr));
+  vec3 n = p.x * right + p.y * up - z * f; // surface normal, facing us
+  float lit = max(dot(n, uSunDisc), 0.0);
+  float terminator = smoothstep(-0.03, 0.08, dot(n, uSunDisc));
+  vec3 q = vec3(p.x, p.y, z);
+  vec3 albedo;
+  if (uMoonTexOn > 0.5) {
+    vec2 ll = vec2(atan(q.x, q.z), asin(clamp(q.y, -1.0, 1.0))); // selenographic lon, lat
+    float a = texture(uMoonTex, vec2(0.5 + ll.x / 3.14159265, 0.5 - ll.y / 3.14159265)).r;
+    albedo = vec3(0.98, 0.96, 0.92) * pow(a, 1.15) * 2.3;
+  } else {
+    float dark = maria(q);
+    float grain = 0.88 + 0.12 * vnoise(p * 9.0) + 0.06 * vnoise(p * 31.0);
+    float tycho = smoothstep(0.06, 0.0, length(p - vec2(-0.13, -0.68)));
+    albedo = mix(vec3(0.88, 0.87, 0.84), vec3(0.50, 0.50, 0.53), dark) * grain + tycho * 0.18;
+  }
+  albedo *= 0.8 + 0.2 * z; // limb darkening
+  vec3 col = albedo * (terminator * (0.35 + 0.65 * lit)) * 1.6 + albedo * 0.035; // earthshine
+  float edge = 1.0 - smoothstep(0.97, 1.03, sqrt(rr));
+  return vec4(col, edge);
+}
+
 vec3 skyColor(vec3 r) {
   float y = max(r.y, 0.0);
   vec3 c = mix(uHorizon, uZenith, pow(y, 0.5));
@@ -68,10 +126,20 @@ vec3 skyColor(vec3 r) {
   // Stars and the moon at night.
   if (uNight > 0.01 && r.y > 0.0) {
     vec2 sp = vec2(atan(r.z, r.x), asin(r.y)) * 180.0;
-    float st = step(0.9975, hash(floor(sp))) * (0.5 + 0.5 * hash(floor(sp) + 3.1));
+    float st = step(0.9975, hash(floor(sp))) * (0.5 + 0.5 * hash(floor(sp) + 3.1))
+      * smoothstep(0.16, 0.04, length(fract(sp) - 0.5)); // a point, not the whole cell
     c += vec3(0.9, 0.95, 1.0) * st * uNight * (1.0 - uCloud) * smoothstep(0.0, 0.2, r.y);
     float m = max(dot(r, uMoonDir), 0.0);
-    c += vec3(0.75, 0.8, 0.9) * (smoothstep(0.99985, 0.9999, m) * 2.0 * (0.25 + 0.75 * uMoonLit) + pow(m, 40.0) * 0.12 * uMoonLit) * (1.0 - 0.8 * uCloud);
+    c += vec3(0.75, 0.8, 0.9) * pow(m, 60.0) * 0.1 * uMoonLit * uNight * (1.0 - 0.8 * uCloud); // glow
+  }
+  // The moon itself, by night and (paler) by day; low near the horizon it warms.
+  if (uMoonDir.y > -0.03) {
+    vec4 md = moonDisc(r);
+    if (md.a > 0.0) {
+      vec3 tint = mix(vec3(1.0, 0.72, 0.5), vec3(1.0), smoothstep(0.0, 0.25, uMoonDir.y));
+      float vis = mix(0.45, 1.0, uNight) * (1.0 - 0.85 * uCloud) * smoothstep(-0.03, 0.02, r.y);
+      c = mix(c, c * (1.0 - 0.6 * uNight) + md.rgb * tint * mix(0.55, 1.0, uNight), md.a * vis);
+    }
   }
   float cl = cloudAt(r);
   if (cl > 0.0) {
@@ -114,7 +182,7 @@ void main() {
   vec3 dir = normalize(b.xyz / b.w - a.xyz / a.w);
   vec3 c = skyColor(dir);
   // Below the horizon: deep haze, so the cut-away block floats in air.
-  if (dir.y < 0.0) c = mix(uFogColor, uFogColor * 0.18, smoothstep(0.0, -0.5, dir.y));
+  if (dir.y < 0.0) c = mix(uFogColor, uFogColor * 0.62, smoothstep(0.0, -0.6, dir.y));
   fragColor = vec4(c, 1.0);
 }`;
 

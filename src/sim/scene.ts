@@ -98,6 +98,10 @@ export class Scene {
   /** Integrated omega * t mod 2pi per component (two per slot). */
   phases = new Float32Array(6);
   sun: [number, number, number] = [-0.8, 0.36, 0.42];
+  /** Celestial north in world space (orients the moon's face). */
+  moonNorth: [number, number, number] = [0, 0.6, -0.8];
+  /** Moon angular radius: ~3.5x true by default, like the other exaggerations. */
+  moonSize = 0.0158;
   sky: SkyState = skyState({ alt: 20, az: 250 }, { alt: -20, az: 0 }, 0, CLEAR);
   camera: OrbitCamera;
 
@@ -225,6 +229,10 @@ export class Scene {
       uSunDisc: { value: new THREE.Vector3(0, 1, 0) },
       uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
       uMoonLit: { value: 0 },
+      uMoonNorth: { value: new THREE.Vector3(0, 0.6, -0.8) },
+      uMoonSize: { value: 0.0158 },
+      uMoonTex: { value: null },
+      uMoonTexOn: { value: 0 },
       uZenith: { value: new THREE.Vector3() },
       uHorizon: { value: new THREE.Vector3() },
       uAmbient: { value: new THREE.Vector3(0.5, 0.55, 0.6) },
@@ -240,13 +248,25 @@ export class Scene {
     };
     const mat = (vs: string, fs: string, extra: Partial<THREE.ShaderMaterialParameters> = {}) =>
       new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, uniforms: this.uniforms, ...extra });
-    this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: false });
+    // Screen-space quads: their triangles wind clockwise in NDC, so draw both sides.
+    this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: false, side: THREE.DoubleSide });
     this.terrainMat = mat(TERRAIN_VS, TERRAIN_FS);
     this.earthMat = mat(EARTH_VS, EARTH_FS, { side: THREE.DoubleSide });
     this.waterMat = mat(WATER_VS, WATER_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
     this.seaWallMat = mat(SEA_WALL_VS, SEA_WALL_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
-    this.rainMat = mat(RAIN_VS, RAIN_FS, { transparent: true, depthWrite: false, depthTest: false });
+    this.rainMat = mat(RAIN_VS, RAIN_FS, { transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide });
     this.focusMat = mat(FOCUS_VS, FOCUS_FS, { transparent: true, depthWrite: false });
+    // The moon's near side (NASA LRO / LROC WAC mosaic); the sky draws a
+    // procedural face until it loads.
+    new THREE.TextureLoader().load('/sky/moon.jpg', (tex) => {
+      tex.flipY = false;
+      tex.colorSpace = THREE.NoColorSpace;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.needsUpdate = true;
+      this.uniforms.uMoonTex.value = tex;
+      this.uniforms.uMoonTexOn.value = 1;
+      this.disposables.push(tex);
+    });
     this.disposables.push(this.focusMat);
     if (canvas.parentElement) {
       this.labelBox = document.createElement('div');
@@ -508,6 +528,8 @@ export class Scene {
     (u.uSunDisc.value as THREE.Vector3).set(...sk.sunDir);
     (u.uMoonDir.value as THREE.Vector3).set(...sk.moonDir);
     u.uMoonLit.value = sk.moonLit;
+    (u.uMoonNorth.value as THREE.Vector3).set(...this.moonNorth);
+    u.uMoonSize.value = this.moonSize;
     (u.uZenith.value as THREE.Vector3).set(...sk.zenith);
     (u.uHorizon.value as THREE.Vector3).set(...sk.horizon);
     (u.uAmbient.value as THREE.Vector3).set(...sk.ambient);

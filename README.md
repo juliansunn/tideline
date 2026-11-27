@@ -43,6 +43,8 @@ python -m tideline.build --demo   # synthetic coast, offline
   a preset) and watch the coast respond.
 - **Time of day is real.** Scrub or play the timeline and the sun and moon move
   for that place and date: sunrise, golden hour, night with stars and city lights.
+  The moon shows its real phase and face (NASA LRO imagery, lit from the sun's
+  actual direction, with earthshine), drawn ~3.5× true size.
   The weather follows the forecast hour by hour.
 - **Surf peaks** (on by default in 3D): dots along the waterline coloured by
   breaking height, break lines over offshore reefs, and labels on the spots
@@ -180,4 +182,5 @@ and `/api/waves` are functions whose responses the CDN caches (3 h for tides, 15
 - Waves: NOAA NDBC and Scripps CDIP buoys; forecasts from Open-Meteo (CC BY 4.0).
 - Weather: Open-Meteo forecast API (CC BY 4.0).
 - Coastline: Natural Earth 10m (public domain).
+- Moon surface: NASA Lunar Reconnaissance Orbiter, LROC WAC global mosaic (credit: NASA/GSFC/Arizona State University).
 - Tide harmonic constants: NOAA CO-OPS (public domain), packaged by @neaps/tide-database (MIT).

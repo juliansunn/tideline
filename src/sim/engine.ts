@@ -11,7 +11,7 @@ import { attachOrbit } from './orbit';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
 import { Scene, type Quality } from './scene';
 import { moonPhase } from './astro';
-import { CLEAR, moonPosition, skyState, sunPosition, weatherAt, type Weather } from './sky';
+import { CLEAR, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import {
   bakeWaveField, combinedHs, downsample, peakPeriod, swellsAt, travelVector,
@@ -557,6 +557,7 @@ export class Engine {
     const moon = moonPosition(this.t, this.lat, this.lon);
     const w = this.weatherNow();
     this.scene.sky = skyState(sun, moon, moonPhase(this.t), w);
+    this.scene.moonNorth = toWorld({ alt: this.lat, az: 0 });
     const wind = w.windMs;
     const sea = this.slots[2];
     this.scene.chop = Math.min(0.45, Math.max(sea ? sea.h * 0.25 : 0.05, wind / 30));
@@ -720,7 +721,7 @@ export class Engine {
       simulated,
       datums: { mhhw: datums.mhhw, msl: datums.msl },
       weather,
-      sunText: this.sunText(),
+      sunText: `${this.sunText()} · ${moonPhaseName(moonPhase(this.t))}`,
       wx,
       quality: { mode: this.qualityMode, level: QUALITY_NAMES[this.qualityLevel], fps: Math.round(this.fps) },
       exag: this.scene.exag,

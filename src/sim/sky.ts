@@ -157,3 +157,11 @@ export function weatherAt(hours: HourLike[], t: number): Weather | null {
     visKm: lerp(a.visKm, b.visKm, 30),
   };
 }
+
+/** Phase (0 new, 0.5 full) as a name and the lit percentage, e.g. "Waxing gibbous, 78% lit". */
+export function moonPhaseName(phase: number): string {
+  const p = ((phase % 1) + 1) % 1;
+  const lit = Math.round(((1 - Math.cos(2 * Math.PI * p)) / 2) * 100);
+  const names = ['New moon', 'Waxing crescent', 'First quarter', 'Waxing gibbous', 'Full moon', 'Waning gibbous', 'Last quarter', 'Waning crescent'];
+  return `${names[Math.round(p * 8) % 8]}, ${lit}% lit`;
+}
