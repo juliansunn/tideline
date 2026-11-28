@@ -127,11 +127,33 @@ export default function Harness() {
           const c = bakeWaveField(j.grid, 1, j.s.period, j.s.from);
           j.row.cpuMs = Math.round(performance.now() - t);
           j.row.diff = compare(c, j.g);
-          if (j.grid.width === 720 && j.s.from === 285) drawDiff(c, j.g, j.grid);
+          if (location.search.includes('diffmap') && j.grid.width === 720 && j.s.from === 285) drawDiff(c, j.g, j.grid);
           setOut([...log]);
         }
       setOut({ done: true, rows: log });
     })().catch((e) => setOut('error: ' + (e as Error).message));
   }, []);
-  return <pre id="out" style={{ color: '#ddd', padding: 16, fontSize: 12 }}>{JSON.stringify(out, null, 1)}</pre>;
+  const rows = (out as { rows?: Array<Record<string, any>> })?.rows ?? (Array.isArray(out) ? (out as Array<Record<string, any>>) : []);
+  const ok = (r: Record<string, any>) => !r.diff || (r.diff.phaseRad.p95 < 0.05 && r.diff.dirDeg.p95 < 1 && r.diff.kr.p95 < 0.02);
+  return (
+    <main style={{ color: '#ddd', padding: 16, font: '14px system-ui', maxWidth: 720 }}>
+      <h1 style={{ fontSize: 20 }}>Wave bake: graphics card vs processor</h1>
+      <p>Works out how one swell bends over the Santa Cruz sea floor, both ways, and compares. Lower ms is faster. Takes 10–30 s.</p>
+      {typeof out === 'string' && <p>{out}</p>}
+      <table style={{ borderCollapse: 'collapse', width: '100%' }}>
+        <thead><tr>{['grid', 'swell', 'GPU ms', 'CPU ms', 'faster', 'same answer'].map((h) => <th key={h} style={{ textAlign: 'left', borderBottom: '1px solid #555', padding: 4 }}>{h}</th>)}</tr></thead>
+        <tbody>{rows.map((r, i) => (
+          <tr key={i}>
+            <td style={{ padding: 4 }}>{r.grid}</td>
+            <td>{r.swell.period}s from {r.swell.from}°</td>
+            <td><b>{r.gpuMs}</b></td>
+            <td>{r.cpuMs ?? '…'}</td>
+            <td>{r.cpuMs ? (r.cpuMs / r.gpuMs).toFixed(1) + '×' : ''}</td>
+            <td>{r.diff ? (ok(r) ? 'yes' : 'NO') : '…'}</td>
+          </tr>))}</tbody>
+      </table>
+      <p style={{ opacity: 0.7 }}>{(out as { done?: boolean })?.done ? 'Done. Target: 720×480 GPU at or under 80 ms on a phone.' : 'Running…'}</p>
+      <details><summary>Raw numbers</summary><pre id="out" style={{ fontSize: 11 }}>{JSON.stringify(out, null, 1)}</pre></details>
+    </main>
+  );
 }
