@@ -54,7 +54,21 @@ Original step 1 plan:
   ~250 m of Mavericks; `npm run check` passes; fps unchanged; fallback works
   with WebGPU disabled.
 
-### Step 2: shoreline impact on the GPU
+### Step 2: shoreline impact — done 2026-11-28 (in the worker, not the GPU)
+- The surf-peak search runs in the wave worker on its copy of the baked
+  fields: main-thread cost per frame 0.1 ms (was ~23 ms spikes). Fast enough
+  on the CPU there, so no GPU kernel was needed.
+- Local runup: the worker turns shoreline breaking heights into a runup
+  multiplier sqrt(H / median) (clamped 0.4-1.8, spread ~150 m), and the flood
+  pushes swash to each stretch's own height (highest first; each cell also
+  capped at its own place's height so swash doesn't run sideways). Santa
+  Cruz, 4.5 m / 16 s storm: swash area on the exposed west cliffs 1.3-2.4×
+  larger, sheltered Main Beach 20% smaller. `?flatrunup` shows the old
+  uniform runup.
+- Limits: HUD runup number and "water reaches" text are still the typical
+  (uniform) value; the probe doesn't show the local value yet.
+
+Original step 2 plan:
 - One kernel per bake: wave height, breaking, setup and runup at every
   shoreline cell; replaces the main-thread surf-peak search.
 - New 3D overlay: where waves + surge reach land (storm impact), surf quality

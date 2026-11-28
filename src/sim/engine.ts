@@ -107,6 +107,8 @@ export class Engine {
   private workerHasTerrain = false;
   private floodPending = false;
   private floodId = 0;
+  private focusPending = false;
+  private focusId = 0;
   /** Last wave bake: WebGPU or CPU, and how long it took (all swells). */
   bakeInfo: { gpu: boolean; ms: number } | null = null;
   private cellM: number;
@@ -467,10 +469,19 @@ export class Engine {
     try {
       this.worker = new Worker(new URL('./waveWorker.ts', import.meta.url), { type: 'module' });
       if (location.search.includes('cpubake')) this.worker.postMessage({ type: 'cpuOnly' });
+      if (location.search.includes('flatrunup')) this.worker.postMessage({ type: 'flatRunup' });
       this.worker.postMessage({ type: 'grid', grid: this.waveGrid });
       this.postTerrain();
       this.worker.onmessage = (e: MessageEvent) => {
         const m = e.data;
+        if (m.kind === 'focus') {
+          this.focusPending = false;
+          if (m.id !== this.focusId) return;
+          if (!m.focus) { this.focusKey = ''; return; } // fields not ready yet: ask again
+          this.scene.setFocus(m.focus, (h) => surfRange(h / 0.3048));
+          if (this.scene.showSwash) this.updateFlood(true); // runup now varies along the shore
+          return;
+        }
         if (m.kind === 'flood') {
           this.floodPending = false;
           if (m.ver !== this.terrainVer || m.id !== this.floodId) return;
@@ -535,13 +546,22 @@ export class Engine {
 
   /** Recompute where waves focus along the shore when the waves or tide change. */
   private updateFocus(nowMs: number) {
-    if (!this.scene.showFocus || nowMs - this.lastFocus < 1500) return;
+    // Needed for the peaks and for the local runup (swash layer).
+    if (!this.scene.showFocus && !this.scene.showSwash) return;
+    if (this.focusPending || nowMs - this.lastFocus < (this.worker ? 500 : 1500)) return;
     const sw = this.scene.swells;
     const key = [Math.round(this.level * 5), ...sw.map((s) => (s ? Math.round(Math.log(s.h) * 10) : '-'))].join('|');
     if (key === this.focusKey || !this.fields.some(Boolean)) return;
     this.focusKey = key;
     this.lastFocus = nowMs;
-    const focus = surfFocus(this.waveGrid, this.level, this.fields, sw.map((s) => (s ? { h: s.h, period: s.period } : null)));
+    const swells = sw.map((s) => (s ? { h: s.h, period: s.period } : null));
+    if (this.worker) {
+      // The worker searches its copy of the fields and keeps the local runup.
+      this.focusPending = true;
+      this.worker.postMessage({ type: 'focus', id: ++this.focusId, level: this.level, swells });
+      return;
+    }
+    const focus = surfFocus(this.waveGrid, this.level, this.fields, swells);
     this.scene.setFocus(focus, (h) => surfRange(h / 0.3048));
   }
 

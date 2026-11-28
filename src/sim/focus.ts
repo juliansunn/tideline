@@ -4,6 +4,7 @@
 // surf breaks). Runs on the coarse wave grid in a few ms.
 
 import { GAMMA, shoaling, type WaveGrid } from './waves';
+import type { RunupField } from './flood';
 
 export type FocusSwell = { h: number; period: number } | null;
 export type Peak = { u: number; v: number; h: number; prominence: number };
@@ -22,7 +23,7 @@ const EDGE_M = 600;
 const OUTER_D = 3;
 
 /** Running max over a (2r+1)-wide window, rows then columns. */
-function maxFilter(src: Float32Array, w: number, h: number, rx: number, ry: number) {
+export function maxFilter(src: Float32Array, w: number, h: number, rx: number, ry: number) {
   const tmp = new Float32Array(src.length);
   const out = new Float32Array(src.length);
   for (let y = 0; y < h; y++)
@@ -110,4 +111,22 @@ export function surfFocus(grid: WaveGrid, level: number, fields: Array<Float32Ar
     peaks.push({ u, v, h: s, prominence });
   }
   return { points, peaks, median };
+}
+
+/** Runup multiplier per wave-grid cell from the shoreline breaking heights:
+ *  sqrt(H / median), since runup grows roughly with the square root of wave
+ *  height (Stockdon). Spread ~150 m around each shore sample; 1 elsewhere. */
+export function runupField(focus: Focus, grid: WaveGrid): RunupField | null {
+  if (!(focus.median > 0.05)) return null;
+  const { width: w, height: h, cell } = grid;
+  const raw = new Float32Array(w * h);
+  const p = focus.points;
+  for (let i = 0; i < p.length; i += 3) {
+    const x = Math.round(p[i] * (w - 1)), y = Math.round(p[i + 1] * (h - 1));
+    const f = Math.sqrt(Math.max(p[i + 2], 0.01) / focus.median);
+    raw[y * w + x] = Math.max(raw[y * w + x], f);
+  }
+  const fac = maxFilter(raw, w, h, Math.ceil(150 / cell[0]), Math.ceil(150 / cell[1]));
+  for (let i = 0; i < fac.length; i++) if (fac[i] === 0) fac[i] = 1;
+  return { fac, width: w, height: h };
 }

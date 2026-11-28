@@ -6,9 +6,12 @@
 //   in  {type:'terrain', ver, elev, width, height, mhhw}   keeps a copy of the heights
 //   in  {type:'flood', id, ver, level, runup, maxSwash}
 //   out {kind:'flood', id, ver, level, runup, mask}
+//   in  {type:'focus', id, level, swells: ({h, period} | null)[]}   uses the last baked fields
+//   out {kind:'focus', id, focus | null}      also sets the local runup used by later floods
 //   in  {type:'light', id, width, height, cell, exag, sun, elev?}   elev defaults to the kept copy
 //   out {kind:'light', id, map}
-import { findOceanSeeds, flood, markIntertidal, reachMask, type FloodScratch } from './flood';
+import { findOceanSeeds, flood, markIntertidal, reachMask, type FloodScratch, type RunupField } from './flood';
+import { runupField, surfFocus, type FocusSwell } from './focus';
 import { bakeLight } from './lighting';
 import { bakeWaveField, type WaveGrid } from './waves';
 import { GpuBaker } from './gpu/gpuBaker';
@@ -22,6 +25,12 @@ const gpuReady: Promise<GpuBaker | null> = Promise.race([
   new Promise<null>((r) => setTimeout(() => r(null), 3000)),
 ]).then((b) => (gpu = b));
 let bakeChain: Promise<void> = Promise.resolve();
+// Last baked field per swell slot (for the surf-peak search), and the local
+// runup derived from it. Both reset when the grid changes.
+let lastFields: Array<Float32Array | null> = [null, null, null];
+let fieldsGrid: WaveGrid | null = null;
+let runup: RunupField | null = null;
+let flatRunup = false;
 
 type SwellIn = { period: number; from: number } | null;
 async function bake(id: number, level: number, swells: SwellIn[], g: WaveGrid) {
@@ -40,6 +49,11 @@ async function bake(id: number, level: number, swells: SwellIn[], g: WaveGrid) {
   }
   const usedGpu = !!fields;
   fields ??= swells.map((s) => (s ? bakeWaveField(g, level, s.period, s.from) : null));
+  if (g === grid) {
+    if (fieldsGrid !== g) lastFields = [null, null, null];
+    fieldsGrid = g;
+    fields.forEach((f, i) => f && (lastFields[i] = f.slice()));
+  }
   ctx.postMessage({ kind: 'waves', id, fields, gpu: usedGpu, ms: performance.now() - t0 }, fields.filter((f): f is Float32Array => !!f).map((f) => f.buffer as ArrayBuffer));
 }
 
@@ -50,7 +64,18 @@ const ctx = self as unknown as { onmessage: (e: MessageEvent) => void; postMessa
 ctx.onmessage = (e: MessageEvent) => {
   const msg = e.data;
   if (msg.type === 'cpuOnly') gpuReady.then(() => (gpu = null)); // debugging: ?cpubake
-  else if (msg.type === 'grid') grid = msg.grid;
+  else if (msg.type === 'flatRunup') flatRunup = true; // debugging: ?flatrunup
+  else if (msg.type === 'grid') {
+    grid = msg.grid;
+    lastFields = [null, null, null];
+    fieldsGrid = null;
+    runup = null;
+  } else if (msg.type === 'focus') {
+    const ready = grid && fieldsGrid === grid && lastFields.some(Boolean);
+    const focus = ready ? surfFocus(grid!, msg.level, lastFields, msg.swells as FocusSwell[]) : null;
+    if (focus && !flatRunup) runup = runupField(focus, grid!);
+    ctx.postMessage({ kind: 'focus', id: msg.id, focus }, focus ? [focus.points.buffer as ArrayBuffer] : []);
+  }
   else if (msg.type === 'bake' && grid) {
     const g = grid;
     bakeChain = bakeChain.then(() => bake(msg.id, msg.level, msg.swells, g));
@@ -60,7 +85,7 @@ ctx.onmessage = (e: MessageEvent) => {
     terrain = { ver: msg.ver, elev, width, height, seeds, reach: reachMask(elev, width, height, seeds, msg.mhhw) };
   } else if (msg.type === 'flood' && terrain) {
     const { elev, width, height, seeds, reach, ver } = terrain;
-    const mask = flood(elev, width, height, seeds, msg.level, msg.runup, msg.maxSwash, undefined, scratch).mask;
+    const mask = flood(elev, width, height, seeds, msg.level, msg.runup, msg.maxSwash, undefined, scratch, runup).mask;
     markIntertidal(mask, reach);
     ctx.postMessage({ kind: 'flood', id: msg.id, ver, level: msg.level, runup: msg.runup, mask }, [mask.buffer as ArrayBuffer]);
   } else if (msg.type === 'light') {

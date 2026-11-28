@@ -13,6 +13,11 @@ export const MAX_SWASH_M = 90; // runup travels at most this far inland from the
 
 export type FloodScratch = { queue?: Int32Array; dist?: Uint16Array };
 
+/** Runup multiplier per place, on a coarse grid covering the same area
+ *  (e.g. the wave grid): exposed shore > 1, sheltered < 1. */
+export type RunupField = { fac: Float32Array; width: number; height: number };
+const FAC_MIN = 0.4, FAC_MAX = 1.8, FAC_BUCKETS = 16;
+
 /** Cells on the grid edge that are clearly sea (below `seaBelow` m MLLW). */
 export function findOceanSeeds(elev: Float32Array, width: number, height: number, seaBelow = -0.5): Int32Array {
   const seeds: number[] = [];
@@ -48,6 +53,7 @@ export function flood(
   maxSwashCells: number,
   out?: Uint8Array,
   scratch: FloodScratch = {},
+  local?: RunupField | null,
 ): { mask: Uint8Array; wet: number; swash: number } {
   const n = width * height;
   const mask = out && out.length === n * 2 ? out : new Uint8Array(n * 2);
@@ -68,6 +74,18 @@ export function flood(
     }
   };
 
+  // Local mode: a cell also caps at its own place's runup, so swash from an
+  // exposed stretch doesn't run sideways along the beach into a sheltered one.
+  let capAt: ((j: number) => number) | null = null;
+  const visitSwash = (j: number, d: number, top: number) => {
+    if (mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0 || elev[j] >= top) return;
+    if (capAt && elev[j] >= capAt(j)) return;
+    mask[j * 2 + 1] = SWASH;
+    dist[j] = d;
+    queue[tail++] = j;
+    swash++;
+  };
+
   for (let k = 0; k < seeds.length; k++) visitWater(seeds[k]);
   while (head < tail) {
     const i = queue[head++];
@@ -80,7 +98,47 @@ export function flood(
   const wet = tail;
 
   let swash = 0;
-  if (runup > 0 && maxSwashCells > 0) {
+  if (runup > 0 && maxSwashCells > 0 && local) {
+    // Local runup: each stretch of waterline pushes swash to its own height.
+    // Highest first, so a cell goes to the strongest wave that reaches it.
+    const { fac, width: gw, height: gh } = local;
+    const facAt = (i: number) => {
+      const x = i % width, y = (i - x) / width;
+      return fac[Math.min(gh - 1, ((y * gh) / height) | 0) * gw + Math.min(gw - 1, ((x * gw) / width) | 0)];
+    };
+    capAt = (j) => level + runup * Math.min(FAC_MAX, Math.max(FAC_MIN, facAt(j)));
+    const buckets: number[][] = Array.from({ length: FAC_BUCKETS }, () => []);
+    for (let k = 0; k < wet; k++) {
+      const i = queue[k];
+      const x = i % width;
+      if (
+        (x > 0 && mask[(i - 1) * 2] === 0) ||
+        (x < width - 1 && mask[(i + 1) * 2] === 0) ||
+        (i >= width && mask[(i - width) * 2] === 0) ||
+        (i < n - width && mask[(i + width) * 2] === 0)
+      ) {
+        const f = Math.min(FAC_MAX, Math.max(FAC_MIN, facAt(i)));
+        buckets[Math.round(((f - FAC_MIN) / (FAC_MAX - FAC_MIN)) * (FAC_BUCKETS - 1))].push(i);
+      }
+    }
+    for (let bk = FAC_BUCKETS - 1; bk >= 0; bk--) {
+      if (!buckets[bk].length) continue;
+      const top = level + runup * (FAC_MIN + ((FAC_MAX - FAC_MIN) * bk) / (FAC_BUCKETS - 1));
+      head = 0;
+      tail = 0;
+      for (const i of buckets[bk]) { queue[tail++] = i; dist[i] = 0; }
+      while (head < tail) {
+        const i = queue[head++];
+        const d = dist[i] + 1;
+        if (d > maxSwashCells) continue;
+        const x = i % width;
+        if (x > 0) visitSwash(i - 1, d, top);
+        if (x < width - 1) visitSwash(i + 1, d, top);
+        if (i >= width) visitSwash(i - width, d, top);
+        if (i < n - width) visitSwash(i + width, d, top);
+      }
+    }
+  } else if (runup > 0 && maxSwashCells > 0) {
     const top = level + runup;
     head = 0;
     tail = 0;
