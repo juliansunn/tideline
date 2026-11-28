@@ -34,7 +34,18 @@ worker path (fallback, unchanged).
 - Phone: not measured yet. Test page: `/dev/gpubake` (local and preview
   deploys only).
 
-### Step 1: GPU refraction bake
+### Step 1: GPU refraction bake — done 2026-11-28
+- Runs inside the wave worker (WebGPU works in workers); CPU bake is the
+  fallback when WebGPU is missing or fails. `?cpubake` forces the CPU.
+- Phone (user's, 720×480): 44–49 ms per swell (target <=80 ms).
+- In the app, all swells: Santa Cruz 27 ms (CPU 89), Mavericks 29 ms (CPU 139).
+  Peaks identical: Steamer Lane, Mitchell's Cove, Harbor; Mavericks ~175 m.
+- With the GPU, re-bakes trigger on half the tide/swell change (smoother).
+- Deferred: 2× finer explore grid. It quadruples wave texture uploads (the
+  window-shift hitch would return) and the main-thread peak search; revisit
+  after step 2 moves that search to the GPU.
+
+Original step 1 plan:
 - `src/sim/gpu/`: device setup, WGSL kernels, readback into the wave textures.
 - Same output format as `bakeWaveField`; tests compare GPU vs CPU fields.
 - Gains: wave patterns follow tide/swell changes live while scrubbing; explore

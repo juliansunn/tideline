@@ -107,6 +107,8 @@ export class Engine {
   private workerHasTerrain = false;
   private floodPending = false;
   private floodId = 0;
+  /** Last wave bake: WebGPU or CPU, and how long it took (all swells). */
+  bakeInfo: { gpu: boolean; ms: number } | null = null;
   private cellM: number;
   private cleanups: Array<() => void> = [];
   private raf = 0;
@@ -455,13 +457,16 @@ export class Engine {
   }
 
   private bakeKey() {
-    return [Math.round(this.level / BAKE_LEVEL), ...this.slots.map((s) =>
-      s ? `${Math.round(s.period / BAKE_PERIOD)}:${Math.round(s.from / BAKE_DIR)}` : '-')].join('|');
+    // GPU bakes are ~4× faster, so re-bake on half the change.
+    const q = this.bakeInfo?.gpu ? 0.5 : 1;
+    return [Math.round(this.level / (BAKE_LEVEL * q)), ...this.slots.map((s) =>
+      s ? `${Math.round(s.period / (BAKE_PERIOD * q))}:${Math.round(s.from / (BAKE_DIR * q))}` : '-')].join('|');
   }
 
   private startWorker() {
     try {
       this.worker = new Worker(new URL('./waveWorker.ts', import.meta.url), { type: 'module' });
+      if (location.search.includes('cpubake')) this.worker.postMessage({ type: 'cpuOnly' });
       this.worker.postMessage({ type: 'grid', grid: this.waveGrid });
       this.postTerrain();
       this.worker.onmessage = (e: MessageEvent) => {
@@ -476,6 +481,7 @@ export class Engine {
           return;
         }
         if (m.kind === 'waves') {
+          this.bakeInfo = { gpu: !!m.gpu, ms: Math.round(m.ms) };
           if (m.id !== this.bakeId) return;
           this.gotFields(m.fields);
           this.bakePending = false;

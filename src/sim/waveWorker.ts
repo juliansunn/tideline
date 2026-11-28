@@ -2,7 +2,7 @@
 // thread. Messages:
 //   in  {type:'grid', grid}                         on load and terrain change
 //   in  {type:'bake', id, level, swells}            swells: (null | {period, from})[]
-//   out {kind:'waves', id, fields: (Float32Array | null)[]}
+//   out {kind:'waves', id, fields: (Float32Array | null)[], gpu, ms}   gpu: baked with WebGPU
 //   in  {type:'terrain', ver, elev, width, height, mhhw}   keeps a copy of the heights
 //   in  {type:'flood', id, ver, level, runup, maxSwash}
 //   out {kind:'flood', id, ver, level, runup, mask}
@@ -11,6 +11,37 @@
 import { findOceanSeeds, flood, markIntertidal, reachMask, type FloodScratch } from './flood';
 import { bakeLight } from './lighting';
 import { bakeWaveField, type WaveGrid } from './waves';
+import { GpuBaker } from './gpu/gpuBaker';
+
+// WebGPU bake when the browser has it (about 4× faster), CPU otherwise or
+// if the GPU fails. Bakes run one at a time; flood and light messages are
+// still handled while a GPU bake is in flight.
+let gpu: GpuBaker | null = null;
+const gpuReady: Promise<GpuBaker | null> = Promise.race([
+  GpuBaker.create().catch((e) => { console.warn('[waves] WebGPU bake unavailable', e); return null; }),
+  new Promise<null>((r) => setTimeout(() => r(null), 3000)),
+]).then((b) => (gpu = b));
+let bakeChain: Promise<void> = Promise.resolve();
+
+type SwellIn = { period: number; from: number } | null;
+async function bake(id: number, level: number, swells: SwellIn[], g: WaveGrid) {
+  const t0 = performance.now();
+  await gpuReady;
+  let fields: Array<Float32Array | null> | null = null;
+  if (gpu) {
+    try {
+      fields = [];
+      for (const s of swells) fields.push(s ? await gpu.bake(g, level, s.period, s.from) : null);
+    } catch (e) {
+      console.warn('[waves] GPU bake failed, using CPU', e);
+      gpu = null;
+      fields = null;
+    }
+  }
+  const usedGpu = !!fields;
+  fields ??= swells.map((s) => (s ? bakeWaveField(g, level, s.period, s.from) : null));
+  ctx.postMessage({ kind: 'waves', id, fields, gpu: usedGpu, ms: performance.now() - t0 }, fields.filter((f): f is Float32Array => !!f).map((f) => f.buffer as ArrayBuffer));
+}
 
 let grid: WaveGrid | null = null;
 let terrain: { ver: number; elev: Float32Array; width: number; height: number; seeds: Int32Array; reach: Uint8Array } | null = null;
@@ -18,11 +49,11 @@ const scratch: FloodScratch = {};
 const ctx = self as unknown as { onmessage: (e: MessageEvent) => void; postMessage: (m: unknown, t: Transferable[]) => void };
 ctx.onmessage = (e: MessageEvent) => {
   const msg = e.data;
-  if (msg.type === 'grid') grid = msg.grid;
+  if (msg.type === 'cpuOnly') gpuReady.then(() => (gpu = null)); // debugging: ?cpubake
+  else if (msg.type === 'grid') grid = msg.grid;
   else if (msg.type === 'bake' && grid) {
-    const fields = (msg.swells as Array<{ period: number; from: number } | null>).map((s) =>
-      s ? bakeWaveField(grid!, msg.level, s.period, s.from) : null);
-    ctx.postMessage({ kind: 'waves', id: msg.id, fields }, fields.filter((f): f is Float32Array => !!f).map((f) => f.buffer as ArrayBuffer));
+    const g = grid;
+    bakeChain = bakeChain.then(() => bake(msg.id, msg.level, msg.swells, g));
   } else if (msg.type === 'terrain') {
     const { elev, width, height } = msg as { elev: Float32Array; width: number; height: number };
     const seeds = findOceanSeeds(elev, width, height);
