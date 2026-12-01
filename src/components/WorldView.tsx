@@ -8,6 +8,11 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { sunPosition, toWorld } from '@/sim/sky';
 import { createLabels, currentTilesUrl, type Place } from '@/world/labels';
+import { createClouds, createSurfCoast, fetchConditions, summarize } from '@/world/live';
+import { createCurrents } from '@/world/currents';
+
+type Spot = { lat: number; lon: number; elev: number; surf: { text: string; km: number } | null; current: [number, number] | null; lines: string[] | null; error?: string };
+type Layers = { clouds: boolean; surf: boolean; currents: boolean; labels: boolean };
 import { TilesRenderer, GlobeControls } from '3d-tiles-renderer/three';
 import * as Plugins from '3d-tiles-renderer/plugins';
 import { ImageOverlayPlugin, XYZTilesOverlay, TilesFadePlugin, UpdateOnChangePlugin } from '3d-tiles-renderer/plugins';
@@ -21,7 +26,7 @@ const TerrariumBase = (Plugins as unknown as { TerrariumMeshPlugin: TerrainPlugi
 class TerrariumMeshPlugin extends (TerrariumBase as unknown as new (o: object) => { decodeElevation(r: number, g: number, b: number): number }) {
   decodeElevation(r: number, g: number, b: number) {
     const v = r * 256 + g + b / 256 - 32768;
-    return v <= 0.5 ? Math.max(-12, Math.min(v, 0) - 6) : v;
+    return v <= 0.5 ? -40 : v; // deep enough to stay under the sea surface from far away
   }
 }
 
@@ -32,7 +37,7 @@ const A = 6378137, E2 = 0.00669437999014;
  *  the WGS84 ellipsoid in the vertex shader (dense near the eye, out to the
  *  horizon). Placeholder for the wave renderer. */
 function makeOcean() {
-  const rings = 160, segs = 160;
+  const rings = 240, segs = 512; // fine enough that chords stay within metres of the ellipsoid out to the horizon
   const pos: number[] = [];
   const idx: number[] = [];
   for (let i = 0; i <= rings; i++) {
@@ -116,6 +121,10 @@ export default function WorldView() {
   const labelHost = useRef<HTMLDivElement>(null);
   const [info, setInfo] = useState('');
   const [picked, setPicked] = useState<Place | null>(null);
+  const [spot, setSpot] = useState<Spot | null>(null);
+  const [layers, setLayers] = useState<Layers>({ clouds: true, surf: true, currents: true, labels: true });
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
 
   useEffect(() => {
     const el = host.current!;
@@ -136,15 +145,30 @@ export default function WorldView() {
 
     const tiles = new TilesRenderer();
     tiles.registerPlugin(new TerrariumMeshPlugin({ url: TERRAIN, maxZoom: 15, tileDimension: 256 }));
+    const clouds = createClouds();
     tiles.registerPlugin(new ImageOverlayPlugin({
       renderer,
       overlays: [
         new XYZTilesOverlay({ url: BLUE_MARBLE, levels: 9 }),
         new XYZTilesOverlay({ url: USGS_IMAGERY, levels: 17 }),
+        ...(clouds.overlays as unknown as XYZTilesOverlay[]),
       ],
     }));
     let labels: ReturnType<typeof createLabels> | null = null;
     let disposed = false;
+    let coast: Awaited<ReturnType<typeof createSurfCoast>> | null = null;
+    createSurfCoast(tiles.ellipsoid).then((c) => {
+      if (disposed) return;
+      coast = c;
+      ecef.add(c.line);
+      (window as unknown as { __coast: unknown }).__coast = c;
+    }).catch((e) => console.warn('surf coast unavailable', e));
+    let flow: Awaited<ReturnType<typeof createCurrents>> | null = null;
+    createCurrents(tiles.ellipsoid).then((f) => {
+      if (disposed) return;
+      flow = f;
+      ecef.add(f.lines);
+    }).catch((e) => console.warn('currents unavailable', e));
     currentTilesUrl().then((url) => {
       if (disposed) return;
       labels = createLabels(url, labelHost.current!, camera, setPicked);
@@ -154,8 +178,13 @@ export default function WorldView() {
     tiles.registerPlugin(new UpdateOnChangePlugin());
     tiles.group.rotation.x = -Math.PI / 2; // ECEF z-up -> three y-up
     scene.add(tiles.group);
+    // Our own Earth-fixed (ECEF) layers. tiles.group only keeps its tile
+    // children's transforms current, so mirror its matrix into a plain group.
+    const ecef = new THREE.Group();
+    ecef.matrixAutoUpdate = false;
+    scene.add(ecef);
     const ocean = makeOcean();
-    tiles.group.add(ocean);
+    ecef.add(ocean);
     const oceanU = (ocean.material as THREE.ShaderMaterial).uniforms;
     // Haze: thicker the lower you fly, gone from orbit.
     const skyColor = new THREE.Color(0x9fb8d0);
@@ -175,6 +204,36 @@ export default function WorldView() {
     camera.position.copy(p);
     camera.lookAt(new THREE.Vector3().setFromMatrixPosition(tiles.group.matrixWorld));
 
+    // Tap (not drag) anywhere: what's here, and conditions right now.
+    let down: [number, number] | null = null;
+    const ray = new THREE.Raycaster();
+    const onDown = (e: PointerEvent) => { down = [e.clientX, e.clientY]; };
+    const onUp = (e: PointerEvent) => {
+      if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return;
+      const r = renderer.domElement.getBoundingClientRect();
+      ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+      const hit = ray.intersectObject(tiles.group, true).find((x) => x.object !== ocean && x.object !== coast?.line);
+      if (!hit) { setSpot(null); return; }
+      const c = { lat: 0, lon: 0, height: 0 };
+      tiles.ellipsoid.getPositionToCartographic(hit.point.clone().applyMatrix4(new THREE.Matrix4().copy(tiles.group.matrixWorld).invert()), c);
+      const lat = c.lat / DEG, lon = c.lon / DEG;
+      const surf = coast?.surfNear(lat, lon) ?? null;
+      setPicked(null);
+      setSpot({ lat, lon, elev: c.height, surf, current: flow?.sample(lat, lon) ?? null, lines: null });
+      fetchConditions(lat, lon)
+        .then((cond) => setSpot((s) => (s && s.lat === lat ? { ...s, lines: summarize(cond) } : s)))
+        .catch((err: Error) => setSpot((s) => (s && s.lat === lat ? { ...s, lines: [], error: err.message } : s)));
+    };
+    renderer.domElement.addEventListener('pointerdown', onDown);
+    renderer.domElement.addEventListener('pointerup', onUp);
+
+    // USGS imagery has no tiles offshore; those 404s surface as undecodable
+    // images. Expected, so keep them out of the console.
+    const quiet = (e: PromiseRejectionEvent) => {
+      if (/could not be decoded/i.test(String((e.reason as Error)?.message ?? e.reason))) e.preventDefault();
+    };
+    window.addEventListener('unhandledrejection', quiet);
+
     const onResize = () => {
       renderer.setSize(el.clientWidth, el.clientHeight);
       camera.aspect = el.clientWidth / el.clientHeight;
@@ -185,11 +244,14 @@ export default function WorldView() {
 
     const carto = { lat: 0, lon: 0, height: 0 };
     const inv = new THREE.Matrix4();
-    let raf = 0, last = 0;
+    let raf = 0, last = 0, lastFrame = performance.now();
+    let lookLat = 38, lookLon = -97;
     const loop = (t: number) => {
       raf = requestAnimationFrame(loop);
       controls.update();
       camera.updateMatrixWorld();
+      ecef.matrix.copy(tiles.group.matrixWorld);
+      ecef.matrixWorldNeedsUpdate = true;
       // Sea surface and haze follow the camera's position on the globe.
       inv.copy(tiles.group.matrixWorld).invert();
       tiles.ellipsoid.getPositionToCartographic(camera.position.clone().applyMatrix4(inv), carto);
@@ -220,11 +282,42 @@ export default function WorldView() {
       oceanU.uFogColor.value.copy(skyColor);
       const space = Math.min(1, h / 400000);
       renderer.setClearColor(new THREE.Color(0x0b1218).lerp(skyColor, 1 - space));
+      const L = layersRef.current;
+      clouds.setAltitude(h, L.clouds);
+      coast?.setView(h, el.clientWidth, el.clientHeight, L.surf);
+      const dt = Math.min(0.05, (t - lastFrame) / 1000);
+      lastFrame = t;
+      // Degrees of latitude per pixel at the ground under the camera.
+      const degPerPx = ((h * 2 * Math.tan((camera.fov * DEG) / 2)) / el.clientHeight) / 111320;
+      // Particles gather around the view when zoomed in (radius ~ a screen width).
+      flow?.focus(lookLat, lookLon, h < 300000 ? Math.max(0.05, degPerPx * el.clientWidth * 1.2) : 0);
+      flow?.update(dt, degPerPx, L.currents, h);
+      // Lift the line layers off the sea with distance so depth precision
+      // never lets the sea surface swallow them (a radial scale about the
+      // Earth's centre; a few metres up close, ~1 km from 600 km up).
+      const lift = 1 + Math.max(2, h * 0.0016) / A;
+      coast?.line.scale.setScalar(lift);
+      flow?.lines.scale.setScalar(lift);
+      if (labelHost.current) labelHost.current.style.display = L.labels ? '' : 'none';
       tiles.update();
       renderer.render(scene, camera);
-      labels?.driver.place(camera, tiles.group.matrixWorld, el.clientWidth, el.clientHeight);
+      if (L.labels) labels?.driver.place(camera, tiles.group.matrixWorld, el.clientWidth, el.clientHeight);
       if (t - last > 250) {
         last = t;
+        // Where the screen centre meets the globe (sphere approximation).
+        const o = camera.position.clone().applyMatrix4(inv), dir = new THREE.Vector3();
+        camera.getWorldDirection(dir).transformDirection(inv);
+        const bq = o.dot(dir), cq = o.lengthSq() - A * A, disc = bq * bq - cq;
+        if (disc > 0) {
+          const g = o.addScaledVector(dir, -bq - Math.sqrt(disc));
+          const cc = { lat: 0, lon: 0, height: 0 };
+          tiles.ellipsoid.getPositionToCartographic(g, cc);
+          lookLat = cc.lat / DEG;
+          lookLon = cc.lon / DEG;
+        } else {
+          lookLat = carto.lat / DEG;
+          lookLon = carto.lon / DEG;
+        }
         const alt = carto.height;
         setInfo(`${(carto.lat / DEG).toFixed(3)}, ${(carto.lon / DEG).toFixed(3)} · ${alt > 10000 ? (alt / 1000).toFixed(0) + ' km' : Math.round(alt) + ' m'} up · ${Math.round(tiles.loadProgress * 100)}% loaded`);
       }
@@ -246,6 +339,9 @@ export default function WorldView() {
       disposed = true;
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('unhandledrejection', quiet);
+      renderer.domElement.removeEventListener('pointerdown', onDown);
+      renderer.domElement.removeEventListener('pointerup', onUp);
       controls.dispose();
       tiles.dispose();
       renderer.dispose();
@@ -255,8 +351,29 @@ export default function WorldView() {
 
   return (
     <>
-      <div ref={host} style={{ position: 'fixed', inset: 0 }} onClick={() => setPicked(null)} />
+      <div ref={host} style={{ position: 'fixed', inset: 0 }} />
       <div ref={labelHost} className="world-labels" />
+      <div className="world-layers" role="group" aria-label="Layers">
+        <b>Tideline · world</b>
+        {([['clouds', 'Live satellite clouds'], ['surf', 'Surf along the coast'], ['currents', 'Ocean currents (HF radar)'], ['labels', 'Place names']] as const).map(([k, label]) => (
+          <label key={k} className="check">
+            <input type="checkbox" checked={layers[k]} onChange={(e) => setLayers((l) => ({ ...l, [k]: e.target.checked }))} /> {label}
+          </label>
+        ))}
+        <span className="fine">Tap anywhere for conditions right now</span>
+      </div>
+      {spot && !picked && (
+        <div className="world-card" role="dialog" aria-label="Conditions here">
+          <button type="button" className="close" aria-label="Close" onClick={() => setSpot(null)}>×</button>
+          <b>{spot.elev > 1 ? `Land · ${Math.round(spot.elev / 0.3048).toLocaleString()} ft` : 'Water'}</b>
+          <span className="fine">{Math.abs(spot.lat).toFixed(4)}°{spot.lat >= 0 ? 'N' : 'S'}, {Math.abs(spot.lon).toFixed(4)}°{spot.lon >= 0 ? 'E' : 'W'}</span>
+          {spot.surf && <span>Surf {spot.surf.text} on the nearest shore</span>}
+          {spot.current && <span>Current {(Math.hypot(...spot.current) * 1.944).toFixed(1)} kt toward {['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(((Math.atan2(spot.current[0], spot.current[1]) / DEG + 360) % 360) / 45) % 8]}</span>}
+          {spot.lines === null ? <span className="fine">Loading conditions…</span> : spot.lines.map((l) => <span key={l}>{l}</span>)}
+          {spot.error && <span className="fine">Conditions unavailable here</span>}
+          {spot.surf && <a className="go" href={`/at/${spot.lat.toFixed(4)},${spot.lon.toFixed(4)}`}>See the waves here in 3D →</a>}
+        </div>
+      )}
       {picked && (
         <div className="world-card" role="dialog" aria-label={picked.name}>
           <button type="button" className="close" aria-label="Close" onClick={() => setPicked(null)}>×</button>

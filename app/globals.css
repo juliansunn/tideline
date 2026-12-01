@@ -340,3 +340,9 @@ button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-
 .world-card b { font-size: 16px; }
 .world-card .kind { text-transform: capitalize; color: var(--ink-2); font-size: 12px; }
 .world-card .close { position: absolute; top: 4px; right: 4px; padding: 0 8px; border: 0; background: transparent; font-size: 18px; color: var(--ink-2); }
+.world-layers {
+  position: fixed; left: 12px; top: 12px; padding: 10px 12px; display: grid; gap: 4px; z-index: 3; font-size: 13px;
+  background: var(--panel); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--line); border-radius: 10px;
+}
+.world-layers b { font: 700 15px var(--font-display); text-transform: uppercase; letter-spacing: 0.03em; }
+.world-card .go { color: var(--sea); font-weight: 600; text-decoration: none; margin-top: 4px; }
