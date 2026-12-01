@@ -10,9 +10,11 @@ import { sunPosition, toWorld } from '@/sim/sky';
 import { createLabels, currentTilesUrl, type Place } from '@/world/labels';
 import { createClouds, createSurfCoast, fetchConditions, summarize } from '@/world/live';
 import { createCurrents } from '@/world/currents';
+import { createDetail, detailUniforms } from '@/world/detail';
+import { groundOrigin, patchGround } from '@/world/ground';
 
 type Spot = { lat: number; lon: number; elev: number; surf: { text: string; km: number } | null; current: [number, number] | null; lines: string[] | null; error?: string };
-type Layers = { clouds: boolean; surf: boolean; currents: boolean; labels: boolean };
+type Layers = { clouds: boolean; surf: boolean; currents: boolean; labels: boolean; detail: boolean };
 import { TilesRenderer, GlobeControls } from '3d-tiles-renderer/three';
 import * as Plugins from '3d-tiles-renderer/plugins';
 import { ImageOverlayPlugin, XYZTilesOverlay, TilesFadePlugin, UpdateOnChangePlugin } from '3d-tiles-renderer/plugins';
@@ -122,7 +124,7 @@ export default function WorldView() {
   const [info, setInfo] = useState('');
   const [picked, setPicked] = useState<Place | null>(null);
   const [spot, setSpot] = useState<Spot | null>(null);
-  const [layers, setLayers] = useState<Layers>({ clouds: true, surf: true, currents: true, labels: true });
+  const [layers, setLayers] = useState<Layers>({ clouds: true, surf: true, currents: true, labels: true, detail: true });
   const layersRef = useRef(layers);
   layersRef.current = layers;
 
@@ -169,8 +171,11 @@ export default function WorldView() {
       flow = f;
       ecef.add(f.lines);
     }).catch((e) => console.warn('currents unavailable', e));
+    let detail: ReturnType<typeof createDetail> | null = null;
     currentTilesUrl().then((url) => {
       if (disposed) return;
+      detail = createDetail(ecef, tiles.ellipsoid, url);
+      (window as unknown as { __detail: unknown }).__detail = detail;
       labels = createLabels(url, labelHost.current!, camera, setPicked);
       tiles.registerPlugin(labels.plugin);
     });
@@ -245,7 +250,7 @@ export default function WorldView() {
     const carto = { lat: 0, lon: 0, height: 0 };
     const inv = new THREE.Matrix4();
     let raf = 0, last = 0, lastFrame = performance.now();
-    let lookLat = 38, lookLon = -97;
+    let lookLat = 38, lookLon = -97, lastDetail = 0;
     const loop = (t: number) => {
       raf = requestAnimationFrame(loop);
       controls.update();
@@ -270,6 +275,7 @@ export default function WorldView() {
           .transformDirection(tiles.group.matrixWorld);
         const day = THREE.MathUtils.smoothstep(u, -0.1, 0.15);
         sun.intensity = 2.2 * day;
+        detailUniforms.uNight.value = 1 - day;
         hemi.intensity = 0.35 + 1.1 * day;
         skyColor.setRGB(0.62 * day + 0.04, 0.72 * day + 0.06, 0.82 * day + 0.12);
       }
@@ -292,6 +298,16 @@ export default function WorldView() {
       // Particles gather around the view when zoomed in (radius ~ a screen width).
       flow?.focus(lookLat, lookLon, h < 300000 ? Math.max(0.05, degPerPx * el.clientWidth * 1.2) : 0);
       flow?.update(dt, degPerPx, L.currents, h);
+      if (t - lastDetail > 400) {
+        lastDetail = t;
+        detail?.update(lookLat, lookLon, h, L.detail);
+        if (h < 3000) {
+          // Ground detail: origin snapped near the camera (1 km steps), new tiles patched.
+          const o = camera.position.clone().applyMatrix4(inv);
+          groundOrigin.set(Math.round(o.x / 1000) * 1000, Math.round(o.y / 1000) * 1000, Math.round(o.z / 1000) * 1000);
+          tiles.group.traverse((m) => { if ((m as THREE.Mesh).isMesh) patchGround(m as THREE.Mesh); });
+        }
+      }
       // Lift the line layers off the sea with distance so depth precision
       // never lets the sea surface swallow them (a radial scale about the
       // Earth's centre; a few metres up close, ~1 km from 600 km up).
@@ -304,10 +320,12 @@ export default function WorldView() {
       if (L.labels) labels?.driver.place(camera, tiles.group.matrixWorld, el.clientWidth, el.clientHeight);
       if (t - last > 250) {
         last = t;
-        // Where the screen centre meets the globe (sphere approximation).
+        // Where the screen centre meets the globe: a sphere with the local
+        // Earth radius under the camera (the equatorial radius is ~20 km off).
         const o = camera.position.clone().applyMatrix4(inv), dir = new THREE.Vector3();
         camera.getWorldDirection(dir).transformDirection(inv);
-        const bq = o.dot(dir), cq = o.lengthSq() - A * A, disc = bq * bq - cq;
+        const R = tiles.ellipsoid.getCartographicToPosition(carto.lat, carto.lon, 0, new THREE.Vector3()).length();
+        const bq = o.dot(dir), cq = o.lengthSq() - R * R, disc = bq * bq - cq;
         if (disc > 0) {
           const g = o.addScaledVector(dir, -bq - Math.sqrt(disc));
           const cc = { lat: 0, lon: 0, height: 0 };
@@ -355,7 +373,7 @@ export default function WorldView() {
       <div ref={labelHost} className="world-labels" />
       <div className="world-layers" role="group" aria-label="Layers">
         <b>Tideline · world</b>
-        {([['clouds', 'Live satellite clouds'], ['surf', 'Surf along the coast'], ['currents', 'Ocean currents (HF radar)'], ['labels', 'Place names']] as const).map(([k, label]) => (
+        {([['clouds', 'Live satellite clouds'], ['surf', 'Surf along the coast'], ['currents', 'Ocean currents (HF radar)'], ['detail', 'Buildings & trees (close up)'], ['labels', 'Place names']] as const).map(([k, label]) => (
           <label key={k} className="check">
             <input type="checkbox" checked={layers[k]} onChange={(e) => setLayers((l) => ({ ...l, [k]: e.target.checked }))} /> {label}
           </label>
