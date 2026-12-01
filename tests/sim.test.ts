@@ -56,8 +56,10 @@ describe('physics', () => {
     const r = stockdon(1.3, 10, 0.045);
     const l0 = (9.81 * 100) / (2 * Math.PI);
     const hl = Math.sqrt(1.3 * l0);
-    const expected = 1.1 * (0.35 * 0.045 * hl + Math.sqrt(hl * (0.563 * 0.045 ** 2 + 0.004)) / 2);
+    const expected = 1.1 * (0.35 * 0.045 * hl + Math.sqrt(1.3 * l0 * (0.563 * 0.045 ** 2 + 0.004)) / 2);
     expect(Math.abs(r.r2 - expected)).toBeLessThan(1e-12);
+    expect(r.r2).toBeGreaterThan(0.7); // ~0.8 m for a 1.3 m, 10 s swell on a 1:22 beach
+    expect(r.r2).toBeLessThan(0.9);
     expect(stockdon(0, 10, 0.05).r2).toBe(0);
   });
 });

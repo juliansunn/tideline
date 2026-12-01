@@ -204,6 +204,8 @@ uniform sampler2D uWaveP0;
 uniform sampler2D uWaveP1;
 uniform sampler2D uWaveP2;
 uniform float uFade;      // 0: previous bake, 1: current bake
+uniform vec2 uWaveOff[3];  // uv offset per slot: fields baked before an explore window shift
+uniform vec2 uWavePOff[3];
 uniform ivec2 uWaveSize;
 uniform vec4 uSwell[3];    // H0 at the region edge (m, real), period (s), omega, on (0/1)
 uniform vec2 uSwellDir[3]; // offshore travel direction
@@ -212,9 +214,18 @@ uniform float uWaveExag;
 const float GAMMA = 0.78;
 const float SPREAD_K = 0.07;
 const float SPREAD_DIR = 0.08;
+// Second component's amplitude relative to the first. Equal amplitudes cancel
+// fully along straight nodal lines where crests jump half a wavelength (seen
+// as diagonal seams across the swell); unequal ones keep sets but the crest
+// phase only wobbles.
+const float SET_RATIO = 0.6;
+const float SET_A1 = 1.0 / sqrt(0.5 * (1.0 + SET_RATIO * SET_RATIO));
 const float TAU = 6.2831853;
 
-vec4 waveTexel(sampler2D s, vec2 uv) {
+vec4 waveTexel(sampler2D s, vec2 uv, vec2 off) {
+  uv += off;
+  // Outside an old (shifted) field: no waves until the new bake lands.
+  if (any(lessThan(uv, vec2(-1e-4))) || any(greaterThan(uv, vec2(1.0001)))) return vec4(0.0);
   vec2 f = clamp(uv, 0.0, 1.0) * vec2(uWaveSize - 1);
   ivec2 i = ivec2(floor(f));
   vec2 t = fract(f);
@@ -257,32 +268,46 @@ struct Surf {
   float lip;
 };
 
-void addSwell(inout Surf s, sampler2D tex, int i, vec2 uv, vec2 xz, float depth, float spacing, float wt) {
+void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz, float depth, vec4 grid, float wt) {
   vec4 sw = uSwell[i];
   if (sw.w < 0.5 || wt <= 0.0) return;
-  vec4 f = waveTexel(tex, uv);
+  vec4 f = waveTexel(tex, uv, texOff);
   float kr = f.y;
   if (kr <= 0.0) return;
   vec2 u = normalize(f.zw);
   float w = sw.z;
   float d = max(depth, 0.05);
   float k = waveK(w, d);
-  // Fade waves too short for the mesh or pixel footprint (no shimmer, no fold-over).
-  float lod = smoothstep(2.0, 5.0, (TAU / k) / max(spacing, 0.01));
-  if (lod <= 0.0) return;
+  // Fade waves too short for the mesh (no shimmer, no fold-over). The water
+  // grid is projected from the screen, so its cells stretch away from the
+  // eye at grazing angles: use the spacing along this wave's travel
+  // direction, or crests alias into streaks along the grid's columns.
+  float along = dot(u, grid.xy);
+  float spacing = sqrt(along * along * grid.w * grid.w + (1.0 - along * along) * grid.z * grid.z);
+  float L = TAU / k;
+  float lod = smoothstep(2.5, 6.0, L / max(spacing, 0.01));
+  // Shading (crest light, whitewater) holds on to smaller waves than the
+  // geometry does, so breakers still read where the mesh can't draw them.
+  float shade = smoothstep(1.0, 2.5, L / max(spacing, 0.01));
+  if (shade <= 0.0) return;
   float hReal = sw.x * shoal(w, k, d) * kr;
   vec2 off = uSwellDir[i];
   float side = dot(xz, vec2(-off.y, off.x)) * k;
   float th1 = f.x * (1.0 - SPREAD_K) - side * SPREAD_DIR - uPhase[i * 2];
   float th2 = f.x * (1.0 + SPREAD_K) + side * SPREAD_DIR - uPhase[i * 2 + 1];
-  float a = hReal * 0.35355;
-  float env = 2.0 * a * cos(0.5 * (th1 - th2));
-  float carrier = 0.5 * (th1 + th2) + (env < 0.0 ? 3.14159265 : 0.0);
-  float envAbs = abs(env);
-  float ratio = 2.0 * envAbs / (GAMMA * d);            // this wave, now
-  float capped = min(envAbs, 0.5 * GAMMA * d);
-  float br = smoothstep(0.62, 0.95, ratio);             // breaking now
-  float sb = smoothstep(0.9, 1.5, hReal / (GAMMA * d)); // inside the surf zone: bore
+  float a = hReal * 0.35355 * SET_A1; // same energy as two equal components
+  vec2 z = a * (vec2(cos(th1), sin(th1)) + SET_RATIO * vec2(cos(th2), sin(th2)));
+  float envAbs = length(z);
+  float carrier = atan(z.y, z.x);
+  // Breaking height: Miche's limit (too steep offshore, ~0.89 d in shallow
+  // water), capped by the depth limit. An onshore wind tops waves off a
+  // little earlier; an offshore wind holds them up.
+  float onshore = clamp(dot(u, uWind) / 15.0, -0.7, 1.0);
+  float hb = min(0.142 * L * tanh(k * d), GAMMA * d) * (1.0 - 0.12 * onshore);
+  float ratio = 2.0 * envAbs / hb;                // this wave, now
+  float capped = min(envAbs, 0.5 * hb);
+  float br = smoothstep(0.62, 0.95, ratio);       // breaking now
+  float sb = smoothstep(0.9, 1.5, hReal / hb);    // inside the surf zone: bore
   float plunge = br * (1.0 - sb);
   float wx = uWaveExag * lod * wt;
   float av = capped * wx * uExag;
@@ -307,28 +332,33 @@ void addSwell(inout Surf s, sampler2D tex, int i, vec2 uv, vec2 xz, float depth,
   s.disp += vec3(u.x * ah * h, av * y, u.y * ah * h);
   s.tx += vec3(u.x * ah * dh * kv.x, av * dy * kv.x, u.y * ah * dh * kv.x);
   s.tz += vec3(u.x * ah * dh * kv.y, av * dy * kv.y, u.y * ah * dh * kv.y);
-  float e = hReal * hReal * wt;
+  float e = hReal * hReal * wt * shade;
   s.crest += y * e;
-  // Whitewater: the plunging lip, the bore's face, and the foam trailing it.
-  float face = 1.0 - smoothstep(0.0, 0.08, fr);
-  float trail = smoothstep(0.55, 0.99, fr);
+  // Whitewater: the plunging lip, the broken crest's face and the foam
+  // trailing behind it. Bands widen with distance so a line of breakers
+  // stays visible from afar.
+  float widen = clamp(spacing / L, 0.0, 0.25);
+  float face = 1.0 - smoothstep(0.02, 0.14 + widen, fr);
+  float trail = smoothstep(0.5 - widen, 0.995, fr);
   float lip = plunge * smoothstep(0.7, 1.0, cos(c + 0.25));
-  s.lip = max(s.lip, lip * wt);
-  s.foam = max(s.foam, wt * max(max(br * face, sb * max(face, trail * trail * 0.8)), lip));
-  s.surf = max(s.surf, wt * smoothstep(0.7, 1.2, hReal / (GAMMA * d)));
-  s.steep = max(s.steep, wt * hReal * k / TAU * yG);
+  s.lip = max(s.lip, lip * wt * lod);
+  float white = max(br * max(face, trail * trail * 0.5), sb * max(face, trail * trail * 0.8));
+  s.foam = max(s.foam, wt * shade * max(white, lip));
+  s.surf = max(s.surf, wt * shade * smoothstep(0.7, 1.2, hReal / hb));
+  s.steep = max(s.steep, wt * shade * hReal * k / TAU * yG);
 }
 
-Surf waves(vec2 uv, vec2 xz, float depth, float spacing) {
+// grid: (direction away from the eye, spacing across it, spacing along it), metres.
+Surf waves(vec2 uv, vec2 xz, float depth, vec4 grid) {
   Surf s = Surf(vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0);
   float cur = uFade;
-  addSwell(s, uWave0, 0, uv, xz, depth, spacing, cur);
-  addSwell(s, uWave1, 1, uv, xz, depth, spacing, cur);
-  addSwell(s, uWave2, 2, uv, xz, depth, spacing, cur);
+  addSwell(s, uWave0, uWaveOff[0], 0, uv, xz, depth, grid, cur);
+  addSwell(s, uWave1, uWaveOff[1], 1, uv, xz, depth, grid, cur);
+  addSwell(s, uWave2, uWaveOff[2], 2, uv, xz, depth, grid, cur);
   if (cur < 1.0) {
-    addSwell(s, uWaveP0, 0, uv, xz, depth, spacing, 1.0 - cur);
-    addSwell(s, uWaveP1, 1, uv, xz, depth, spacing, 1.0 - cur);
-    addSwell(s, uWaveP2, 2, uv, xz, depth, spacing, 1.0 - cur);
+    addSwell(s, uWaveP0, uWavePOff[0], 0, uv, xz, depth, grid, 1.0 - cur);
+    addSwell(s, uWaveP1, uWavePOff[1], 1, uv, xz, depth, grid, 1.0 - cur);
+    addSwell(s, uWaveP2, uWavePOff[2], 2, uv, xz, depth, grid, 1.0 - cur);
   }
   float etot = 1e-4;
   for (int i = 0; i < 3; i++) etot += uSwell[i].x * uSwell[i].x * uSwell[i].w;
@@ -336,19 +366,32 @@ Surf waves(vec2 uv, vec2 xz, float depth, float spacing) {
   return s;
 }
 
+// Projected water grid footprint at a point (see waves()).
+uniform float uGridAngle;  // vertical angle between grid rows (rad)
+uniform float uGridAspect; // columns are this much wider
+vec4 gridAt(vec3 pos) {
+  vec3 v = pos - uEye;
+  float dist = max(length(v), 1.0);
+  float graze = max(abs(v.y) / dist, 0.03);
+  vec2 away = length(v.xz) > 1e-3 ? normalize(v.xz) : vec2(0.0, 1.0);
+  float s = dist * uGridAngle;
+  return vec4(away, s * uGridAspect, s / graze);
+}
+
 // For swash on the beach: the dominant partition's bore timing and set size.
 // Phase is extended a little inland by the bake, so it is the shoreline's phase.
 vec2 swashPhase(vec2 uv) {
   vec4 sw = uSwell[0];
   if (sw.w < 0.5) return vec2(0.5, 0.0);
-  vec4 f = waveTexel(uWave0, uv);
+  vec4 f = waveTexel(uWave0, uv, uWaveOff[0]);
   vec2 off = uSwellDir[0];
   vec2 xz = uv * uExtent;
   float side = dot(xz, vec2(-off.y, off.x)) * waveK(sw.z, 0.5);
   float th1 = f.x * (1.0 - SPREAD_K) - side * SPREAD_DIR - uPhase[0];
   float th2 = f.x * (1.0 + SPREAD_K) + side * SPREAD_DIR - uPhase[1];
-  float envN = abs(cos(0.5 * (th1 - th2)));
-  float carrier = 0.5 * (th1 + th2) + (cos(0.5 * (th1 - th2)) < 0.0 ? 3.14159265 : 0.0);
+  vec2 z = vec2(cos(th1), sin(th1)) + SET_RATIO * vec2(cos(th2), sin(th2));
+  float envN = length(z) / (1.0 + SET_RATIO);
+  float carrier = atan(z.y, z.x);
   return vec2(fract(carrier / TAU), envN);
 }
 `;
@@ -439,22 +482,35 @@ void main() {
     float stripe = step(0.55, fract((vPos.x - vPos.z) / 14.0));
     col = mix(col, vec3(0.96, 0.62, 0.30), 0.26 + 0.16 * stripe);
   }
-  // Swash: each bore runs up the beach after it reaches the shore, then drains.
-  if (uShowSwash && m.g > 0.05 && uRunup > 0.0 && m.r < 0.6) {
+  // Swash: each bore runs up the beach after it reaches the shore, then
+  // drains. m.g is the local runup multiplier / 1.8 (exposed shore > 1),
+  // so each stretch of beach gets its own reach.
+  if (uShowSwash && m.g > 0.02 && uRunup > 0.0 && m.r < 0.6) {
+    float runup = uRunup * max(m.g * 1.8, 0.3);
+    float pres = smoothstep(0.02, 0.12, m.g);
     vec2 sp = swashPhase(vUV);
     float t = sp.x; // cycles since this wave's bore reached the shoreline
+    // Fast uprush, slower backwash.
     float r = t < 0.3 ? sin(t / 0.3 * 1.5708) : cos((t - 0.3) / 0.7 * 1.5708);
-    float reach = uRunup * r * (0.5 + 0.65 * sp.y);
+    float reach = runup * r * (0.5 + 0.65 * sp.y);
     float rel = e - uLevel;
-    float sheet = smoothstep(reach + 0.03, reach - 0.04, rel) * step(0.0, rel);
-    float front = exp(-pow((reach - rel) / max(0.05, uRunup * 0.08), 2.0)) * (t < 0.45 ? 1.0 : 0.35);
+    float above = step(0.0, rel);
+    float sheet = smoothstep(reach + 0.03, reach - 0.04, rel) * above;
+    float fw = max(0.05, runup * 0.1);
+    float uprush = t < 0.32 ? 1.0 : 0.0;
+    // Leading edge: a bright, broken foam line on the way up; thin lace left
+    // behind as the water drains.
+    float front = exp(-pow((reach - rel) / fw, 2.0)) * mix(0.45, 1.0, uprush);
     vec2 lp = vPos.xz * 0.15 + vec2(uTime * 0.2, -uTime * 0.13);
     float lace = smoothstep(0.3, 0.75, 0.6 * vnoise(lp) + 0.4 * vnoise(lp * 2.7 - uTime * 0.3));
-    float wet = smoothstep(uRunup * 0.95, uRunup * 0.6, rel);
-    col = mix(col, col * 0.72, wet * m.g * 0.6);                       // darker wet sand
-    vec3 sheetCol = mix(col * 0.6 + vec3(0.04, 0.12, 0.13), skyColor(reflect(normalize(vPos - uEye), vec3(0.0, 1.0, 0.0))), 0.3);
-    col = mix(col, sheetCol, sheet * m.g * 0.7);                       // thin water sheet
-    col = mix(col, vec3(0.95, 0.97, 0.98), clamp(front * (0.4 + 0.6 * lace) + sheet * lace * 0.35, 0.0, 1.0) * m.g);
+    float streak = smoothstep(0.55, 0.8, vnoise(vPos.xz * vec2(0.5, 0.5) + vec2(0.0, uTime * 0.6)));
+    float bubbles = sheet * mix(lace * 0.5, streak * 0.35, 1.0 - uprush);
+    // Sand stays wet up to the highest recent reach.
+    float wet = smoothstep(runup * 0.95, runup * 0.55, rel) * above;
+    col = mix(col, col * 0.7, wet * pres * 0.65);
+    vec3 sheetCol = mix(col * 0.6 + vec3(0.04, 0.12, 0.13), skyColor(reflect(normalize(vPos - uEye), vec3(0.0, 1.0, 0.0))), 0.35);
+    col = mix(col, sheetCol, sheet * pres * 0.75);
+    col = mix(col, vec3(0.95, 0.97, 0.98), clamp(front * (0.55 + 0.45 * lace) + bubbles, 0.0, 1.0) * pres);
   }
   // Caustics on the seabed in shallow water.
   if (m.r > 0.6 && e < uLevel) {
@@ -477,7 +533,6 @@ in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 uniform mat4 uInvViewProj;
-uniform float uGridAngle; // world spacing per metre of distance between grid vertices
 out vec2 vUV;
 out vec3 vPos;
 void main() {
@@ -499,8 +554,7 @@ void main() {
   bool inside = all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
   if (inside) {
     float depth = uLevel - elevSmooth(uv);
-    float spacing = length(pos - uEye) * uGridAngle;
-    if (depth > 0.0) pos += waves(uv, pos.xz, depth, spacing).disp;
+    if (depth > 0.0) pos += waves(uv, pos.xz, depth, gridAt(pos)).disp;
   }
   vUV = uv;
   vPos = pos;
@@ -513,7 +567,6 @@ in vec3 vPos;
 uniform sampler2D uMask;
 uniform float uChop;
 uniform float uPixelAngle;
-uniform float uGridAngle;
 out highp vec4 fragColor;
 
 void main() {
@@ -526,7 +579,7 @@ void main() {
   float dist = length(view);
   vec3 V = view / dist;
   // Same spacing as the vertices, so shading matches the geometry.
-  Surf s = waves(vUV, xz, depth, dist * uGridAngle);
+  Surf s = waves(vUV, xz, depth, gridAt(vec3(xz.x, uLevel * uExag, xz.y)));
   vec3 n = normalize(cross(s.tz, s.tx));
   if (!gl_FrontFacing) n = -n; // underside of an overturning lip
 
@@ -536,7 +589,11 @@ void main() {
   float ep = 0.35;
   vec2 g1 = vec2(vnoise(p1 + vec2(ep, 0)) - vnoise(p1 - vec2(ep, 0)), vnoise(p1 + vec2(0, ep)) - vnoise(p1 - vec2(0, ep)));
   vec2 g2 = vec2(vnoise(p2 + vec2(ep, 0)) - vnoise(p2 - vec2(ep, 0)), vnoise(p2 + vec2(0, ep)) - vnoise(p2 - vec2(0, ep)));
-  float detailFade = 1.0 - smoothstep(0.6, 2.5, dist * uPixelAngle); // fade chop once a pixel spans metres
+  // Fade chop once a pixel spans metres. At grazing angles a pixel's
+  // footprint is long in the view direction; noise finer than that aliases
+  // into streaks pointing at the eye.
+  float foot = dist * uPixelAngle / max(abs(V.y), 0.04);
+  float detailFade = 1.0 - smoothstep(0.6, 2.5, foot);
   n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * detailFade);
   // Raindrop rings.
   if (uRain > 0.02 && detailFade > 0.0) {
@@ -570,16 +627,19 @@ void main() {
   float nz = fbm(xz * 0.045 + vec2(uTime * 0.05, -uTime * 0.03));
   float fine = fbm(xz * 0.17 - vec2(uTime * 0.11, uTime * 0.07));
   float nzN = smoothstep(0.3, 0.64, nz);
-  float fineN = smoothstep(0.3, 0.64, fine);
-  float whitewater = smoothstep(0.2, 0.55, s.foam * (0.5 + 0.7 * nzN) * (0.6 + 0.6 * fineN));
-  float scum = s.surf * smoothstep(0.3, 0.7, 0.6 * fineN + 0.5 * nzN) * 0.8;
+  float fineN = mix(0.5, smoothstep(0.3, 0.64, fine), 1.0 - smoothstep(1.5, 5.0, foot));
+  // Broken water: solid white on the bore and lip, torn into streaks as it
+  // trails off; between bores the surf zone keeps a lacework of old foam.
+  float tex = 0.6 * fineN + 0.4 * nzN;
+  float whitewater = smoothstep(0.25, 0.5, s.foam * (0.45 + 0.75 * tex));
+  float scum = s.surf * smoothstep(0.5, 0.8, 0.7 * fine + 0.4 * nz) * 0.55;
   float windCaps = smoothstep(6.0, 15.0, length(uWind));
   float whitecap = max(smoothstep(0.075, 0.11, s.steep), windCaps * smoothstep(0.3, 0.9, crest)) * smoothstep(0.7 - 0.12 * windCaps, 0.95, fineN) * 0.85;
   float shore = 1.0 - smoothstep(0.0, 0.15 + 0.6 * s.surf, depth);
   float lace = shore * smoothstep(0.35, 0.6, fine + 0.25 * sin(uTime * 1.3 + xz.x * 0.05));
-  col = mix(col, vec3(0.32, 0.58, 0.58), s.surf * 0.3);
+  col = mix(col, col * 0.8 + vec3(0.06, 0.14, 0.14), s.surf * 0.5); // aerated, churned water
   float foam = clamp(max(max(whitewater, scum), max(whitecap, lace)), 0.0, 1.0);
-  vec3 foamCol = vec3(0.93, 0.96, 0.97) * (uAmbient * 1.15 + uSunColor * (0.3 + 0.5 * ndl)) + vec3(0.04, 0.06, 0.07) * crest;
+  vec3 foamCol = vec3(0.95, 0.97, 0.98) * (uAmbient * 0.95 + uSunColor * (0.5 + 0.45 * ndl)) + vec3(0.04, 0.06, 0.07) * crest;
   col = mix(col, foamCol, foam);
 
   float alpha = mix(0.45, 0.95, smoothstep(0.0, 4.0, depth));
@@ -639,7 +699,7 @@ void main() {
   float e = elevSmooth(aUV);
   float floorY = e * uExag;
   float surf = uLevel * uExag;
-  if (uLevel > e && aBottom < 0.5) surf += waves(aUV, aUV * uExtent, uLevel - e, 4.0).disp.y;
+  if (uLevel > e && aBottom < 0.5) surf += waves(aUV, aUV * uExtent, uLevel - e, vec4(0.0, 1.0, 4.0, 4.0)).disp.y;
   float top = max(surf, floorY);
   vec3 pos = vec3(aUV.x * uExtent.x, aBottom > 0.5 ? floorY : top, aUV.y * uExtent.y);
   vPos = pos;

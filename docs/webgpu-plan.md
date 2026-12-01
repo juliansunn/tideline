@@ -41,9 +41,10 @@ worker path (fallback, unchanged).
 - In the app, all swells: Santa Cruz 27 ms (CPU 89), Mavericks 29 ms (CPU 139).
   Peaks identical: Steamer Lane, Mitchell's Cove, Harbor; Mavericks ~175 m.
 - With the GPU, re-bakes trigger on half the tide/swell change (smoother).
-- Deferred: 2× finer explore grid. It quadruples wave texture uploads (the
-  window-shift hitch would return) and the main-thread peak search; revisit
-  after step 2 moves that search to the GPU.
+- 2× finer grid: done 2026-12-01 when WebGPU is available (desktop explore
+  1440×960, regions factor 1). Window shifts offset the wave textures instead
+  of re-uploading them, so the shift frame stays ~40-70 ms. Bakes 80-200 ms
+  per swell (async, in the worker). `?coarse` forces the old grid.
 
 Original step 1 plan:
 - `src/sim/gpu/`: device setup, WGSL kernels, readback into the wave textures.
@@ -67,6 +68,11 @@ Original step 1 plan:
   uniform runup.
 - Limits: HUD runup number and "water reaches" text are still the typical
   (uniform) value; the probe doesn't show the local value yet.
+- 2026-12-01: swash on the beach now reaches each stretch's own runup (the
+  flood mask's G channel carries the local multiplier); the 2D storm map
+  colours shore by local runup (Stockdon on each segment's surf height).
+  Fixed Stockdon's swash term (was sqrt(sqrt(H0 L0)·…), under-predicting
+  runup ~2×).
 
 Original step 2 plan:
 - One kernel per bake: wave height, breaking, setup and runup at every

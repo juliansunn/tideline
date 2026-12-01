@@ -81,6 +81,8 @@ export type EngineData = {
   imagery: HTMLImageElement | HTMLCanvasElement | null;
   /** Explore mode: a streamed 3×3 tile window (see world.ts). */
   explore?: { waveFactor: number };
+  /** WebGPU bakes available: solve refraction on a 2× finer grid. */
+  fineWaves?: boolean;
 };
 
 export type Tier = 'high' | 'medium';
@@ -193,7 +195,7 @@ export class Engine {
     this.lat = (region.bbox[1] + region.bbox[3]) / 2;
     this.lon = (region.bbox[0] + region.bbox[2]) / 2;
     this.qualityLevel = tier === 'high' ? 0 : 1;
-    this.waveFactor = data.explore?.waveFactor ?? (tier === 'high' ? 2 : 3);
+    this.waveFactor = data.explore?.waveFactor ?? (tier === 'high' ? (data.fineWaves ? 1 : 2) : data.fineWaves ? 2 : 3);
     this.waveGrid = downsample(elev, width, height, terrain.cell_m, this.waveFactor);
     const scene = new Scene(canvas, {
       elev, width, height, extent,
@@ -304,9 +306,10 @@ export class Engine {
     this.info.region.bbox = bbox;
     const { width: gw, height: gh } = this.waveGrid;
     const gx = Math.round((di * gw) / 3), gy = Math.round((-dj * gh) / 3);
-    const shifted = this.fields.map((f) => (f ? shiftGrid(f, gw, gh, 4, gx, gy, 0) : null));
-    this.fields = shifted;
-    this.scene.setWaveFields(shifted, true);
+    // Wave fields: a texture offset until the next bake (no copy, no upload).
+    this.scene.shiftWaves(gx / (gw - 1), gy / (gh - 1));
+    this.scene.setFocus(null, () => ''); // peak dots are placed in the old window; new ones follow the next bake
+    if (!this.worker) this.fields = this.fields.map((f) => (f ? shiftGrid(f, gw, gh, 4, gx, gy, 0) : null));
     // Move the flood mask too, so the sea stays put until the worker re-floods.
     const { width: W, height: H } = this.info.terrain;
     shiftGrid(this.mask, W, H, 2, Math.round((di * W) / 3), Math.round((-dj * H) / 3), 0);
@@ -452,7 +455,11 @@ export class Engine {
   private updateSwells() {
     const slots: Slots = this.sim.waves ? [this.sim.waves, null, null] : this.liveSlots();
     this.slots = slots;
-    this.scene.swells = slots.map((s) => (s && s.h > 0.01 ? { h: s.h * this.shelter, period: s.period, dir: travelVector(s.from) } : null));
+    // The refraction bake already shadows coves and bays, so the 3D waves only
+    // take a mild loss for directional spread; a stronger region "shelter"
+    // (a stand-in from before refraction) would count the same shadow twice.
+    const h3d = Math.max(this.shelter, 0.85);
+    this.scene.swells = slots.map((s) => (s && s.h > 0.01 ? { h: s.h * h3d, period: s.period, dir: travelVector(s.from) } : null));
     const wind = slots[2];
     this.scene.chop = wind ? Math.min(0.35, wind.h * 0.25) : 0.05;
     this.requestBake();

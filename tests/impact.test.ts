@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { breakingHeight, exposure, openness, readSurf, surfHeight } from '../src/data/impact';
-import { daylightLow, surfRange } from '../src/lib/impactMap';
+import { breakingHeight, exposure, h0FromBreaking, openness, readSurf, surfHeight } from '../src/data/impact';
+import { daylightLow, runupFt, surfRange, type SurfData } from '../src/lib/impactMap';
 import type { Turn } from '../src/lib/tidePredict';
 
 const open = new Array(16).fill(600);
@@ -8,6 +8,21 @@ const open = new Array(16).fill(600);
 const southFacing = [1, 1, 1, 1, 1, 21, 30, 42, 600, 600, 600, 600, 1, 1, 1, 1];
 
 describe('coast impact model', () => {
+  it('h0FromBreaking inverts breakingHeight', () => {
+    for (const [h, t] of [[1, 8], [2.5, 14], [6, 18]]) expect(h0FromBreaking(breakingHeight(h, t), t)).toBeCloseTo(h, 6);
+    expect(h0FromBreaking(0, 10)).toBe(0);
+  });
+
+  it('local runup is higher where the surf is bigger', () => {
+    // Two coast samples on one wave node: 2 ft and 8 ft surf, 14 s.
+    const s = { header: { t0: 0, step: 10800, steps: 1, points: 2, nodes: 1, generated: 0, failedNodes: 0 },
+      heights: Uint8Array.from([6, 24]), node: Uint16Array.from([0, 0]), period: Uint8Array.from([14]), dir: Uint8Array.from([140]) } as unknown as SurfData;
+    const small = runupFt(s, 0, 0), big = runupFt(s, 0, 1);
+    expect(small).toBeGreaterThan(0);
+    expect(big).toBeGreaterThan(small * 1.5);
+    expect(big).toBeLessThan(20);
+  });
+
   it('openness runs from blocked to open ocean', () => {
     expect(openness(1)).toBe(0);
     expect(openness(600)).toBe(1);

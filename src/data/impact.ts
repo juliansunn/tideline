@@ -36,6 +36,9 @@ export function exposure(fetch: number[], fromDeg: number): number {
 /** Breaking height (Komar & Gaughan 1972): Hb = 0.39 g^0.2 (T H0^2)^0.4. */
 export const breakingHeight = (h0: number, period: number) => (h0 > 0 && period > 0 ? 0.39 * G ** 0.2 * (period * h0 * h0) ** 0.4 : 0);
 
+/** Offshore-equivalent height (m) for a breaking height and period: inverts breakingHeight. */
+export const h0FromBreaking = (hb: number, period: number) => (hb > 0 && period > 0 ? (hb / (0.39 * G ** 0.2)) ** 1.25 / Math.sqrt(period) : 0);
+
 /** Surf height (m) on a stretch of shore from the offshore partitions. */
 export function surfHeight(pt: Pick<CoastPoint, 'normal' | 'fetch'>, parts: Part[]): number {
   let e2 = 0;

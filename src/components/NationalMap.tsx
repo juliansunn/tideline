@@ -10,7 +10,7 @@ import { compass, coordLabel, spotHref } from '@/lib/format';
 import { loadCatalog } from '@/lib/places';
 import { predictAll } from '@/lib/tidePredict';
 import {
-  coastSegments, daylightLow, loadAlerts, loadCoast, loadSurf, maxSurfFt, STORM_KEY, stormColor, SURF_KEY, surfColor, surfFt,
+  coastSegments, daylightLow, loadAlerts, loadCoast, loadSurf, maxRunupFt, maxSurfFt, RUNUP_KEY, STORM_KEY, stormColor, SURF_KEY, surfColor, surfFt,
   surfRange, TIDEPOOL_KEY, tidepoolColor, tideStationPoints, type CoastAlert, type CoastPoint, type CoastTides, type SurfData,
 } from '@/lib/impactMap';
 
@@ -168,7 +168,10 @@ export default function NationalMap() {
           if (!p) return null;
           if (s.view === 'storm') {
             const hit = (s.alerts ?? []).filter((a) => a.points.includes(i));
-            return { lat: p.lat, lon: p.lon, named: false, title: hit[0]?.event ?? 'No coastal alerts', detail: hit.length ? hit.map((a) => a.event).filter((e, k, l) => l.indexOf(e) === k).join(' · ') : 'Nothing active from NWS here', extra: hit[0]?.ends ? 'Until ' + new Date(hit[0].ends).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : undefined };
+            const r = s.surf ? maxRunupFt(s.surf, s.step, s.step + 16, i) : -1;
+            const runup = r >= 0 ? `Waves run up to ~${Math.round(r)} ft above the tide here (next 48 h, typical beach)` : '';
+            const alertText = hit.length ? hit.map((a) => a.event).filter((e, k, l) => l.indexOf(e) === k).join(' · ') : 'No NWS coastal alerts';
+            return { lat: p.lat, lon: p.lon, named: false, title: hit[0]?.event ?? (r >= 0 ? `Runup ~${Math.round(r)} ft` : 'No coastal alerts'), detail: runup ? `${alertText}<br>${runup}` : alertText, extra: hit[0]?.ends ? 'Until ' + new Date(hit[0].ends).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : undefined };
           }
           if (!s.surf) return null;
           const ft = surfFt(s.surf, s.step, i);
@@ -265,7 +268,8 @@ export default function NationalMap() {
     if (view === 'surf' && surf) {
       for (let i = 0; i < coast.length; i++) map.setFeatureState({ source: 'coast', id: i }, { v: surfFt(surf, step, i) });
     } else if (view === 'storm' && alertRank) {
-      for (let i = 0; i < coast.length; i++) map.setFeatureState({ source: 'coast', id: i }, { a: alertRank[i], v: surf ? maxSurfFt(surf, step, step + 16, i) : -1 });
+      for (let i = 0; i < coast.length; i++)
+        map.setFeatureState({ source: 'coast', id: i }, { a: alertRank[i], v: surf ? maxSurfFt(surf, step, step + 16, i) : -1, r: surf ? maxRunupFt(surf, step, step + 16, i) : -1 });
     }
   }, [ready, view, step, surf, coast, alertRank, coastLoaded]);
   useEffect(() => {
@@ -357,6 +361,9 @@ export default function NationalMap() {
           <>
             <b>Coastal alerts now</b>
             {STORM_KEY.map(([c, l]) => <span key={l}><i className="dot" style={{ background: c }} />{l}</span>)}
+            <b className="sub-head">Wave runup, next 48 h</b>
+            <div className="ramp" style={{ background: `linear-gradient(90deg, ${RUNUP_KEY.map(([v, c]) => `${c} ${(v / 18) * 100}%`).join(', ')})` }} />
+            <div className="ramp-labels"><span>0</span><span>4</span><span>8</span><span>12</span><span>18 ft</span></div>
             {alerts === null && <span className="fine">Loading NWS alerts…</span>}
             {alerts && !alerts.length && <span className="fine">No active coastal alerts</span>}
             <div className="alert-list">

@@ -71,9 +71,9 @@ class WaveTests(unittest.TestCase):
         r = waves.stockdon_r2(1.3, 10, 0.045)
         l0 = 9.81 * 100 / (2 * 3.141592653589793)
         hl = (1.3 * l0) ** 0.5
-        expected = 1.1 * (0.35 * 0.045 * hl + ((hl * (0.563 * 0.045 ** 2 + 0.004)) ** 0.5) / 2)
+        expected = 1.1 * (0.35 * 0.045 * hl + ((1.3 * l0 * (0.563 * 0.045 ** 2 + 0.004)) ** 0.5) / 2)
         self.assertAlmostEqual(r["r2"], expected, places=9)
-        self.assertTrue(0.3 < r["r2"] < 0.5)  # ~0.4 m for a 1.3 m, 10 s swell on a 1:22 beach
+        self.assertTrue(0.7 < r["r2"] < 0.9)  # ~0.8 m for a 1.3 m, 10 s swell on a 1:22 beach
         self.assertEqual(waves.stockdon_r2(0, 10, 0.05)["r2"], 0.0)
 
 

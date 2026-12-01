@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Engine, compass, type Snapshot } from '@/sim/engine';
 import { autoFrame } from '@/sim/frame';
+import { hasWebGpu } from '@/sim/gpu/detect';
 import { FT } from '@/sim/physics';
 import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
 import type { MarineHourLike } from '@/sim/waves';
@@ -146,7 +147,9 @@ async function loadExplore(lat: number, lon: number, name: string | undefined, p
     demo: false,
   };
   const wv = 'error' in waves ? waves : { ...waves, shelter, beach_slope: f.slope };
-  return { info, elev: world.elev, tides, waves: wv, imagery: world.canvas, world, explore: { waveFactor: small ? 2 : 4 } };
+  // With WebGPU bakes, refraction is solved on a 2× finer grid (desktop).
+  const fine = !small && (await hasWebGpu());
+  return { info, elev: world.elev, tides, waves: wv, imagery: world.canvas, world, explore: { waveFactor: small ? 2 : fine && !location.search.includes('coarse') ? 2 : 4 } };
 }
 
 /** Keeps the tile window centred on the camera and streams tiles into the engine. */
@@ -265,6 +268,11 @@ export default function Viewer(props: Source) {
   const [simOpen, setSimOpen] = useState(false);
   const [tiles, setTiles] = useState<string | null>(null);
   const [touch, setTouch] = useState(false);
+  // Phones: details, the tide chart and the panels start folded so the scene
+  // stays visible; the eye button hides all of it.
+  const [hudOpen, setHudOpen] = useState(true);
+  const [chartOpen, setChartOpen] = useState(true);
+  const [chromeHidden, setChromeHidden] = useState(false);
   useEffect(() => setTouch(matchMedia('(pointer: coarse)').matches), []);
   const key = 'regionId' in props ? props.regionId : 'spot' in props ? `${props.spot.lat},${props.spot.lon}` : `x${props.explore.lat},${props.explore.lon}`;
 
@@ -288,7 +296,9 @@ export default function Viewer(props: Source) {
           `Elevation: ${terrain.sources.join('; ')}. Tides: ${data.tides.method}, station ${data.tides.station} (${region.tide_station_name}). ` +
           `Datums: ${region.datum_source}.` + (terrain.imagery ? ' Imagery: USGS NAIP.' : ''),
       });
-      const engine = new Engine(sceneRef.current, chartRef.current, data, setSnap);
+      const fineWaves = 'explore' in props || location.search.includes('coarse') ? false : await hasWebGpu();
+      if (cancelled || !sceneRef.current || !chartRef.current) return;
+      const engine = new Engine(sceneRef.current, chartRef.current, { ...data, fineWaves }, setSnap);
       engineRef.current = engine;
       if (data.world) {
         const detach = attachWorld(engine, data.world, setTiles);
@@ -312,6 +322,8 @@ export default function Viewer(props: Source) {
     const wide = window.innerWidth > 720;
     setViewOpen(wide);
     setSimOpen(wide);
+    setHudOpen(wide);
+    setChartOpen(wide);
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest('input, select, textarea')) return;
       if (e.code === 'Space') {
@@ -347,12 +359,18 @@ export default function Viewer(props: Source) {
     <>
       <canvas id="scene" ref={sceneRef} aria-label="3D coastline with water level and waves" />
 
-      <header className="hud" aria-live="polite">
+      <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
+        aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
+        onClick={() => setChromeHidden((h) => !h)}>{chromeHidden ? '◱' : '◰'}</button>
+
+      <header className={`hud${hudOpen ? '' : ' folded'}${chromeHidden ? ' hidden' : ''}`} aria-live="polite">
         <div className="brand">
           <h1><a href="/">Tideline</a></h1>
           <span className="place">{meta?.name ?? 'Loading…'}</span>
           {meta?.demo && <span className="badge">DEMO DATA</span>}
           {s?.simulated && <span className="badge sim">WHAT-IF</span>}
+          <button type="button" className="fold" aria-expanded={hudOpen} aria-label={hudOpen ? 'Fewer details' : 'More details'}
+            onClick={() => setHudOpen((o) => !o)}>{hudOpen ? '−' : '+'}</button>
         </div>
         <dl className="readouts">
           <div><dt>Tide</dt><dd>{s?.tide ?? '—'}</dd><dd className="sub">{s?.trend}</dd></div>
@@ -376,7 +394,7 @@ export default function Viewer(props: Source) {
         </ul>
       </header>
 
-      <div className="panels">
+      <div className={`panels${chromeHidden ? ' hidden' : ''}`}>
         <details className="settings" open={simOpen} onToggle={(e) => setSimOpen(e.currentTarget.open)}>
           <summary>What if…</summary>
           <div className="settings-body">
@@ -474,7 +492,7 @@ export default function Viewer(props: Source) {
         </details>
       </div>
 
-      <section className="timeline" aria-label="Time">
+      <section className={`timeline${chartOpen ? '' : ' folded'}${chromeHidden ? ' hidden' : ''}`} aria-label="Time">
         <div className="timebar">
           <div className="when"><span id="when">{s?.when ?? '—'}</span><span className="rel">{s?.rel}</span></div>
           <div className="buttons">
@@ -483,6 +501,10 @@ export default function Viewer(props: Source) {
             <select aria-label="Playback speed" defaultValue={3600} onChange={(e) => engine()?.setSpeed(Number(e.target.value))}>
               {SPEEDS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select>
+            <button type="button" className="chart-toggle" aria-expanded={chartOpen}
+              onClick={() => { setChartOpen((o) => !o); requestAnimationFrame(() => window.dispatchEvent(new Event('resize'))); }}>
+              {chartOpen ? 'Hide chart' : 'Chart'}
+            </button>
           </div>
         </div>
         <canvas id="chart" ref={chartRef} tabIndex={0} aria-label="Tide curve; drag or use arrow keys to move through time" />

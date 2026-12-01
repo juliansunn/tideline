@@ -7,7 +7,9 @@
 // inland from that waterline, up to level + runup.
 
 export const WATER = 255;
-export const SWASH = 255;
+/** Mask G for swash: the runup multiplier of the wave that reached the cell,
+ *  as round(255 * fac / FAC_MAX) (1 -> 142). The shaders decode it. */
+export const swashCode = (fac: number) => Math.max(1, Math.round((255 * fac) / FAC_MAX));
 export const INTERTIDAL = 96; // mask value: must match the shaders' 0.2..0.6 band
 export const MAX_SWASH_M = 90; // runup travels at most this far inland from the waterline
 
@@ -16,7 +18,8 @@ export type FloodScratch = { queue?: Int32Array; dist?: Uint16Array };
 /** Runup multiplier per place, on a coarse grid covering the same area
  *  (e.g. the wave grid): exposed shore > 1, sheltered < 1. */
 export type RunupField = { fac: Float32Array; width: number; height: number };
-const FAC_MIN = 0.4, FAC_MAX = 1.8, FAC_BUCKETS = 16;
+export const FAC_MIN = 0.4, FAC_MAX = 1.8;
+const FAC_BUCKETS = 16;
 
 /** Cells on the grid edge that are clearly sea (below `seaBelow` m MLLW). */
 export function findOceanSeeds(elev: Float32Array, width: number, height: number, seaBelow = -0.5): Int32Array {
@@ -77,10 +80,11 @@ export function flood(
   // Local mode: a cell also caps at its own place's runup, so swash from an
   // exposed stretch doesn't run sideways along the beach into a sheltered one.
   let capAt: ((j: number) => number) | null = null;
+  let code = swashCode(1);
   const visitSwash = (j: number, d: number, top: number) => {
     if (mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0 || elev[j] >= top) return;
     if (capAt && elev[j] >= capAt(j)) return;
-    mask[j * 2 + 1] = SWASH;
+    mask[j * 2 + 1] = code;
     dist[j] = d;
     queue[tail++] = j;
     swash++;
@@ -123,7 +127,9 @@ export function flood(
     }
     for (let bk = FAC_BUCKETS - 1; bk >= 0; bk--) {
       if (!buckets[bk].length) continue;
-      const top = level + runup * (FAC_MIN + ((FAC_MAX - FAC_MIN) * bk) / (FAC_BUCKETS - 1));
+      const f = FAC_MIN + ((FAC_MAX - FAC_MIN) * bk) / (FAC_BUCKETS - 1);
+      const top = level + runup * f;
+      code = swashCode(f);
       head = 0;
       tail = 0;
       for (const i of buckets[bk]) { queue[tail++] = i; dist[i] = 0; }
@@ -165,7 +171,7 @@ export function flood(
       for (const j of neighbours) {
         if (j < 0 || mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0) continue;
         if (elev[j] >= top) continue;
-        mask[j * 2 + 1] = SWASH;
+        mask[j * 2 + 1] = code;
         dist[j] = d;
         queue[tail++] = j;
         swash++;

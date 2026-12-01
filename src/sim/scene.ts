@@ -216,6 +216,8 @@ export class Scene {
       uWaveP0: { value: this.prevTex[0] },
       uWaveP1: { value: this.prevTex[1] },
       uWaveP2: { value: this.prevTex[2] },
+      uWaveOff: { value: [new THREE.Vector2(), new THREE.Vector2(), new THREE.Vector2()] },
+      uWavePOff: { value: [new THREE.Vector2(), new THREE.Vector2(), new THREE.Vector2()] },
       uFade: { value: 1 },
       uWaveSize: { value: new THREE.Vector2(ww, wh) },
       uSwell: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
@@ -224,6 +226,7 @@ export class Scene {
       uWaveExag: { value: this.waveExag },
       uChop: { value: 0.1 },
       uGridAngle: { value: 0.01 },
+      uGridAspect: { value: 1 },
       uPixelAngle: { value: 0.001 },
       uBase: { value: 0 },
       uSunColor: { value: new THREE.Vector3(1, 1, 1) },
@@ -323,33 +326,35 @@ export class Scene {
 
   /** Upload new refraction fields (see waves.ts) for all three slots, cross-fading from the last ones. */
   setWaveFields(fields: Array<Float32Array | null>, instant = false) {
-    // Whatever is on screen right now becomes "previous".
-    const showing = this.fade >= 0.5 ? this.waveTex : this.prevTex;
-    const spare = showing === this.waveTex ? this.prevTex : this.waveTex;
-    fields.forEach((f, i) => {
-      if (!f) return;
-      (spare[i].image.data as Float32Array).set(f);
-      spare[i].needsUpdate = true;
-    });
-    // Slots with no new field keep their old data in both.
-    fields.forEach((f, i) => {
-      if (f) return;
-      (spare[i].image.data as Float32Array).set(showing[i].image.data as Float32Array);
-      spare[i].needsUpdate = true;
-    });
-    this.waveTex = spare;
-    this.prevTex = showing;
+    // Each slot has two textures: the one on screen now becomes "previous"
+    // and the other takes the new field. Slots without a new field upload
+    // nothing and show the same texture as both (a no-op cross-fade).
     const u = this.uniforms;
-    [u.uWave0, u.uWave1, u.uWave2].forEach((x, i) => (x.value = this.waveTex[i]));
-    [u.uWaveP0, u.uWaveP1, u.uWaveP2].forEach((x, i) => (x.value = this.prevTex[i]));
-    this.fade = 0;
-    if (instant) {
-      // A world shift: no cross-fade from the old (now misplaced) fields.
-      this.prevTex.forEach((t, i) => {
-        (t.image.data as Float32Array).set(this.waveTex[i].image.data as Float32Array);
-        t.needsUpdate = true;
-      });
-      this.fade = 1;
+    const cur = [u.uWave0, u.uWave1, u.uWave2];
+    const prev = [u.uWaveP0, u.uWaveP1, u.uWaveP2];
+    fields.forEach((f, i) => {
+      const showing = (this.fade >= 0.5 ? cur[i].value : prev[i].value) as THREE.DataTexture;
+      if (!f) {
+        cur[i].value = prev[i].value = showing;
+        return;
+      }
+      const spare = showing === this.waveTex[i] ? this.prevTex[i] : this.waveTex[i];
+      (spare.image.data as Float32Array).set(f);
+      spare.needsUpdate = true;
+      spare.userData.off = [0, 0];
+      cur[i].value = spare;
+      // A world shift: no cross-fade from the old (now misplaced) field.
+      prev[i].value = instant ? spare : showing;
+    });
+    this.fade = instant ? 1 : 0;
+  }
+
+  /** The explore window moved by (du, dv) of the region: keep showing the
+   *  current fields in place (a texture offset, no upload) until new bakes land. */
+  shiftWaves(du: number, dv: number) {
+    for (const t of [...this.waveTex, ...this.prevTex]) {
+      const o = (t.userData.off as [number, number] | undefined) ?? [0, 0];
+      t.userData.off = [o[0] + du, o[1] + dv];
     }
   }
 
@@ -546,7 +551,14 @@ export class Scene {
     this.invViewProj.multiplyMatrices(this.view.matrixWorld, this.view.projectionMatrixInverse);
     const tanHalf = Math.tan((this.view.fov * Math.PI) / 360);
     u.uGridAngle.value = (2 * tanHalf * 1.12) / this.gridRows;
+    u.uGridAspect.value = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight);
     u.uPixelAngle.value = (2 * tanHalf) / Math.max(1, this.canvas.clientHeight);
+    const offs = [u.uWaveOff.value, u.uWavePOff.value] as THREE.Vector2[][];
+    [[u.uWave0, u.uWave1, u.uWave2], [u.uWaveP0, u.uWaveP1, u.uWaveP2]].forEach((slots, k) =>
+      slots.forEach((s, i) => {
+        const o = ((s.value as THREE.DataTexture).userData.off as [number, number] | undefined) ?? [0, 0];
+        offs[k][i].set(o[0], o[1]);
+      }));
     const sw = u.uSwell.value as THREE.Vector4[];
     const sd = u.uSwellDir.value as THREE.Vector2[];
     for (let i = 0; i < 3; i++) {

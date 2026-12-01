@@ -40,7 +40,8 @@ export function stockdon(h0: number, period: number, slope: number): Runup {
   const iribarren = slope / Math.sqrt(h0 / l0);
   if (iribarren < 0.3) return { setup: 0.016 * hl, r2: 0.043 * hl, iribarren };
   const setup = 0.35 * slope * hl;
-  const swash = Math.sqrt(hl * (0.563 * slope * slope + 0.004));
+  // S = sqrt(H0 L0 (0.563 b^2 + 0.004)); hl is already sqrt(H0 L0).
+  const swash = hl * Math.sqrt(0.563 * slope * slope + 0.004);
   return { setup: 1.1 * setup, r2: 1.1 * (setup + swash / 2), iribarren };
 }
 

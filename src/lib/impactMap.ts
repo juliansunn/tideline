@@ -4,7 +4,8 @@
 // and the /api/coast/* routes.
 
 import type * as GeoJSON from 'geojson';
-import { parseCoast, readSurf, SURF_STOPS, TIDEPOOL_STOPS, type CoastFile, type CoastPoint, type SurfData } from '../data/impact';
+import { h0FromBreaking, parseCoast, readSurf, SURF_STOPS, TIDEPOOL_STOPS, type CoastFile, type CoastPoint, type SurfData } from '../data/impact';
+import { stockdon } from '../sim/physics';
 import type { Turn } from './tidePredict';
 import type { CoastAlert } from '../data/coastAlerts';
 import { sunPosition } from '../sim/sky';
@@ -49,13 +50,16 @@ export function tideStationPoints(t: CoastTides): GeoJSON.FeatureCollection {
 const stops = (s: Array<[number, string]>) => s.flatMap(([v, c]) => [v, c]);
 /** feature-state v: surf feet (-1 no data). */
 export const surfColor = ['case', ['<', ['coalesce', ['feature-state', 'v'], -1], 0], '#24303b', ['interpolate', ['linear'], ['feature-state', 'v'], ...stops(SURF_STOPS)]];
-/** feature-state a: alert rank 1-4, else dim surf. */
+/** Wave runup scale (ft above the tide) for the storm view. */
+export const RUNUP_STOPS: Array<[number, string]> = [[0, '#2a3946'], [4, '#2f5d73'], [8, '#4c9bb0'], [12, '#9fd6df'], [18, '#f2fbfc']];
+/** feature-state a: alert rank 1-4; otherwise r: local wave runup (ft). */
 export const stormColor = ['case',
   ['>=', ['coalesce', ['feature-state', 'a'], 0], 4], '#d63fd0',
   ['>=', ['coalesce', ['feature-state', 'a'], 0], 3], '#ef4b3f',
   ['>=', ['coalesce', ['feature-state', 'a'], 0], 2], '#f39237',
   ['>=', ['coalesce', ['feature-state', 'a'], 0], 1], '#e8c547',
-  '#33424f'];
+  ['interpolate', ['linear'], ['coalesce', ['feature-state', 'r'], 0], ...stops(RUNUP_STOPS)]];
+export const RUNUP_KEY = RUNUP_STOPS;
 export const tidepoolColor = ['interpolate', ['linear'], ['coalesce', ['feature-state', 'low'], 9], ...stops(TIDEPOOL_STOPS)];
 
 export const SURF_KEY = SURF_STOPS;
@@ -72,6 +76,27 @@ export const surfFt = (s: SurfData, step: number, i: number) => {
 export function maxSurfFt(s: SurfData, a: number, b: number, i: number) {
   let m = -1;
   for (let k = Math.max(0, a); k < Math.min(b, s.header.steps); k++) m = Math.max(m, surfFt(s, k, i));
+  return m;
+}
+
+/** Beach slope assumed for coast-wide runup (no per-beach survey): a
+ *  moderate sandy foreshore. Steeper beaches run up higher. */
+export const COAST_SLOPE = 0.06;
+
+/** Wave runup (ft above the still water, Stockdon R2%) on this stretch of
+ *  shore at a step: from its own surf height and the dominant period, so
+ *  exposed shore runs higher than sheltered. -1 for no data. */
+export function runupFt(s: SurfData, step: number, i: number) {
+  const ft = surfFt(s, step, i);
+  const period = s.period[step * s.header.nodes + s.node[i]];
+  if (ft < 0 || !period) return -1;
+  return stockdon(h0FromBreaking(ft * FT, period), period, COAST_SLOPE).r2 / FT;
+}
+
+/** Max runup over steps [a, b). */
+export function maxRunupFt(s: SurfData, a: number, b: number, i: number) {
+  let m = -1;
+  for (let k = Math.max(0, a); k < Math.min(b, s.header.steps); k++) m = Math.max(m, runupFt(s, k, i));
   return m;
 }
 

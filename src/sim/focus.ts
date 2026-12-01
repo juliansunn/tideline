@@ -96,7 +96,7 @@ export function surfFocus(grid: WaveGrid, level: number, fields: Array<Float32Ar
   const order = Array.from({ length: count }, (_, i) => i).sort((a, c) => points[c * 3 + 2] - points[a * 3 + 2]);
   const peaks: Peak[] = [];
   const dist = (i: number, u: number, v: number) => Math.hypot((points[i * 3] - u) * ex, (points[i * 3 + 1] - v) * ey);
-  for (const i of order.slice(0, 400)) {
+  for (const i of order) {
     if (peaks.length >= 6) break;
     const u = points[i * 3], v = points[i * 3 + 1], s = points[i * 3 + 2];
     if (s < 0.35) break;
