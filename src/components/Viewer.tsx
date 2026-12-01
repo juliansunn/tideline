@@ -9,7 +9,10 @@ import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
 import type { MarineHourLike } from '@/sim/waves';
 import { World } from '@/sim/world';
 import { Scene } from '@/sim/scene';
-import { Labels, flyTo } from '@/sim/labels';
+import { Labels, flyTo, tilesUrl } from '@/sim/labels';
+import { Clouds } from '@/sim/clouds';
+import { Currents } from '@/sim/currents';
+import { Detail } from '@/sim/detail';
 import SearchBox from '@/components/SearchBox';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
@@ -165,9 +168,29 @@ function flyEngine(engine: Engine | null, lat: number, lon: number, kind: string
   cancelFlight = flyTo(engine.scene, lon, lat, FRAME_M[kind] ?? 3500);
 }
 
-function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void, onPlace: (name: string) => void) {
+export type LayerKey = 'labels' | 'clouds' | 'currents' | 'detail';
+const LAYER_NAMES: Array<[LayerKey, string, string]> = [
+  ['labels', 'Names', 'Place names'],
+  ['clouds', 'Clouds', 'Live satellite clouds (GOES-West), from high up'],
+  ['currents', 'Currents', 'Surface currents from NOAA HF radar'],
+  ['detail', '3D', 'Buildings and trees, close up'],
+];
+/** The explore view's toggleable layers, while a world is attached. */
+let exploreLayers: Record<LayerKey, { enabled: boolean }> | null = null;
+
+function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void, onPlace: (name: string) => void, layerOn: Record<LayerKey, boolean>) {
   const labels = new Labels(engine.scene, engine.scene.canvas.parentElement ?? document.body, (l) => { onPlace(l.name); flyEngine(engine, l.lat, l.lon, l.kind); });
-  engine.scene.onRender = () => labels.place();
+  const clouds = new Clouds(engine.scene);
+  const currents = new Currents(engine.scene);
+  const detail = new Detail(engine.scene, tilesUrl());
+  exploreLayers = { labels, clouds, currents, detail };
+  for (const k of Object.keys(layerOn) as LayerKey[]) exploreLayers[k].enabled = layerOn[k];
+  engine.scene.onRender = () => {
+    labels.place();
+    clouds.update();
+    currents.update();
+    detail.update();
+  };
   // Grabbing the view stops a flight.
   const stopFlight = () => { cancelFlight?.(); cancelFlight = null; };
   engine.scene.canvas.addEventListener('pointerdown', stopFlight);
@@ -272,7 +295,11 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     engine.scene.canvas.removeEventListener('pointerdown', stopFlight);
     engine.scene.canvas.removeEventListener('wheel', stopFlight);
     engine.scene.onRender = null;
+    exploreLayers = null;
     labels.dispose();
+    clouds.dispose();
+    currents.dispose();
+    detail.dispose();
     world.dispose();
   };
 }
@@ -302,6 +329,14 @@ export default function Viewer(props: Source) {
   const [hudOpen, setHudOpen] = useState(true);
   const [chartOpen, setChartOpen] = useState(true);
   const [chromeHidden, setChromeHidden] = useState(false);
+  const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, currents: true, detail: true });
+  const layerOnRef = useRef(layerOn);
+  layerOnRef.current = layerOn;
+  const toggleLayer = (k: LayerKey) => setLayerOn((l) => {
+    const next = { ...l, [k]: !l[k] };
+    if (exploreLayers) exploreLayers[k].enabled = next[k];
+    return next;
+  });
   useEffect(() => setTouch(matchMedia('(pointer: coarse)').matches), []);
   const key = 'regionId' in props ? props.regionId : 'spot' in props ? `${props.spot.lat},${props.spot.lon}` : `x${props.explore.lat},${props.explore.lon}`;
 
@@ -330,7 +365,7 @@ export default function Viewer(props: Source) {
       const engine = new Engine(sceneRef.current, chartRef.current, { ...data, fineWaves }, setSnap);
       engineRef.current = engine;
       if (data.world) {
-        const detach = attachWorld(engine, data.world, setTiles, (name) => setMeta((m) => (m ? { ...m, name } : m)));
+        const detach = attachWorld(engine, data.world, setTiles, (name) => setMeta((m) => (m ? { ...m, name } : m)), layerOnRef.current);
         cleanupWorld = detach;
         setTiles(`${data.world.loadedCount()}/9 tiles`);
       }
@@ -390,6 +425,11 @@ export default function Viewer(props: Source) {
       {'explore' in props && !chromeHidden && (
         <div className="world-top">
           <SearchBox onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); flyEngine(engineRef.current, p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />
+          <div className="layer-chips" role="group" aria-label="Layers">
+            {LAYER_NAMES.map(([k, label, title]) => (
+              <button key={k} type="button" aria-pressed={layerOn[k]} title={title} onClick={() => toggleLayer(k)}>{label}</button>
+            ))}
+          </div>
         </div>
       )}
 

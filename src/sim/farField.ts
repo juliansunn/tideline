@@ -185,8 +185,9 @@ const MAX_CACHE = 400;
 export class FarField {
   readonly group = new THREE.Group();
   private rings: Ring[] = [];
-  private origin = new THREE.Vector4();
-  private scale = new THREE.Vector2(1, 1);
+  /** Local frame: lon, lat of the origin and its x, z; metres per degree of lon, lat. */
+  readonly origin = new THREE.Vector4();
+  readonly scale = new THREE.Vector2(1, 1);
   private window: [number, number, number, number] = NONE;
   private cache = new Map<string, Promise<CachedTile>>();
   private disposed = false;
@@ -359,8 +360,12 @@ export class FarField {
       const size = r.n * T;
       const fx = ((tileX(lon, 0) - r.merc[0]) / (r.merc[2] - r.merc[0])) * size - 0.5;
       const fy = ((tileY(lat, 0) - r.merc[1]) / (r.merc[3] - r.merc[1])) * size - 0.5;
-      const x = Math.max(0, Math.min(size - 1, Math.round(fx))), y = Math.max(0, Math.min(size - 1, Math.round(fy)));
-      return Math.max(0, r.elev[y * size + x]);
+      // Bilinear, like the ring's own vertices.
+      const cx = Math.max(0, Math.min(size - 1, fx)), cy = Math.max(0, Math.min(size - 1, fy));
+      const x0 = Math.floor(cx), y0 = Math.floor(cy), x1 = Math.min(size - 1, x0 + 1), y1 = Math.min(size - 1, y0 + 1);
+      const tx = cx - x0, ty = cy - y0, e = r.elev;
+      const h = (e[y0 * size + x0] * (1 - tx) + e[y0 * size + x1] * tx) * (1 - ty) + (e[y1 * size + x0] * (1 - tx) + e[y1 * size + x1] * tx) * ty;
+      return Math.max(0, h);
     }
     return null;
   }

@@ -347,6 +347,12 @@ button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-
 .world-layers b { font: 700 15px var(--font-display); text-transform: uppercase; letter-spacing: 0.03em; }
 .world-card .go { color: var(--sea); font-weight: 600; text-decoration: none; margin-top: 4px; }
 .world-top { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); width: min(420px, calc(100vw - 24px)); z-index: 4; }
+.layer-chips { display: flex; gap: 6px; justify-content: center; margin-top: 6px; }
+.layer-chips button {
+  font: 600 12px var(--font-body, inherit); padding: 3px 10px; border-radius: 999px; cursor: pointer; color: var(--ink);
+  background: var(--panel); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--line); opacity: 0.6;
+}
+.layer-chips button[aria-pressed='true'] { opacity: 1; border-color: var(--sea); }
 .world-layers .world-brand { all: unset; cursor: pointer; font: 700 15px var(--font-display); text-transform: uppercase; letter-spacing: 0.03em; color: var(--ink); }
 .world-layers.closed > :not(.world-brand) { display: none; }
 .world-layers .fine-link { font-size: 12px; color: var(--sea); text-decoration: none; font-weight: 600; margin-top: 2px; }

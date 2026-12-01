@@ -168,6 +168,22 @@ export class Scene {
     const [lon, lat] = this.far.lonLat(x, z);
     return this.far.heightAt(lon, lat);
   }
+  /** Extra layers (clouds, currents, buildings): drawn with the scene. */
+  readonly layers = new THREE.Group();
+  /** The uniforms every shader shares (sun, sky, haze, eye, exaggeration). */
+  get shared() {
+    return this.uniforms;
+  }
+  /** Metres per CSS pixel at the camera target. */
+  metresPerPixel() {
+    return (this.camera.distance * 2 * Math.tan((this.view.fov * Math.PI) / 360)) / Math.max(1, this.canvas.clientHeight);
+  }
+  /** Whether the detailed window draws its own (loaded) ground at a local point. */
+  windowHas(x: number, z: number) {
+    const u = x / this.extent[0], v = z / this.extent[1];
+    if (u < 0 || v < 0 || u > 1 || v > 1) return false;
+    return this.tileTarget[Math.min(2, Math.floor(v * 3)) * 3 + Math.min(2, Math.floor(u * 3))] >= 1;
+  }
   /** Camera position (local metres). */
   eyePos() {
     return this.uniforms.uEye.value as THREE.Vector3;
@@ -354,7 +370,7 @@ export class Scene {
     sky.renderOrder = -1;
     water.renderOrder = 1;
     seaWall.renderOrder = 2;
-    this.scene.add(sky, terrain, earth, water, seaWall);
+    this.scene.add(sky, terrain, earth, water, seaWall, this.layers);
     const rainGeom = gridGeometry(2, 2);
     const rain = new THREE.Mesh(rainGeom, this.rainMat);
     rain.frustumCulled = false;

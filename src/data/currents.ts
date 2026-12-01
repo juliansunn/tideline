@@ -1,15 +1,18 @@
 // Surface ocean currents from the US HF-radar network (NOAA IOOS, via the
 // CoastWatch ERDDAP server): hourly, ~6 km grids out to ~150 km offshore.
-// One request per region returns the whole grid; we keep about one
-// cell at ~18 km, which is plenty for flow particles on the globe.
+// One request per region returns the whole grid: every 6 km cell on the
+// West Coast, about one per 10 km elsewhere (flow particles in explore mode).
 import { getJSON } from './net';
 
 const ERDDAP = 'https://coastwatch.pfeg.noaa.gov/erddap/griddap';
-type Region = { id: string; lat: [number, number]; lon: [number, number]; lon360: boolean; stride: number };
+type Region = { id: string; lat: [number, number]; lon: [number, number]; lon360: boolean; stride: number; fallback?: Region };
 const REGIONS: Region[] = [
-  { id: 'ucsdHfrW6', lat: [30.25, 49.99], lon: [-130.36, -115.81], lon360: false, stride: 3 },
-  // East Coast + Gulf: the 2 km grid (the 6 km one isn't always served), every 9th cell.
-  { id: 'ucsdHfrE2', lat: [21.7, 46.49], lon: [-97.88, -57.2], lon360: false, stride: 9 },
+  // West Coast: the 6 km grid, or every 3rd cell of the 2 km one while the
+  // 6 km dataset is away (ERDDAP drops datasets for a while when reloading).
+  { id: 'ucsdHfrW6', lat: [30.25, 49.99], lon: [-130.36, -115.81], lon360: false, stride: 1,
+    fallback: { id: 'ucsdHfrW2', lat: [30.25, 49.99], lon: [-130.36, -115.81], lon360: false, stride: 3 } },
+  // East Coast + Gulf: the 2 km grid (the 6 km one isn't always served), every 5th cell.
+  { id: 'ucsdHfrE2', lat: [21.7, 46.49], lon: [-97.88, -57.2], lon360: false, stride: 5 },
   { id: 'ucsdHfrP6_Lon0360', lat: [14.5, 21.99], lon: [289.5, 298.97], lon360: true, stride: 3 },
 ];
 
@@ -42,7 +45,7 @@ async function region(r: Region): Promise<CurrentGrid | null> {
 }
 
 export async function currents(): Promise<{ grids: CurrentGrid[]; errors: string[] }> {
-  const res = await Promise.allSettled(REGIONS.map(region));
+  const res = await Promise.allSettled(REGIONS.map((r) => region(r).catch((e) => (r.fallback ? region(r.fallback) : Promise.reject(e)))));
   const grids: CurrentGrid[] = [];
   const errors: string[] = [];
   res.forEach((r, i) => {

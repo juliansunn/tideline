@@ -9,7 +9,7 @@ import { PbfReader } from 'pbf';
 import type { Scene } from './scene';
 
 const OFM_FALLBACK = 'https://tiles.openfreemap.org/planet/20261122_124456_pt/{z}/{x}/{y}.pbf';
-async function tilesUrl(): Promise<string> {
+export async function tilesUrl(): Promise<string> {
   try {
     const j = (await (await fetch('https://tiles.openfreemap.org/planet')).json()) as { tiles?: string[] };
     return j.tiles?.[0] ?? OFM_FALLBACK;

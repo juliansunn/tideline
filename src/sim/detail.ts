@@ -1,0 +1,433 @@
+// Close-up detail for explore mode: buildings extruded from OpenStreetMap
+// footprints (OpenFreeMap vector tiles, z14, OSM heights where mapped) and
+// instanced trees scattered through mapped woods. They stand on whatever
+// ground the scene draws there (the detailed window where its tile is in,
+// else the horizon ring) and are rebuilt when that changes. Built per z14
+// tile around the camera target, only close to the ground.
+
+import * as THREE from 'three';
+import { VectorTile } from '@mapbox/vector-tile';
+import { PbfReader } from 'pbf';
+import { COMMON } from './shaders';
+import type { Scene } from './scene';
+
+const Z = 14;
+const MAX_TREES = 9000;
+/** Shown below DETAIL_MAX camera distance (fading over the last km). */
+export const DETAIL_MAX = 5000;
+const D = Math.PI / 180;
+
+type Pt = { x: number; y: number };
+const tileX = (lon: number) => Math.floor(((lon + 180) / 360) * 2 ** Z);
+const tileY = (lat: number) => Math.floor(((1 - Math.log(Math.tan(lat * D) + 1 / Math.cos(lat * D)) / Math.PI) / 2) * 2 ** Z);
+const lonOf = (x: number) => (x / 2 ** Z) * 360 - 180;
+const latOf = (y: number) => Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / 2 ** Z))) / D;
+const hash = (n: number) => { const s = Math.sin(n * 12.9898) * 43758.5453; return s - Math.floor(s); };
+const WALLS = ['#d9d2c5', '#cfc6b6', '#e3ddd2', '#c2b8a8', '#d6cbbb', '#bfb6ab', '#e8e2d8'].map((c) => new THREE.Color(c));
+
+function insideRing(px: number, py: number, ring: Pt[]) {
+  let c = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const a = ring[i], b = ring[j];
+    if (a.y > py !== b.y > py && px < ((b.x - a.x) * (py - a.y)) / (b.y - a.y) + a.x) c = !c;
+  }
+  return c;
+}
+const ringArea = (r: Pt[]) => { let s = 0; for (let i = 0, j = r.length - 1; i < r.length; j = i++) s += (r[j].x - r[i].x) * (r[j].y + r[i].y); return s / 2; };
+
+/** Group rings into polygons: outer rings followed by their holes (opposite winding). */
+function polygons(rings: Pt[][]) {
+  const out: Array<{ outer: Pt[]; holes: Pt[][] }> = [];
+  let sign = 0;
+  for (const r of rings) {
+    const a = ringArea(r);
+    if (a === 0) continue;
+    if (!sign) sign = Math.sign(a);
+    if (Math.sign(a) === sign) out.push({ outer: r, holes: [] });
+    else out[out.length - 1]?.holes.push(r);
+  }
+  return out;
+}
+
+// Positions are (x, height above the ground, z) in metres from the tile's
+// north-west corner; aGround is the ground there (m, before exaggeration).
+const BUILDING_VS = /* glsl */ `${COMMON}
+in vec3 position;
+in vec3 normal;
+in vec3 color;
+in vec2 facade;
+in float aGround;
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 modelMatrix;
+out vec3 vPos;
+out vec3 vN;
+out vec3 vCol;
+out vec2 vFacade;
+void main() {
+  vec4 w = modelMatrix * vec4(position.x, aGround * uExag + position.y, position.z, 1.0);
+  vec2 d = w.xz - uEye.xz;
+  w.y -= dot(d, d) / (2.0 * 6371000.0);
+  vPos = w.xyz;
+  vN = normal;
+  vCol = color;
+  vFacade = facade;
+  gl_Position = projectionMatrix * viewMatrix * w;
+}`;
+
+const LIT = /* glsl */ `
+vec3 litColor(vec3 albedo, vec3 n) {
+  float lambert = max(dot(n, uSun), 0.0);
+  vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
+  return albedo * light * 1.1;
+}
+bool doorHidden(float f) { return f < 0.999 && f <= hash(floor(gl_FragCoord.xy)) * 0.998 + 0.001; }
+`;
+
+// Walls get a window grid from the facade attribute (metres along, metres
+// up); windows catch the sky by day and some glow warm at night.
+const BUILDING_FS = /* glsl */ `${COMMON}
+in vec3 vPos;
+in vec3 vN;
+in vec3 vCol;
+in vec2 vFacade;
+uniform float uFade;
+out highp vec4 fragColor;
+${LIT}
+void main() {
+  if (doorHidden(uFade)) discard;
+  vec3 n = normalize(vN);
+  if (!gl_FrontFacing) n = -n;
+  vec3 albedo = vCol;
+  float glow = 0.0;
+  if (vFacade.x >= 0.0 && vFacade.y > 3.0) {
+    vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
+    vec2 f = fract(cell);
+    float win = step(0.18, f.x) * step(f.x, 0.82) * step(0.25, f.y) * step(f.y, 0.85);
+    float aa = clamp(1.5 - 2.0 * max(fwidth(cell.x), fwidth(cell.y)), 0.0, 1.0);
+    win = mix(0.35, win, aa);
+    float h = hash(floor(cell) + 3.7);
+    albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
+    glow = win * step(0.55, h) * uNight * 0.9;
+  }
+  vec3 col = litColor(albedo, n) + vec3(1.0, 0.78, 0.45) * glow;
+  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+}`;
+
+// Trees: a y-up model per instance. aInst = (x, ground, z, height),
+// aShape = (cos, sin of the turn, crown width factor).
+const TREE_VS = /* glsl */ `${COMMON}
+in vec3 position;
+in vec3 normal;
+in vec3 color;
+in vec4 aInst;
+in vec3 aShape;
+in vec3 aTint;
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 modelMatrix;
+out vec3 vPos;
+out vec3 vN;
+out vec3 vCol;
+void main() {
+  mat2 rot = mat2(aShape.x, aShape.y, -aShape.y, aShape.x);
+  vec3 p = position * vec3(aShape.z * aInst.w, aInst.w, aShape.z * aInst.w);
+  p.xz = rot * p.xz;
+  vec3 n = normal;
+  n.xz = rot * n.xz;
+  vec4 w = modelMatrix * vec4(aInst.x + p.x, aInst.y * uExag + p.y - 0.5, aInst.z + p.z, 1.0);
+  vec2 d = w.xz - uEye.xz;
+  w.y -= dot(d, d) / (2.0 * 6371000.0);
+  vPos = w.xyz;
+  vN = n;
+  vCol = color * aTint;
+  gl_Position = projectionMatrix * viewMatrix * w;
+}`;
+
+const TREE_FS = /* glsl */ `${COMMON}
+in vec3 vPos;
+in vec3 vN;
+in vec3 vCol;
+uniform float uFade;
+out highp vec4 fragColor;
+${LIT}
+void main() {
+  if (doorHidden(uFade)) discard;
+  vec3 col = litColor(vCol, normalize(vN));
+  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+}`;
+
+/** Trunk (brown) + crown (white, tinted per instance) as one geometry with vertex colours. */
+function mergeTree(trunk: THREE.BufferGeometry, crown: THREE.BufferGeometry) {
+  const parts = [trunk, crown].map((g) => (g.index ? g.toNonIndexed() : g));
+  const colours = [new THREE.Color(0x5a4636).multiplyScalar(0.5), new THREE.Color(1, 1, 1)];
+  const pos: number[] = [], nrm: number[] = [], col: number[] = [];
+  parts.forEach((g, i) => {
+    g.computeVertexNormals();
+    pos.push(...(g.attributes.position.array as Float32Array));
+    nrm.push(...(g.attributes.normal.array as Float32Array));
+    for (let k = 0; k < g.attributes.position.count; k++) col.push(colours[i].r, colours[i].g, colours[i].b);
+  });
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  out.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  return out;
+}
+let treeShapes: THREE.BufferGeometry[] | null = null;
+const shapes = () => (treeShapes ??= (() => {
+  const trunk = new THREE.CylinderGeometry(0.05, 0.07, 0.3, 5).translate(0, 0.15, 0);
+  return [
+    mergeTree(trunk, new THREE.ConeGeometry(0.34, 0.85, 7).translate(0, 0.62, 0)),
+    mergeTree(trunk, new THREE.IcosahedronGeometry(0.36, 0).scale(1, 0.85, 1).translate(0, 0.62, 0)),
+  ];
+})());
+
+type Tile = {
+  group: THREE.Group;
+  /** metres per degree when built (the local frame can be re-centred) */
+  scale: [number, number];
+  /** ground came from the detailed window (else the rings) */
+  onWindow: boolean;
+  fade: number;
+  used: number;
+  mats: THREE.RawShaderMaterial[];
+};
+
+export class Detail {
+  private tiles = new Map<string, Tile>();
+  private bufs = new Map<string, Promise<ArrayBuffer | null>>();
+  private pending = new Set<string>();
+  private frame = 0;
+  private last = 0;
+  enabled = true;
+
+  constructor(private scene: Scene, private url: Promise<string>) {}
+
+  private fetchTile(x: number, y: number) {
+    const k = `${x}/${y}`;
+    let p = this.bufs.get(k);
+    if (!p) {
+      p = this.url.then((u) => fetch(u.replace('{z}', String(Z)).replace('{x}', String(x)).replace('{y}', String(y))))
+        .then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+      this.bufs.set(k, p);
+      if (this.bufs.size > 40) this.bufs.delete(this.bufs.keys().next().value!);
+    }
+    return p;
+  }
+
+  private material(vs: string, fs: string, side: THREE.Side) {
+    return new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, side,
+      uniforms: { ...this.scene.shared, uFade: { value: 0 } },
+    });
+  }
+
+  private async build(x: number, y: number): Promise<Tile | null> {
+    const buf = await this.fetchTile(x, y);
+    const far = this.scene.farField;
+    if (!far) return null;
+    const lon0 = lonOf(x), lat0 = latOf(y), lon1 = lonOf(x + 1), lat1 = latOf(y + 1);
+    const sx = far.scale.x, sy = far.scale.y;
+    const group = new THREE.Group();
+    const mats: THREE.RawShaderMaterial[] = [];
+    const [cx, cz] = far.toLocal((lon0 + lon1) / 2, (lat0 + lat1) / 2);
+    if (this.scene.groundAt(cx, cz) == null) return null; // no ground there yet: try again later
+    const tile: Tile = { group, scale: [sx, sy], onWindow: this.scene.windowHas(cx, cz), fade: 0, used: this.frame, mats };
+    if (!buf) return tile;
+    const vt = new VectorTile(new PbfReader(new Uint8Array(buf)));
+    // Tile units → metres from the north-west corner, and the ground there.
+    const mx = (px: number, ext: number) => (px / ext) * (lon1 - lon0) * sx;
+    const mz = (py: number, ext: number) => {
+      const lat = latOf(y + py / ext);
+      return (lat0 - lat) * sy;
+    };
+    const ground = (px: number, py: number, ext: number) => {
+      const lon = lon0 + (px / ext) * (lon1 - lon0), lat = latOf(y + py / ext);
+      const [lx, lz] = far.toLocal(lon, lat);
+      return this.scene.groundAt(lx, lz);
+    };
+
+    // --- buildings
+    const bl = vt.layers.building;
+    if (bl) {
+      const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [];
+      const ext = bl.extent;
+      const c = new THREE.Color();
+      for (let i = 0; i < bl.length; i++) {
+        const f = bl.feature(i);
+        if (f.type !== 3 || f.properties.hide_3d) continue;
+        const rings = f.loadGeometry() as Pt[][];
+        const first = rings[0]?.[0];
+        if (!first || first.x < 0 || first.y < 0 || first.x >= ext || first.y >= ext) continue; // the neighbouring tile owns it
+        const top = Number(f.properties.render_height ?? 6);
+        const minH = Number(f.properties.render_min_height ?? 0);
+        for (const poly of polygons(rings)) {
+          const ring = poly.outer;
+          let base = Infinity;
+          for (const p of ring) base = Math.min(base, ground(p.x, p.y, ext) ?? Infinity);
+          if (!Number.isFinite(base) || base < 0.3) continue; // no ground yet, or in the sea
+          const wall = typeof f.properties.colour === 'string' && f.properties.colour.startsWith('#') ? c.set(f.properties.colour) : c.copy(WALLS[Math.floor(hash(i) * WALLS.length)]);
+          const roof = wall.clone().multiplyScalar(0.78);
+          const y0 = minH ? minH : -4, y1 = Math.max(top, minH + 2);
+          let along = 0;
+          for (let k = 0; k < ring.length - 1; k++) {
+            const ax = mx(ring[k].x, ext), az = mz(ring[k].y, ext), bx = mx(ring[k + 1].x, ext), bz = mz(ring[k + 1].y, ext);
+            pos.push(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y0, az, bx, y1, bz, ax, y1, az);
+            const len = Math.hypot(bx - ax, bz - az);
+            fac.push(along, y0, along + len, y0, along + len, y1, along, y0, along + len, y1, along, y1);
+            along += len;
+            const shade = 0.85 + 0.15 * hash(i * 7 + k);
+            for (let v = 0; v < 6; v++) { col.push(wall.r * shade, wall.g * shade, wall.b * shade); gnd.push(base); }
+          }
+          const contour = ring.map((p) => new THREE.Vector2(p.x, p.y));
+          const holes = poly.holes.map((h) => h.map((p) => new THREE.Vector2(p.x, p.y)));
+          const all = [...contour, ...holes.flat()];
+          for (const t of THREE.ShapeUtils.triangulateShape(contour, holes))
+            for (const idx of t) {
+              pos.push(mx(all[idx].x, ext), y1, mz(all[idx].y, ext));
+              col.push(roof.r, roof.g, roof.b);
+              fac.push(-1, -1);
+              gnd.push(base);
+            }
+        }
+      }
+      if (pos.length) {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+        g.setAttribute('facade', new THREE.Float32BufferAttribute(fac, 2));
+        g.setAttribute('aGround', new THREE.Float32BufferAttribute(gnd, 1));
+        g.computeVertexNormals();
+        const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide);
+        mats.push(m);
+        const mesh = new THREE.Mesh(g, m);
+        mesh.frustumCulled = false;
+        group.add(mesh);
+      }
+    }
+
+    // --- trees in mapped woods
+    const lc = vt.layers.landcover;
+    if (lc) {
+      const spots: number[] = [];
+      const ext = lc.extent;
+      const m2PerUnit = ((lon1 - lon0) * sx / ext) * ((lat0 - lat1) * sy / ext);
+      for (let i = 0; i < lc.length && spots.length < MAX_TREES * 3; i++) {
+        const f = lc.feature(i);
+        if (f.type !== 3 || f.properties.class !== 'wood') continue;
+        for (const poly of polygons(f.loadGeometry() as Pt[][])) {
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const p of poly.outer) { minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y); }
+          minX = Math.max(0, minX); minY = Math.max(0, minY); maxX = Math.min(ext, maxX); maxY = Math.min(ext, maxY);
+          if (maxX <= minX || maxY <= minY) continue;
+          const area = Math.abs(ringArea(poly.outer)) * m2PerUnit;
+          const n = Math.min(MAX_TREES, Math.round(area / 160));
+          for (let k = 0; k < n * 2 && spots.length < MAX_TREES * 3; k++) {
+            const px = minX + hash(i * 131 + k * 7.1) * (maxX - minX), py = minY + hash(i * 71 + k * 3.3 + 0.5) * (maxY - minY);
+            if (!insideRing(px, py, poly.outer) || poly.holes.some((h) => insideRing(px, py, h))) continue;
+            const gz = ground(px, py, ext);
+            if (gz == null || gz < 0.5) continue;
+            spots.push(mx(px, ext), gz, mz(py, ext));
+          }
+        }
+      }
+      const count = spots.length / 3;
+      if (count) {
+        const kinds = Array.from({ length: count }, (_, k) => (hash(k * 2.3 + x) < 0.55 ? 0 : 1));
+        shapes().forEach((shape, s) => {
+          const idx = kinds.flatMap((v, k) => (v === s ? [k] : []));
+          if (!idx.length) return;
+          const inst = new Float32Array(idx.length * 4), shp = new Float32Array(idx.length * 3), tint = new Float32Array(idx.length * 3);
+          const t = new THREE.Color();
+          idx.forEach((k, j) => {
+            const h = (9 + hash(k * 1.7) * 16) * (s === 1 ? 0.75 : 1);
+            inst.set([spots[k * 3], spots[k * 3 + 1], spots[k * 3 + 2], h], j * 4);
+            const a = hash(k) * Math.PI * 2;
+            shp.set([Math.cos(a), Math.sin(a), 0.8 + 0.4 * hash(k * 3.1)], j * 3);
+            t.setHSL(0.25 + 0.08 * hash(k * 9.7), 0.28 + 0.18 * hash(k * 2.9), 0.08 + 0.08 * hash(k * 4.1));
+            tint.set([t.r, t.g, t.b], j * 3);
+          });
+          const g = new THREE.InstancedBufferGeometry();
+          for (const a of ['position', 'normal', 'color']) g.setAttribute(a, (shape.getAttribute(a) as THREE.BufferAttribute).clone());
+          g.setAttribute('aInst', new THREE.InstancedBufferAttribute(inst, 4));
+          g.setAttribute('aShape', new THREE.InstancedBufferAttribute(shp, 3));
+          g.setAttribute('aTint', new THREE.InstancedBufferAttribute(tint, 3));
+          g.instanceCount = idx.length;
+          const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide);
+          mats.push(m);
+          const mesh = new THREE.Mesh(g, m);
+          mesh.frustumCulled = false;
+          group.add(mesh);
+        });
+      }
+    }
+    return tile;
+  }
+
+  private drop(k: string) {
+    const t = this.tiles.get(k);
+    if (!t) return;
+    this.scene.layers.remove(t.group);
+    t.group.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
+    for (const m of t.mats) m.dispose();
+    this.tiles.delete(k);
+  }
+
+  update() {
+    const s = this.scene, far = s.farField;
+    if (!far) return;
+    this.frame++;
+    const now = performance.now() / 1000;
+    const dt = this.last ? Math.min(0.1, now - this.last) : 0;
+    this.last = now;
+    const d = s.camera.distance;
+    const show = this.enabled ? 1 - THREE.MathUtils.smoothstep(d, DETAIL_MAX - 1000, DETAIL_MAX) : 0;
+    const want = new Set<string>();
+    if (show > 0) {
+      const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
+      const cx = tileX(lon), cy = tileY(lat);
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) want.add(`${cx + dx}/${cy + dy}`);
+    }
+    for (const [k, t] of this.tiles) {
+      const on = want.has(k);
+      t.group.visible = on;
+      if (!on) continue;
+      t.used = this.frame;
+      const [x, y] = k.split('/').map(Number);
+      const lon0 = lonOf(x), lat0 = latOf(y);
+      const [px, pz] = far.toLocal(lon0, lat0);
+      t.group.position.set(px, 0, pz);
+      t.group.scale.set(far.scale.x / t.scale[0], 1, far.scale.y / t.scale[1]);
+      t.fade = Math.min(1, t.fade + dt / 0.6);
+      for (const m of t.mats) m.uniforms.uFade.value = t.fade * show;
+      // The ground under it changed (the window's tile came in or moved away): rebuild.
+      if (this.frame % 20 === 0 && !this.pending.has(k)) {
+        const [cx, cz] = far.toLocal((lon0 + lonOf(x + 1)) / 2, (lat0 + latOf(y + 1)) / 2);
+        if (s.windowHas(cx, cz) !== t.onWindow) this.load(k, true);
+      }
+    }
+    for (const k of want) if (!this.tiles.has(k)) this.load(k, false);
+    if (this.tiles.size > 18) {
+      const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - 18);
+      for (const [k] of old) if (!want.has(k)) this.drop(k);
+    }
+  }
+
+  private load(k: string, replace: boolean) {
+    if (this.pending.has(k) || this.pending.size >= 2) return;
+    this.pending.add(k);
+    const [x, y] = k.split('/').map(Number);
+    this.build(x, y).then((t) => {
+      if (!t) return;
+      const old = this.tiles.get(k);
+      if (old) { t.fade = replace ? 1 : old.fade; this.drop(k); }
+      this.tiles.set(k, t);
+      this.scene.layers.add(t.group);
+    }).catch((e) => console.warn('detail tile failed', k, e)).finally(() => this.pending.delete(k));
+  }
+
+  dispose() {
+    for (const k of [...this.tiles.keys()]) this.drop(k);
+  }
+}
