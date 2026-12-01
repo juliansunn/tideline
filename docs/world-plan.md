@@ -20,6 +20,24 @@ weather data; local runup; and a 2D national map.
 | F | Wave realism step 3: per-frame GPU sim | Decision point; needs a renderer port | 2-3 wk |
 | G | More data layers | An ongoing catalogue, one layer at a time | per layer |
 
+## Architecture (decided 2026-12-01)
+- Engine: Three.js + 3d-tiles-renderer (NASA-AMMOS, Apache-2.0). It streams
+  tiled terrain and imagery on a WGS84 globe with seamless LOD from orbit to
+  street level, and has globe controls, vector-tile labels, overlays, and
+  optional Cesium ion / Google 3D Tiles plugins. Because it's plain Three.js,
+  our water, wave, sky and flood shaders can move into it.
+- Why not CesiumJS: it's also free and open source (gods-eye-view uses it),
+  but it has its own renderer, so our water and waves would need a rewrite
+  or a second canvas. Its free hosted data (Cesium ion Community) is
+  non-commercial only, with quotas.
+- Google Photorealistic 3D Tiles: paid per use beyond a small free
+  allowance, with strict terms. Kept as an optional plugin, not the base.
+- Free data in the prototype (`/world`, local and preview only):
+  - terrain: AWS Terrain Tiles (Terrarium);
+  - imagery: NASA GIBS Blue Marble from far away, USGS orthoimagery up close;
+  - lighting: the real sun position for the current moment;
+  - sea surface: wrapped onto the ellipsoid.
+
 ## A. Horizon and endless terrain
 Problem: the world ends at the 3×3 window, so looking down a coast you see
 haze instead of mountains.
