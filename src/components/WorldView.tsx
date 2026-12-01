@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { sunPosition, toWorld } from '@/sim/sky';
+import { createLabels, currentTilesUrl, type Place } from '@/world/labels';
 import { TilesRenderer, GlobeControls } from '3d-tiles-renderer/three';
 import * as Plugins from '3d-tiles-renderer/plugins';
 import { ImageOverlayPlugin, XYZTilesOverlay, TilesFadePlugin, UpdateOnChangePlugin } from '3d-tiles-renderer/plugins';
@@ -112,7 +113,9 @@ const DEG = Math.PI / 180;
 
 export default function WorldView() {
   const host = useRef<HTMLDivElement>(null);
+  const labelHost = useRef<HTMLDivElement>(null);
   const [info, setInfo] = useState('');
+  const [picked, setPicked] = useState<Place | null>(null);
 
   useEffect(() => {
     const el = host.current!;
@@ -140,6 +143,13 @@ export default function WorldView() {
         new XYZTilesOverlay({ url: USGS_IMAGERY, levels: 17 }),
       ],
     }));
+    let labels: ReturnType<typeof createLabels> | null = null;
+    let disposed = false;
+    currentTilesUrl().then((url) => {
+      if (disposed) return;
+      labels = createLabels(url, labelHost.current!, camera, setPicked);
+      tiles.registerPlugin(labels.plugin);
+    });
     tiles.registerPlugin(new TilesFadePlugin());
     tiles.registerPlugin(new UpdateOnChangePlugin());
     tiles.group.rotation.x = -Math.PI / 2; // ECEF z-up -> three y-up
@@ -212,6 +222,7 @@ export default function WorldView() {
       renderer.setClearColor(new THREE.Color(0x0b1218).lerp(skyColor, 1 - space));
       tiles.update();
       renderer.render(scene, camera);
+      labels?.driver.place(camera, tiles.group.matrixWorld, el.clientWidth, el.clientHeight);
       if (t - last > 250) {
         last = t;
         const alt = carto.height;
@@ -232,6 +243,7 @@ export default function WorldView() {
     (window as unknown as { __world: unknown }).__world = { tiles, camera, controls, renderer, scene, lookAtPlace, THREE };
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
       controls.dispose();
@@ -243,9 +255,19 @@ export default function WorldView() {
 
   return (
     <>
-      <div ref={host} style={{ position: 'fixed', inset: 0 }} />
+      <div ref={host} style={{ position: 'fixed', inset: 0 }} onClick={() => setPicked(null)} />
+      <div ref={labelHost} className="world-labels" />
+      {picked && (
+        <div className="world-card" role="dialog" aria-label={picked.name}>
+          <button type="button" className="close" aria-label="Close" onClick={() => setPicked(null)}>×</button>
+          <b>{picked.name}</b>
+          <span className="kind">{picked.kind.replace(/_/g, ' ')}</span>
+          {Number(picked.props.ele_ft) > 0 && <span>Elevation {Number(picked.props.ele_ft).toLocaleString()} ft</span>}
+          <span className="fine">{Math.abs(picked.lat / DEG).toFixed(4)}°{picked.lat >= 0 ? 'N' : 'S'}, {Math.abs(picked.lon / DEG).toFixed(4)}°{picked.lon >= 0 ? 'E' : 'W'} · OpenStreetMap</span>
+        </div>
+      )}
       <div className="world-info" style={{ position: 'fixed', left: 12, bottom: 12, padding: '6px 10px', font: '12px var(--font-mono)', background: 'var(--panel)', borderRadius: 6, color: 'var(--ink-2)' }}>
-        {info} · Terrain: AWS Terrain Tiles · Imagery: NASA GIBS, USGS
+        {info} · Terrain: AWS Terrain Tiles · Imagery: NASA GIBS, USGS · Labels: © OpenStreetMap, OpenFreeMap
       </div>
     </>
   );
