@@ -1,0 +1,145 @@
+# Tideline as an explorable world: plan (draft, 2026-12-01)
+
+Goal: a semi-realistic, explorable US-wide world with live data. Coasts are
+still the main focus, but you can now fly inland, see the mountains behind
+a beach, and ask "what is that?" about anything you see. Free public data
+only. Plan only; nothing in this doc is built yet.
+
+What we have today: a 3×3 tile window of terrain (NOAA DEM + NAIP imagery)
+that streams as you move; refraction-baked waves (WebGPU); tide, swell and
+weather data; local runup; and a 2D national map.
+
+## Recommended order
+| # | Phase | Why first / depends on | Size |
+|---|---|---|---|
+| A | Horizon and endless terrain (LOD) | Everything else builds on it (flight, land detail, labels) | 1-2 wk |
+| B | Labels + hover/click identify, free-flight camera | A cheap win: makes the world readable | ~1 wk |
+| C | Land detail: buildings, trees, ground textures | Needs A's tiles; the biggest visual gain | 2-3 wk |
+| D | Ocean currents layer | Independent; uses the same particle system as wind | ~1 wk |
+| E | Vessels (plane first, then boat) | Needs A (speed) and B (identify) | 1-2 wk |
+| F | Wave realism step 3: per-frame GPU sim | Decision point; needs a renderer port | 2-3 wk |
+| G | More data layers | An ongoing catalogue, one layer at a time | per layer |
+
+## A. Horizon and endless terrain
+Problem: the world ends at the 3×3 window, so looking down a coast you see
+haze instead of mountains.
+- Keep today's high-res window as the near field. Add far-field rings of
+  coarser tiles out to the horizon (a quadtree or clipmap: each ring at half
+  the resolution of the one inside it).
+- Terrain: AWS Terrain Tiles (Terrarium PNG, global, free, no key) for the
+  far field; today's NOAA/3DEP DEM for the near field. Imagery: NAIP for
+  the near rings, a coarser mosaic further out (check the licence).
+- Earth curvature, atmospheric scattering and a distant-sea plane that
+  blends into the sky. Distant water uses shading only (no waves).
+- Streaming: a priority queue by screen-space error, a cache in IndexedDB,
+  and terrain decoding in workers (the same pattern as the wave worker).
+- Done when: from Santa Cruz looking southeast you see the Santa Lucia
+  range and the far side of Monterey Bay; flying at 300 km/h never shows
+  holes; 60 fps on the M5 and 30+ fps on a phone.
+- Risk: seams between rings (fix with skirts and geomorphing); memory on
+  phones (cap the ring count by tier).
+
+## B. Labels, identify, fly camera
+- Place data: USGS GNIS (public domain: summits, capes, beaches, bays,
+  towns), plus OSM for points of interest and town names. Pre-bake per tile
+  into a small binary index, served from our CDN like the coast catalogue.
+- Hover or tap: ray-march to the terrain (already exists), then find the
+  nearest named feature or building footprint. A card shows the name,
+  elevation, distance and live data where we have it (tide, surf,
+  weather).
+- Labels: decluttered by priority and distance (peaks and cities far away,
+  beaches and streets up close), drawn as screen-space DOM or SDF text.
+- Fly camera: free 6-DOF flight with keyboard, gamepad and touch sticks.
+  Vessels (E) are presets of this camera with physics added.
+
+## C. Land detail
+- Buildings: Overture Maps or Microsoft US Building Footprints (ODbL),
+  extruded by OSM/Overture height (or a default from the footprint area).
+  Only within ~3 km; instanced and merged per tile; roofs coloured from
+  NAIP. Lit by the same sun, with night window glow replacing today's
+  streetlight hack.
+- Trees: land cover from NLCD (30 m) or ESA WorldCover (10 m), plus canopy
+  height (the Meta/WRI 1 m global map on AWS open data; check the licence).
+  Instanced impostor trees, density from cover, height from canopy. Fade to
+  a textured canopy beyond ~1.5 km.
+- Ground: detail textures by land-cover class (rock, sand, grass, scrub,
+  urban), blended under NAIP so close-ups aren't blurry pixels.
+- Risk: draw calls and memory (needs GPU instancing and an LOD per tile);
+  coverage gaps in footprint heights.
+
+## D. Ocean currents
+Would it help? Yes, for three reasons: (1) people can see why water moves
+(rip-prone spots, tidal races in harbour mouths, the California Current);
+(2) currents change the waves (an opposing current steepens them and they
+break earlier; good for the breaker realism goal); (3) it's a live-data
+layer few tools show in 3D.
+- Data (free):
+  - Open-Meteo marine API: ocean current velocity and direction. We already
+    use Open-Meteo, so this is the easiest start, but it's coarse.
+  - IOOS HF radar: hourly surface currents at 1-6 km along most of the US
+    coast. The best near-shore source.
+  - NOAA operational forecast systems (SFBOFS, CBOFS, WCOFS and others):
+    harbour-scale forecast currents.
+  - Tidal currents: NOAA current-prediction harmonics, baked offline like
+    the tide harmonics (no bulk CO-OPS calls).
+- Display: flow particles and streaklines on the water surface (a GPU
+  particle pass that reuses the wind animation), plus arrows in the probe.
+- Physics follow-up: Doppler-shifted dispersion and wave-current refraction
+  in the bake (the GPU eikonal can take a current term), and rip
+  indicators where the current points offshore through the surf zone.
+
+## E. Vessels
+Start with a plane, then add a boat. Later options: a drone, a surfboard
+(rides the baked swell) and a kayak.
+- Plane: arcade flight model (lift, drag, bank-to-turn), terrain collision,
+  chase and cockpit cameras. It needs A's far field to feel endless.
+- Boat: samples the wave surface on the CPU (a JS port of the shader's wave
+  sum, reading the baked fields), so it pitches and rolls on the real swell.
+  Wake and spray are drawn in the water shader.
+- Interaction: hover and click work the same as in B while you move. "Go
+  here" autopilot to a chosen spot.
+- Models: simple low-poly glTF that we author ourselves (no third-party
+  game assets).
+- Reference: gods-eye-view (Cesium + Google 3D Tiles) does cockpit rides of
+  live flights. We use it only as a UX reference; we keep our own renderer
+  so water, waves and lighting stay ours, and we avoid the 3D Tiles API costs
+  and licence terms.
+
+## F. Waves step 3: per-frame GPU simulation
+Breaking today: depth limit plus Miche steepness, wind-adjusted, on top of
+refraction (shipped 2026-12-01). Still missing:
+- Wave set-up, rip currents and longshore flow, and real refraction of each
+  wave group. These need a time-stepping solver (Boussinesq or shallow
+  water on a ~5 m grid near shore) running every frame on the GPU.
+- That means moving the renderer to three's WebGPURenderer (porting ~750
+  lines of GLSL to TSL) or sharing a WebGPU device with WebGL. Decide after A
+  and C, since both touch the same shaders.
+
+## G. Data layers (beyond traffic and flights)
+Each one is a toggle with its own legend; the catalogue lives on the 2D map
+and in the 3D view:
+- Ocean: sea surface temperature (NOAA CoastWatch, Open-Meteo), currents
+  (D), buoys (have), rip-current risk (NWS surf zone forecast), water
+  quality and beach advisories (EPA BEACON and state feeds; patchy),
+  marine protected areas (NOAA MPA inventory), kelp canopy (where open data
+  exists).
+- Weather: radar (NOAA MRMS), lightning, wind particles, fog, air quality
+  (Open-Meteo air quality), wildfire hotspots (NASA FIRMS).
+- Land: river gauges (USGS Water Services), snow (SNOTEL), trails (OSM),
+  parks (PAD-US), coastal erosion and sea-level-rise scenarios (USGS, NOAA).
+- Sky: stars, planets and the ISS pass (our astro code already does the sun
+  and moon).
+
+## Phone notes
+Shipped 2026-12-01: folded HUD details, a chart toggle, side-by-side panels
+and a hide-UI button. Next: a bottom-sheet layout for the probe, a
+thumb-reachable fly control for E, and the far-field ring count capped by
+tier.
+
+## Decisions needed from you
+1. Renderer: our own Three.js LOD (recommended: free, keeps our water)
+   or Cesium with Google photoreal tiles (instant cities, but per-use cost
+   and licence limits).
+2. Which vessel comes first after the plane: boat, drone or surfboard?
+3. The first 3 data layers to add after currents.
+4. Phone targets for flight: full experience, or a lighter mode?
