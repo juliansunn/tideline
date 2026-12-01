@@ -136,10 +136,14 @@ and a hide-UI button. Next: a bottom-sheet layout for the probe, a
 thumb-reachable fly control for E, and the far-field ring count capped by
 tier.
 
-## Decisions needed from you
-1. Renderer: our own Three.js LOD (recommended: free, keeps our water)
-   or Cesium with Google photoreal tiles (instant cities, but per-use cost
-   and licence limits).
-2. Which vessel comes first after the plane: boat, drone or surfboard?
-3. The first 3 data layers to add after currents.
-4. Phone targets for flight: full experience, or a lighter mode?
+## Decisions (2026-12-01)
+1. Renderer: our own Three.js engine. Goal: no "click a coast" step. Open
+   on a 3D view of the whole US and zoom anywhere continuously, from the
+   continent down to a beach. The 2D map becomes the zoomed-out level of
+   the same world (phase A grows to cover the continent-scale levels).
+2. Vessels: helicopter (hover, fits the coast), hot air balloon (drifts on
+   the live wind), alien UFO (fast, arcade). They replace the plane/boat
+   order in E.
+3. Layers first: ocean currents (D), landmark labels and mapped points (B),
+   buildings, trees and ground textures (C).
+4. Phone: open.
