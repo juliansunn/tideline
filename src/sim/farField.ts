@@ -174,6 +174,8 @@ type Ring = {
   imgTex: THREE.CanvasTexture;
   box: [number, number, number, number]; // lon/lat box covered: w, s, e, n
   loaded: boolean;
+  elev: Float32Array | null; // CPU copy, for heightAt
+  merc: readonly [number, number, number, number];
   abort: AbortController | null;
 };
 
@@ -223,7 +225,7 @@ export class FarField {
       mesh.frustumCulled = false;
       mesh.visible = false;
       this.group.add(mesh);
-      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, key: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null });
+      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, key: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1] });
     }
   }
 
@@ -340,7 +342,27 @@ export class FarField {
     (u.uRingCell.value as THREE.Vector2).set(((r.box[2] - r.box[0]) * M_PER_DEG * Math.cos((midLat * Math.PI) / 180)) / size, ((r.box[3] - r.box[1]) * M_PER_DEG) / size);
     (u.uMerc.value as THREE.Vector4).set(...merc);
     u.uHasImg.value = imgs > 0 ? 1 : 0;
+    r.elev = elev;
+    r.merc = merc;
     r.loaded = true;
+  }
+
+  /** lon/lat → local metres, with the window's mapping. */
+  toLocal(lon: number, lat: number): [number, number] {
+    return [this.origin.z + (lon - this.origin.x) * this.scale.x, this.origin.w + (this.origin.y - lat) * this.scale.y];
+  }
+
+  /** Ground height (m, sea = 0) from the sharpest ring that covers the point. */
+  heightAt(lon: number, lat: number): number | null {
+    for (const r of this.rings) {
+      if (!r.elev || lon < r.box[0] || lon > r.box[2] || lat < r.box[1] || lat > r.box[3]) continue;
+      const size = r.n * T;
+      const fx = ((tileX(lon, 0) - r.merc[0]) / (r.merc[2] - r.merc[0])) * size - 0.5;
+      const fy = ((tileY(lat, 0) - r.merc[1]) / (r.merc[3] - r.merc[1])) * size - 0.5;
+      const x = Math.max(0, Math.min(size - 1, Math.round(fx))), y = Math.max(0, Math.min(size - 1, Math.round(fy)));
+      return Math.max(0, r.elev[y * size + x]);
+    }
+    return null;
   }
 
   dispose() {

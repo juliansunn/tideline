@@ -841,8 +841,14 @@ export class Engine {
     this.updateSky();
     this.requestLight(false);
     this.govern(nowMs);
-    const g = scene.elevationAtWorld(scene.camera.target[0], scene.camera.target[2]);
-    scene.camera.target[1] = Math.max(g ?? 0, this.level) * scene.exag;
+    const cam = scene.camera;
+    const g = scene.groundAt(cam.target[0], cam.target[2]);
+    cam.target[1] = Math.max(g ?? 0, this.level) * scene.exag;
+    // Keep the eye out of the hills: tilt up if it would be inside them.
+    const [ex, ey, ez] = scene.eye();
+    const under = scene.groundAt(ex, ez);
+    const floor = (Math.max(under ?? 0, this.level) * scene.exag) + 60;
+    if (ey < floor) cam.pitch = Math.min(1.45, Math.asin(Math.min(1, (floor - cam.target[1]) / cam.distance)));
 
     this.updateFlood();
     this.updateFocus(nowMs);

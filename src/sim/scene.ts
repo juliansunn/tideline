@@ -141,6 +141,37 @@ export class Scene {
   private tmpV = new THREE.Vector3();
   showFocus = true;
   private far: FarField | null = null;
+  get farField() {
+    return this.far;
+  }
+  /** Called after each frame's camera update (labels follow the camera). */
+  onRender: (() => void) | null = null;
+  private projV = new THREE.Vector3();
+  /** Local position → CSS pixels; null if behind the camera. Applies the
+   *  same curvature drop as the horizon rings. */
+  project(x: number, y: number, z: number): [number, number] | null {
+    const e = this.uniforms.uEye.value as THREE.Vector3;
+    const d2 = (x - e.x) ** 2 + (z - e.z) ** 2;
+    const v = this.projV.set(x, y - d2 / (2 * 6371000), z).project(this.view);
+    if (v.z > 1 || v.z < -1) return null;
+    return [((v.x + 1) / 2) * this.canvas.clientWidth, ((1 - v.y) / 2) * this.canvas.clientHeight];
+  }
+  /** Ground (or sea floor) height in metres at a local point: the detailed
+   *  window where its tile is in, else the horizon rings. */
+  groundAt(x: number, z: number): number | null {
+    const u = x / this.extent[0], v = z / this.extent[1];
+    if (u >= 0 && v >= 0 && u <= 1 && v <= 1) {
+      const i = Math.min(2, Math.floor(v * 3)) * 3 + Math.min(2, Math.floor(u * 3));
+      if (!this.far || this.tileTarget[i] >= 1) return this.elevationAtWorld(x, z);
+    }
+    if (!this.far) return null;
+    const [lon, lat] = this.far.lonLat(x, z);
+    return this.far.heightAt(lon, lat);
+  }
+  /** Camera position (local metres). */
+  eyePos() {
+    return this.uniforms.uEye.value as THREE.Vector3;
+  }
   /** Explore mode: the camera roams freely and can zoom out to the continent. */
   explore = false;
   /** Whether the detailed window is drawn this frame (explore mode: off when
@@ -628,6 +659,7 @@ export class Scene {
       this.far.update(tx, tz, this.camera.distance, this.nearOn);
     }
     this.placeLabels();
+    this.onRender?.();
     this.renderer.render(this.scene, this.view);
     if (sk.rain > 0.01) {
       this.renderer.autoClear = false;

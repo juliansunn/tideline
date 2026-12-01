@@ -24,7 +24,7 @@ export function attachOrbit(scene: Scene, onChange?: () => void): () => void {
       cam.target[0] = Math.min(scene.extent[0], Math.max(0, cam.target[0]));
       cam.target[2] = Math.min(scene.extent[1], Math.max(0, cam.target[2]));
     }
-    const g = scene.elevationAtWorld(cam.target[0], cam.target[2]);
+    const g = scene.groundAt(cam.target[0], cam.target[2]);
     cam.target[1] = Math.max(g ?? 0, scene.level) * scene.exag;
   }
 

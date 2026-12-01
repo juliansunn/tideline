@@ -9,6 +9,8 @@ import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
 import type { MarineHourLike } from '@/sim/waves';
 import { World } from '@/sim/world';
 import { Scene } from '@/sim/scene';
+import { Labels, flyTo } from '@/sim/labels';
+import SearchBox from '@/components/SearchBox';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 
@@ -154,7 +156,22 @@ async function loadExplore(lat: number, lon: number, name: string | undefined, p
 }
 
 /** Keeps the tile window centred on the camera and streams tiles into the engine. */
-function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void) {
+/** Camera distance to frame a picked place, by kind. */
+const FRAME_M: Record<string, number> = { country: 1_500_000, state: 600_000, city: 30000, town: 9000, village: 5000, water: 20000, peak: 7000, volcano: 9000, airport: 6000, park: 8000 };
+let cancelFlight: (() => void) | null = null;
+function flyEngine(engine: Engine | null, lat: number, lon: number, kind: string) {
+  if (!engine) return;
+  cancelFlight?.();
+  cancelFlight = flyTo(engine.scene, lon, lat, FRAME_M[kind] ?? 3500);
+}
+
+function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void, onPlace: (name: string) => void) {
+  const labels = new Labels(engine.scene, engine.scene.canvas.parentElement ?? document.body, (l) => { onPlace(l.name); flyEngine(engine, l.lat, l.lon, l.kind); });
+  engine.scene.onRender = () => labels.place();
+  // Grabbing the view stops a flight.
+  const stopFlight = () => { cancelFlight?.(); cancelFlight = null; };
+  engine.scene.canvas.addEventListener('pointerdown', stopFlight);
+  engine.scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
   if (process.env.NODE_ENV !== 'production') (window as unknown as { __world: World }).__world = world;
   let pending = { elev: false, image: false };
   let timer = 0;
@@ -251,6 +268,11 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void)
     cancelAnimationFrame(raf);
     window.removeEventListener('keydown', down);
     window.removeEventListener('keyup', up);
+    stopFlight();
+    engine.scene.canvas.removeEventListener('pointerdown', stopFlight);
+    engine.scene.canvas.removeEventListener('wheel', stopFlight);
+    engine.scene.onRender = null;
+    labels.dispose();
     world.dispose();
   };
 }
@@ -308,7 +330,7 @@ export default function Viewer(props: Source) {
       const engine = new Engine(sceneRef.current, chartRef.current, { ...data, fineWaves }, setSnap);
       engineRef.current = engine;
       if (data.world) {
-        const detach = attachWorld(engine, data.world, setTiles);
+        const detach = attachWorld(engine, data.world, setTiles, (name) => setMeta((m) => (m ? { ...m, name } : m)));
         cleanupWorld = detach;
         setTiles(`${data.world.loadedCount()}/9 tiles`);
       }
@@ -365,6 +387,11 @@ export default function Viewer(props: Source) {
   return (
     <>
       <canvas id="scene" ref={sceneRef} aria-label="3D coastline with water level and waves" />
+      {'explore' in props && !chromeHidden && (
+        <div className="world-top">
+          <SearchBox onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); flyEngine(engineRef.current, p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />
+        </div>
+      )}
 
       <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
