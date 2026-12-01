@@ -1,9 +1,6 @@
-import { notFound } from 'next/navigation';
-import WorldView from '@/components/WorldView';
+import { redirect } from 'next/navigation';
 
-// Phase A prototype: one seamless globe, from the whole US down to a beach.
-// Local and preview deploys only until it replaces the 2D map.
+// The globe moved to the home page.
 export default function Page() {
-  if (process.env.VERCEL_ENV === 'production') notFound();
-  return <WorldView />;
+  redirect('/');
 }

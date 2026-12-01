@@ -521,7 +521,7 @@ export default function Viewer(props: Source) {
 
       <div className={`overlay${s ? ' done' : ''}`}>
         <p>{error ?? progress}</p>
-        {error && <a className="back" href="/">← Back to the map</a>}
+        {error && <a className="back" href="/">← Back to the globe</a>}
       </div>
     </>
   );

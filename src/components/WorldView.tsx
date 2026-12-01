@@ -12,6 +12,8 @@ import { createClouds, createSurfCoast, fetchConditions, summarize } from '@/wor
 import { createCurrents } from '@/world/currents';
 import { createDetail, detailUniforms } from '@/world/detail';
 import { groundOrigin, patchGround } from '@/world/ground';
+import SearchBox from '@/components/SearchBox';
+import Link from 'next/link';
 
 type Spot = { lat: number; lon: number; elev: number; surf: { text: string; km: number } | null; current: [number, number] | null; lines: string[] | null; error?: string };
 type Layers = { clouds: boolean; surf: boolean; currents: boolean; labels: boolean; detail: boolean };
@@ -125,6 +127,9 @@ export default function WorldView() {
   const [picked, setPicked] = useState<Place | null>(null);
   const [spot, setSpot] = useState<Spot | null>(null);
   const [layers, setLayers] = useState<Layers>({ clouds: true, surf: true, currents: true, labels: true, detail: true });
+  const flyRef = useRef<((lat: number, lon: number, height: number) => void) | null>(null);
+  const [panelOpen, setPanelOpen] = useState(true);
+  useEffect(() => setPanelOpen(window.innerWidth > 720), []);
   const layersRef = useRef(layers);
   layersRef.current = layers;
 
@@ -148,11 +153,14 @@ export default function WorldView() {
     const tiles = new TilesRenderer();
     tiles.registerPlugin(new TerrariumMeshPlugin({ url: TERRAIN, maxZoom: 15, tileDimension: 256 }));
     const clouds = createClouds();
+    // US-only aerial imagery: fades in as you descend, so from orbit the
+    // globe is Blue Marble + live clouds without a US-shaped patch.
+    const usgs = new XYZTilesOverlay({ url: USGS_IMAGERY, levels: 17 });
     tiles.registerPlugin(new ImageOverlayPlugin({
       renderer,
       overlays: [
         new XYZTilesOverlay({ url: BLUE_MARBLE, levels: 9 }),
-        new XYZTilesOverlay({ url: USGS_IMAGERY, levels: 17 }),
+        usgs,
         ...(clouds.overlays as unknown as XYZTilesOverlay[]),
       ],
     }));
@@ -163,7 +171,6 @@ export default function WorldView() {
       if (disposed) return;
       coast = c;
       ecef.add(c.line);
-      (window as unknown as { __coast: unknown }).__coast = c;
     }).catch((e) => console.warn('surf coast unavailable', e));
     let flow: Awaited<ReturnType<typeof createCurrents>> | null = null;
     createCurrents(tiles.ellipsoid).then((f) => {
@@ -175,7 +182,6 @@ export default function WorldView() {
     currentTilesUrl().then((url) => {
       if (disposed) return;
       detail = createDetail(ecef, tiles.ellipsoid, url);
-      (window as unknown as { __detail: unknown }).__detail = detail;
       labels = createLabels(url, labelHost.current!, camera, setPicked);
       tiles.registerPlugin(labels.plugin);
     });
@@ -253,7 +259,8 @@ export default function WorldView() {
     let lookLat = 38, lookLon = -97, lastDetail = 0;
     const loop = (t: number) => {
       raf = requestAnimationFrame(loop);
-      controls.update();
+      if (flight) stepFlight(t);
+      else controls.update();
       camera.updateMatrixWorld();
       ecef.matrix.copy(tiles.group.matrixWorld);
       ecef.matrixWorldNeedsUpdate = true;
@@ -290,6 +297,7 @@ export default function WorldView() {
       renderer.setClearColor(new THREE.Color(0x0b1218).lerp(skyColor, 1 - space));
       const L = layersRef.current;
       clouds.setAltitude(h, L.clouds);
+      usgs.opacity = THREE.MathUtils.clamp((450000 - h) / 250000, 0, 1);
       coast?.setView(h, el.clientWidth, el.clientHeight, L.surf);
       const dt = Math.min(0.05, (t - lastFrame) / 1000);
       lastFrame = t;
@@ -351,6 +359,32 @@ export default function WorldView() {
       camera.up.copy(up);
       camera.lookAt(target);
     };
+    // Smooth flight: ease the eye and look-at point along the globe, rising
+    // in the middle of long trips so you see where you're going.
+    let flight: { t0: number; dur: number; from: { lat: number; lon: number; h: number }; to: { lat: number; lon: number; h: number } } | null = null;
+    const flyTo = (lat: number, lon: number, height: number) => {
+      const c = { lat: 0, lon: 0, height: 0 };
+      tiles.ellipsoid.getPositionToCartographic(camera.position.clone().applyMatrix4(new THREE.Matrix4().copy(tiles.group.matrixWorld).invert()), c);
+      const from = { lat: lookLat, lon: lookLon, h: c.height };
+      const km = Math.hypot((lat - from.lat) * 111, (lon - from.lon) * 111 * Math.cos(lat * DEG));
+      flight = { t0: performance.now(), dur: Math.min(6000, 1800 + km * 4), from, to: { lat, lon, h: height } };
+    };
+    flyRef.current = flyTo;
+    const stepFlight = (now: number) => {
+      if (!flight) return;
+      const f = Math.min(1, (now - flight.t0) / flight.dur);
+      const e = f < 0.5 ? 4 * f * f * f : 1 - Math.pow(-2 * f + 2, 3) / 2;
+      const { from, to } = flight;
+      const km = Math.hypot((to.lat - from.lat) * 111, (to.lon - from.lon) * 111);
+      const arc = Math.sin(Math.PI * e) * Math.min(1500000, km * 600);
+      const hh = Math.exp(Math.log(Math.max(from.h, 50)) * (1 - e) + Math.log(to.h) * e) + arc;
+      lookAtPlace(from.lat + (to.lat - from.lat) * e, from.lon + (to.lon - from.lon) * e, hh, hh * 1.3);
+      if (f >= 1) flight = null;
+    };
+    const at = new URLSearchParams(location.search).get('at')?.split(',').map(Number);
+    if (at && at.length >= 2 && at.every(Number.isFinite)) lookAtPlace(at[0], at[1], at[2] ?? 4000, (at[2] ?? 4000) * 1.3);
+    renderer.domElement.addEventListener('pointerdown', () => { flight = null; });
+
     (window as unknown as { __world: unknown }).__world = { tiles, camera, controls, renderer, scene, lookAtPlace, THREE };
 
     return () => {
@@ -371,14 +405,18 @@ export default function WorldView() {
     <>
       <div ref={host} style={{ position: 'fixed', inset: 0 }} />
       <div ref={labelHost} className="world-labels" />
-      <div className="world-layers" role="group" aria-label="Layers">
-        <b>Tideline · world</b>
+      <div className="world-top">
+        <SearchBox onPick={(p) => flyRef.current?.(p.lat, p.lon, p.kind === 'place' ? 6000 : 2500)} />
+      </div>
+      <div className={`world-layers${panelOpen ? '' : ' closed'}`} role="group" aria-label="Layers">
+        <button type="button" className="world-brand" aria-expanded={panelOpen} onClick={() => setPanelOpen((o) => !o)}>Tideline {panelOpen ? '−' : '+'}</button>
         {([['clouds', 'Live satellite clouds'], ['surf', 'Surf along the coast'], ['currents', 'Ocean currents (HF radar)'], ['detail', 'Buildings & trees (close up)'], ['labels', 'Place names']] as const).map(([k, label]) => (
           <label key={k} className="check">
             <input type="checkbox" checked={layers[k]} onChange={(e) => setLayers((l) => ({ ...l, [k]: e.target.checked }))} /> {label}
           </label>
         ))}
         <span className="fine">Tap anywhere for conditions right now</span>
+        <Link className="fine-link" href="/map">2D map: surf, tide pools, storms →</Link>
       </div>
       {spot && !picked && (
         <div className="world-card" role="dialog" aria-label="Conditions here">

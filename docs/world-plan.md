@@ -38,6 +38,21 @@ weather data; local runup; and a 2D national map.
   - lighting: the real sun position for the current moment;
   - sea surface: wrapped onto the ellipsoid.
 
+## Status (2026-12-01)
+Built, on the home page (preview):
+- the globe;
+- place labels with cards;
+- live GOES-West clouds;
+- surf-coloured coast;
+- tap anywhere for conditions now;
+- NOAA HF-radar currents;
+- buildings and trees from OSM;
+- ground detail;
+- search with fly-to.
+
+The 2D map moved to `/map`. Next: bring the 3D wave/tide/runup renderer into
+the globe when zoomed into a coast (today a card links to it), then vessels.
+
 ## A. Horizon and endless terrain
 Problem: the world ends at the 3×3 window, so looking down a coast you see
 haze instead of mountains.

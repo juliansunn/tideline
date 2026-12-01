@@ -12,15 +12,17 @@ import { SURF_STOPS } from '@/data/impact';
 type Overlay = { opacity: number };
 const XYZTilesOverlay = (Plugins as unknown as { XYZTilesOverlay: new (o: { url: string; levels: number; opacity?: number }) => Overlay }).XYZTilesOverlay;
 
-/** GOES-East and -West GeoColor (NASA GIBS, ~10 min cadence, ~1 h latency, 1-2 km).
- *  Shown from high up; it fades out as you descend into the detailed imagery. */
+/** GOES-West GeoColor (NASA GIBS, ~10 min cadence, ~1 h latency, 1-2 km); its
+ *  disk covers the whole US. (GOES-East tiles from GIBS came back with a
+ *  yellow cast in places, so it's left out.) Shown from high up; it fades
+ *  out as you descend into the detailed imagery. */
 export function createClouds() {
   const goes = (sat: string) => new XYZTilesOverlay({
     url: `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/GOES-${sat}_ABI_GeoColor/default/default/GoogleMapsCompatible_Level7/{z}/{y}/{x}.png`,
     levels: 8,
     opacity: 0,
   });
-  const overlays = [goes('East'), goes('West')];
+  const overlays = [goes('West')];
   return {
     overlays,
     setAltitude(h: number, on: boolean) {

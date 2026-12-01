@@ -5,7 +5,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { coordLabel, spotHref } from '@/lib/format';
 import { loadCatalog, parseCoords, searchLocal, type Place } from '@/lib/places';
 
-export default function SearchBox({ autoFocus = false }: { autoFocus?: boolean }) {
+/** onPick: handle the chosen place yourself (e.g. fly the globe there) instead of opening its page. */
+export default function SearchBox({ autoFocus = false, onPick }: { autoFocus?: boolean; onPick?: (p: Place) => void }) {
   const router = useRouter();
   const listId = useId();
   const [q, setQ] = useState('');
@@ -61,6 +62,7 @@ export default function SearchBox({ autoFocus = false }: { autoFocus?: boolean }
   const go = (p: Place) => {
     setOpen(false);
     setQ('');
+    if (onPick) return onPick(p);
     router.push(spotHref(p.lat, p.lon, p.kind === 'place' && p.detail !== 'Coordinates' ? p.name : undefined));
   };
 
