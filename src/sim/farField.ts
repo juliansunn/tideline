@@ -87,6 +87,7 @@ uniform sampler2D uRingImg;
 uniform ivec2 uRingSize;
 uniform vec2 uRingCell;  // metres per elevation texel (x, z)
 uniform vec4 uHole;      // lon/lat box drawn by the ring inside: w, s, e, n
+uniform float uHoleIsWin; // the hole is the detailed window: only cut where its tile is in
 uniform float uLevel;
 uniform float uHasImg;
 out highp vec4 fragColor;
@@ -97,7 +98,12 @@ vec3 ramp(float e) {
   return mix(vec3(0.40, 0.46, 0.32), vec3(0.52, 0.48, 0.40), clamp((e - 50.0) / 900.0, 0.0, 1.0));
 }
 void main() {
-  if (vLonLat.x > uHole.x && vLonLat.x < uHole.z && vLonLat.y > uHole.y && vLonLat.y < uHole.w) discard;
+  if (vLonLat.x > uHole.x && vLonLat.x < uHole.z && vLonLat.y > uHole.y && vLonLat.y < uHole.w) {
+    if (uHoleIsWin < 0.5) discard;
+    vec2 wuv = vec2((vLonLat.x - uHole.x) / (uHole.z - uHole.x), (uHole.w - vLonLat.y) / (uHole.w - uHole.y));
+    ivec2 t = clamp(ivec2(floor(wuv * 3.0)), ivec2(0), ivec2(2));
+    if (uTileFade[t.y * 3 + t.x] >= 0.999) discard;
+  }
   vec3 view = uEye - vPos;
   float dist = length(view);
   vec3 V = view / dist;
@@ -205,6 +211,7 @@ export class FarField {
           uOrigin: { value: this.origin },
           uScale: { value: this.scale },
           uHole: { value: new THREE.Vector4(0, 0, 0, 0) },
+          uHoleIsWin: { value: 0 },
           uHasImg: { value: 0 },
         },
       });
@@ -248,9 +255,12 @@ export class FarField {
     // Holes are a little smaller than what fills them: the overlap hides
     // cracks where the two meshes' edges don't share vertices.
     let inner = nearOn ? this.window : NONE;
+    let isWin = nearOn;
     for (const r of this.rings) {
       (r.mat.uniforms.uHole.value as THREE.Vector4).set(...inner);
+      r.mat.uniforms.uHoleIsWin.value = isWin ? 1 : 0;
       if (r.mesh.visible) {
+        isWin = false;
         const [w, s, e, n] = r.box;
         const mx = (e - w) * 0.004, my = (n - s) * 0.004;
         inner = [w + mx, s + my, e - mx, n - my];

@@ -135,6 +135,7 @@ export class Engine {
   private reachTimer = 0;
   private worker: Worker | null = null;
   private bakeId = 0;
+  private freshFields = false;
   private bakePending = false;
   private bakedKey = '';
   private lightId = 0;
@@ -308,6 +309,7 @@ export class Engine {
     t[2] += dj * tileM[1];
     this.info.region.bbox = bbox;
     this.scene.setGeo(bbox);
+    if (Math.abs(di) > 1 || Math.abs(dj) > 1) this.freshFields = true;
     const { width: gw, height: gh } = this.waveGrid;
     const gx = Math.round((di * gw) / 3), gy = Math.round((-dj * gh) / 3);
     // Wave fields: a texture offset until the next bake (no copy, no upload).
@@ -532,7 +534,9 @@ export class Engine {
   }
 
   private requestBake() {
-    if (this.bakePending) return;
+    // Not while too high up for waves, nor while the window is still loading
+    // (each tile would trigger another bake and another cross-fade).
+    if (this.bakePending || this.scene.waveFade <= 0 || !this.scene.tilesComplete) return;
     const key = this.bakeKey();
     if (key === this.bakedKey) return;
     this.bakedKey = key;
@@ -550,7 +554,9 @@ export class Engine {
   }
 
   private gotFields(fields: Array<Float32Array | null>) {
-    this.scene.setWaveFields(fields);
+    // After a jump the old fields belong to another place: no cross-fade.
+    this.scene.setWaveFields(fields, this.freshFields);
+    this.freshFields = false;
     fields.forEach((f, i) => f && (this.fields[i] = f));
     this.focusKey = '';
   }
@@ -559,6 +565,7 @@ export class Engine {
   private updateFocus(nowMs: number) {
     // Needed for the peaks and for the local runup (swash layer).
     if (!this.scene.showFocus && !this.scene.showSwash) return;
+    if (this.scene.waveFade <= 0) return;
     if (this.focusPending || nowMs - this.lastFocus < (this.worker ? 500 : 1500)) return;
     const sw = this.scene.swells;
     const key = [Math.round(this.level * 5), ...sw.map((s) => (s ? Math.round(Math.log(s.h) * 10) : '-'))].join('|');

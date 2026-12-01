@@ -34,6 +34,7 @@ uniform float uFogFar;
 uniform float uTime;
 uniform vec3 uFogColor;
 uniform float uEdgeFade; // explore mode: haze over the last metres of the loaded world
+uniform float uTileFade[9]; // explore mode: per window tile (row-major from the north-west), dissolves in once loaded
 float elevAt(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
 float elevSmooth(vec2 uv) {
   vec2 f = clamp(uv, 0.0, 1.0) * vec2(uSize - 1);
@@ -43,6 +44,12 @@ float elevSmooth(vec2 uv) {
              mix(elevAt(i + ivec2(0, 1)), elevAt(i + ivec2(1, 1)), t.x), t.y);
 }
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// Screen-door dissolve: true where this pixel of a tile isn't shown yet.
+bool tileHidden(vec2 uv, vec2 frag) {
+  ivec2 t = clamp(ivec2(floor(uv * 3.0)), ivec2(0), ivec2(2));
+  float f = uTileFade[t.y * 3 + t.x];
+  return f < 0.999 && f <= hash(floor(frag)) * 0.998 + 0.001;
+}
 float vnoise(vec2 p) {
   vec2 i = floor(p), f = fract(p);
   vec2 u = f * f * (3.0 - 2.0 * f);
@@ -456,6 +463,7 @@ vec3 ramp(float e) {
 }
 
 void main() {
+  if (tileHidden(vUV, gl_FragCoord.xy)) discard;
   float e = elevSmooth(vUV);
   vec2 cell = uExtent / vec2(uSize - 1);
   vec2 g = vUV * vec2(uSize - 1);
@@ -595,6 +603,7 @@ out highp vec4 fragColor;
 
 void main() {
   if (any(lessThan(vUV, vec2(0.0))) || any(greaterThan(vUV, vec2(1.0)))) discard;
+  if (tileHidden(vUV, gl_FragCoord.xy)) discard;
   float wet = texture(uMask, vUV).r;
   if (wet < 0.6) discard;
   vec2 xz = vUV * uExtent;

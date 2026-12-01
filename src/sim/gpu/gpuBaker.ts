@@ -5,6 +5,7 @@
 import { travelVector, wavenumber, type WaveGrid } from '../waves';
 import { BAKE_WGSL } from './bakeShader';
 
+const SLICE = 12; // sweeps per submission (see sliced)
 const RELAX_M = 500;
 // WebGPU flag values (the globals aren't in TypeScript's DOM lib here).
 const STAGE_COMPUTE = 4;
@@ -105,14 +106,16 @@ export class GpuBaker {
   }
 
   /** n sweeps from a fresh start (all tiles due), the last 8 recording into save[slot] whether anything still changed. */
-  private relaxBlind(enc: GPUCommandEncoder, e: 'eikonal' | 'transport', n: number, slot: number) {
-    const B = this.bufs!;
-    enc.clearBuffer(B.ctl);
-    enc.clearBuffer(B.tiles);
-    this.sweeps(enc, e, n - 8);
-    enc.clearBuffer(B.ctl, 0, 4);
-    this.sweeps(enc, e, 8);
-    enc.copyBufferToBuffer(B.ctl, 0, B.save, slot * 4, 4);
+  /** n relaxation sweeps, a few per submission, yielding the GPU between. */
+  private async sliced(e: 'eikonal' | 'transport', n: number) {
+    const q = this.device.queue;
+    for (let done = 0; done < n; done += SLICE) {
+      const enc = this.device.createCommandEncoder();
+      this.sweeps(enc, e, Math.min(SLICE, n - done));
+      q.submit([enc.finish()]);
+      await q.onSubmittedWorkDone();
+      await new Promise((r) => setTimeout(r, 4));
+    }
   }
 
   /** Repeat a tiled relaxation until a batch changes nothing. Returns sweeps used. */
@@ -206,12 +209,29 @@ export class GpuBaker {
       this.run(enc, 'pack');
       enc.copyBufferToBuffer(B.out, 0, B.read, 0, n * 16);
     };
+    // Submitted in slices with a short pause between them: one long
+    // submission holds the GPU for a few hundred ms and the page's own
+    // frames (same GPU) stall meanwhile. Same work, same result.
     let enc = this.device.createCommandEncoder();
     enc.clearBuffer(B.save);
     this.run(enc, 'slow');
-    this.relaxBlind(enc, 'eikonal', budget, 0);
+    enc.clearBuffer(B.ctl);
+    enc.clearBuffer(B.tiles);
+    q.submit([enc.finish()]);
+    await this.sliced('eikonal', budget - 8);
+    enc = this.device.createCommandEncoder();
+    enc.clearBuffer(B.ctl, 0, 4);
+    this.sweeps(enc, 'eikonal', 8);
+    enc.copyBufferToBuffer(B.ctl, 0, B.save, 0, 4);
     for (const e of mid) this.run(enc, e);
-    this.relaxBlind(enc, 'transport', budget, 1);
+    enc.clearBuffer(B.ctl);
+    enc.clearBuffer(B.tiles);
+    q.submit([enc.finish()]);
+    await this.sliced('transport', budget - 8);
+    enc = this.device.createCommandEncoder();
+    enc.clearBuffer(B.ctl, 0, 4);
+    this.sweeps(enc, 'transport', 8);
+    enc.copyBufferToBuffer(B.ctl, 0, B.save, 4, 4);
     fin(enc);
     enc.copyBufferToBuffer(B.save, 0, B.ctlRead, 0, 16);
     q.submit([enc.finish()]);

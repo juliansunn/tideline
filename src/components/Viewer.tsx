@@ -155,6 +155,7 @@ async function loadExplore(lat: number, lon: number, name: string | undefined, p
 
 /** Keeps the tile window centred on the camera and streams tiles into the engine. */
 function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void) {
+  if (process.env.NODE_ENV !== 'production') (window as unknown as { __world: World }).__world = world;
   let pending = { elev: false, image: false };
   let timer = 0;
   const flush = () => {
@@ -162,8 +163,10 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void)
     if (pending.elev) engine.terrainChanged();
     if (pending.image) engine.imageryChanged();
     pending = { elev: false, image: false };
+    engine.scene.setTileReady(world.tileReady());
     onTiles(`${world.loadedCount()}/9 tiles`);
   };
+  engine.scene.setTileReady(world.tileReady(), true);
   world.onChange = (w) => {
     pending.elev ||= w.elev;
     pending.image ||= w.image;
@@ -182,6 +185,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void)
     const dj = -tiles(fz);
     if (!world.shift(di, dj)) return;
     engine.shiftWorld(di, dj, world.tileM, world.bbox());
+    engine.scene.setTileReady(world.tileReady(), true);
     engine.terrainChanged();
     engine.imageryChanged();
     onTiles(`${world.loadedCount()}/9 tiles`);

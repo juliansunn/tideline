@@ -153,6 +153,22 @@ export class Scene {
    *  draw it only below NEAR_MAX (between the two it stays where it is). */
   static readonly STREAM_MAX = 25000;
   static readonly NEAR_MAX = 45000;
+  /** Waves (displacement, breakers, bakes) only below this height above the
+   *  ground; they fade out over the last 1.5 km. */
+  static readonly WAVES_MAX = 4000;
+  /** 0..1: how much of the waves to draw at the current height. */
+  waveFade = 1;
+  /** Explore mode: every window tile is loaded (no bakes until then). */
+  get tilesComplete() {
+    return this.tileTarget.every((v) => v >= 1);
+  }
+  private tileTarget = new Array(9).fill(1);
+  /** Explore mode: which window tiles are loaded (see World.tileReady). With
+   *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
+  setTileReady(ready: number[], snap = false) {
+    this.tileTarget = ready.slice();
+    if (snap) (this.uniforms.uTileFade.value as number[]).splice(0, 9, ...ready);
+  }
 
   constructor(canvas: HTMLCanvasElement, opts: {
     elev: Float32Array; width: number; height: number; extent: [number, number];
@@ -261,6 +277,7 @@ export class Scene {
       uFogNear: { value: 5000 },
       uFogFar: { value: 32000 },
       uEdgeFade: { value: 0 },
+      uTileFade: { value: new Array(9).fill(1) },
       uWindScreen: { value: new THREE.Vector2() },
       uResolution: { value: new THREE.Vector2(1, 1) },
     };
@@ -587,12 +604,19 @@ export class Scene {
       }));
     const sw = u.uSwell.value as THREE.Vector4[];
     const sd = u.uSwellDir.value as THREE.Vector2[];
+    const agl = eye[1] - this.camera.target[1];
+    this.waveFade = 1 - THREE.MathUtils.smoothstep(agl, Scene.WAVES_MAX - 1500, Scene.WAVES_MAX);
     for (let i = 0; i < 3; i++) {
       const s = this.swells[i];
-      if (s) {
-        sw[i].set(s.h, s.period, (2 * Math.PI) / s.period, 1);
+      if (s && this.waveFade > 0) {
+        sw[i].set(s.h * this.waveFade, s.period, (2 * Math.PI) / s.period, 1);
         sd[i].set(s.dir[0], s.dir[1]);
       } else sw[i].set(0, 10, 0.6, 0);
+    }
+    const fades = u.uTileFade.value as number[];
+    for (let i = 0; i < 9; i++) {
+      const g = this.tileTarget[i];
+      fades[i] = g > fades[i] ? Math.min(g, fades[i] + dt / 0.6) : g;
     }
     if (this.far) {
       const [tx, , tz] = this.camera.target;
@@ -600,6 +624,7 @@ export class Scene {
       this.nearOn = this.camera.distance < Scene.NEAR_MAX && inside;
       for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn;
       if (this.labelBox) this.labelBox.style.display = this.nearOn ? '' : 'none';
+      // The rings draw under window tiles that aren't in yet (see FarField).
       this.far.update(tx, tz, this.camera.distance, this.nearOn);
     }
     this.placeLabels();

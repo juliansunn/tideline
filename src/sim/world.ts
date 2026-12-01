@@ -182,7 +182,7 @@ export class World {
   }
 
   private pump() {
-    while (this.inflight.size < 4 && this.queue.length && !this.disposed) {
+    while (this.inflight.size < 8 && this.queue.length && !this.disposed) {
       const id = this.queue.shift()!;
       const [i, j] = id.slice(1).split(',').map(Number);
       void this.loadTile(id[0] as 't' | 'i', i, j).then(() => this.pump());
@@ -294,6 +294,19 @@ export class World {
         this.elev[o + x] = (a * (1 - tx) + b * tx) * (1 - ty) + (c2 * (1 - tx) + d * tx) * ty + off;
       }
     }
+  }
+
+  /** Per window slot (row-major from the north-west): 1 once the tile's
+   *  full terrain and its imagery are in. Until then the scene shows the
+   *  horizon rings there instead of a placeholder. */
+  tileReady(): number[] {
+    const out: number[] = [];
+    for (let row = 0; row < 3; row++)
+      for (let col = 0; col < 3; col++) {
+        const k = key(this.ci - 1 + col, this.cj + 1 - row);
+        out.push(this.full.has(k) && this.imgs.has(k) ? 1 : 0);
+      }
+    return out;
   }
 
   /** How many of the 9 window tiles have full-resolution terrain. */
