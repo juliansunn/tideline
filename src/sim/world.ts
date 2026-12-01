@@ -5,6 +5,7 @@
 // neighbouring tile shifts the window by one tile (see Engine.shiftWorld).
 
 import { shiftGrid } from './shift';
+import { terrariumGrid } from './terrarium';
 
 export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
 const COARSE = { w: 360, h: 240 }; // the 3×3 block at 1/8 resolution
@@ -105,6 +106,12 @@ export class World {
     }
     const elev = await fetch(this.url('terrain', i, j, true)).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
     if (elev) this.coarse.set(k, new Float32Array(elev));
+    else {
+      // No NOAA coverage here (inland): coarser global heights instead.
+      const { dLon, dLat } = this.opts;
+      const g = await terrariumGrid([(i - 1) * dLon, (j - 1) * dLat, (i + 2) * dLon, (j + 2) * dLat], COARSE.w, COARSE.h, 12);
+      if (g) this.coarse.set(k, g);
+    }
   }
 
   private async bitmap(url: string): Promise<ImageBitmap | null> {
@@ -126,9 +133,17 @@ export class World {
     try {
       if (kind === 't') {
         const r = await fetch(this.url('terrain', i, j));
-        if (!r.ok) throw new Error('terrain ' + r.status);
-        (r.headers.get('x-sources') ?? '').split('; ').filter(Boolean).forEach((s) => this.sources.add(s));
-        this.full.set(k, new Float32Array(await r.arrayBuffer()));
+        if (r.ok) {
+          (r.headers.get('x-sources') ?? '').split('; ').filter(Boolean).forEach((s) => this.sources.add(s));
+          this.full.set(k, new Float32Array(await r.arrayBuffer()));
+        } else {
+          // No NOAA coverage here: global ~15 m heights instead.
+          const { dLon, dLat } = this.opts;
+          const g = await terrariumGrid([i * dLon, j * dLat, (i + 1) * dLon, (j + 1) * dLat], TILE.w, TILE.h);
+          if (!g) throw new Error('terrain ' + r.status);
+          this.sources.add('AWS Terrain Tiles');
+          this.full.set(k, g);
+        }
         this.trim(this.full);
       } else {
         this.imgs.set(k, await this.bitmap(this.url('imagery', i, j)));

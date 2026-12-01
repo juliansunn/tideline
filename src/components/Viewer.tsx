@@ -8,6 +8,7 @@ import { FT } from '@/sim/physics';
 import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
 import type { MarineHourLike } from '@/sim/waves';
 import { World } from '@/sim/world';
+import { Scene } from '@/sim/scene';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 
@@ -169,12 +170,16 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void)
     if (!timer) timer = window.setTimeout(flush, 350);
   };
   const check = window.setInterval(() => {
+    // High up the window stays put (the horizon rings carry the view); once
+    // back down it jumps to wherever the camera is now, however far.
+    if (engine.scene.camera.distance > Scene.STREAM_MAX) return;
     const t = engine.scene.camera.target;
     const ext = engine.scene.extent;
     const fx = t[0] / ext[0], fz = t[2] / ext[1];
     const m = 0.08; // hysteresis: go a little past the tile edge before shifting
-    const di = fx < 1 / 3 - m ? -1 : fx > 2 / 3 + m ? 1 : 0;
-    const dj = fz < 1 / 3 - m ? 1 : fz > 2 / 3 + m ? -1 : 0;
+    const tiles = (f: number) => (f < 1 / 3 - m || f > 2 / 3 + m ? Math.floor(f * 3) - 1 : 0);
+    const di = tiles(fx);
+    const dj = -tiles(fz);
     if (!world.shift(di, dj)) return;
     engine.shiftWorld(di, dj, world.tileM, world.bbox());
     engine.terrainChanged();
@@ -191,6 +196,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void)
   const kmBetween = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) =>
     Math.hypot((a.lat - b.lat) * 111.3, (a.lon - b.lon) * 111.3 * Math.cos((a.lat * Math.PI) / 180));
   const follow = window.setInterval(async () => {
+    if (engine.scene.camera.distance > Scene.STREAM_MAX) return; // not while flying high
     const p = geo();
     if (kmBetween(p, lastTide) > 0.3) {
       lastTide = p;
@@ -222,9 +228,6 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void)
       const v = cam.distance * 0.45 * dt * (keys.has('ShiftLeft') ? 3 : 1);
       cam.target[0] += (Math.cos(cam.yaw) * r - Math.sin(cam.yaw) * f) * v;
       cam.target[2] += (-Math.sin(cam.yaw) * r - Math.cos(cam.yaw) * f) * v;
-      const ext = engine.scene.extent;
-      cam.target[0] = Math.min(ext[0], Math.max(0, cam.target[0]));
-      cam.target[2] = Math.min(ext[1], Math.max(0, cam.target[2]));
     }
     raf = keys.size ? requestAnimationFrame(step) : 0;
   };

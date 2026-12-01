@@ -16,11 +16,14 @@ const T = 256;
 const M_PER_DEG = 111_132;
 
 // Ring zoom levels: z11 is ~60 m per pixel at mid latitudes (5×5 tiles, about
-// ±35 km); z8 is ~490 m (5×5 tiles, about ±300 km).
+// ±35 km); z8 is ~490 m (5×5 tiles, about ±300 km);
+// z5 is ~4 km (7×7 tiles: the continent, for zoomed-out views).
 const RINGS = [
-  { z: 11, n: 5, grid: 512 },
-  { z: 8, n: 5, grid: 384 },
+  { z: 11, n: 5, grid: 512, maxD: 150_000 }, // its sharper imagery shows as a square from higher up
+  { z: 8, n: 5, grid: 384, maxD: Infinity },
+  { z: 5, n: 7, grid: 384, maxD: Infinity },
 ];
+const NONE: [number, number, number, number] = [0, 0, 0, 0];
 
 const tileX = (lon: number, z: number) => ((lon + 180) / 360) * 2 ** z;
 const tileY = (lat: number, z: number) => {
@@ -52,6 +55,7 @@ uniform sampler2D uRingElev;
 uniform ivec2 uRingSize;
 uniform vec4 uMerc;    // ring box in normalised Web Mercator: x0, y0, x1, y1
 uniform vec4 uOrigin;  // lon, lat of the local origin, and its x, z (m)
+uniform vec2 uScale;   // metres per degree of lon, lat: the detailed window's own linear mapping, so the two line up
 uniform float uLevel;
 out vec2 vUV;
 out vec3 vPos;
@@ -63,7 +67,7 @@ ${SAMPLE}void main() {
   float lat = degrees(atan(sinh(3.14159265 * (1.0 - 2.0 * merc.y))));
   float e = ringElev(aUV);
   float y = e > SEA ? e : uLevel;
-  vec3 pos = vec3(uOrigin.z + (lon - uOrigin.x) * ${M_PER_DEG}.0 * cos(radians(lat)), y * uExag, uOrigin.w + (uOrigin.y - lat) * ${M_PER_DEG}.0);
+  vec3 pos = vec3(uOrigin.z + (lon - uOrigin.x) * uScale.x, y * uExag, uOrigin.w + (uOrigin.y - lat) * uScale.y);
   vec2 d = pos.xz - uEye.xz;
   pos.y -= dot(d, d) / (2.0 * 6371000.0); // the Earth's curvature
   vUV = aUV;
@@ -125,13 +129,7 @@ void main() {
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1;
   }
-  // Long-range haze: gentler than the near field's so ridges 50+ km away
-  // still read against the sky, fading into it near the horizon.
-  // Matches the near field's haze out to 12 km, then thins out.
-  float dn = max(dist - uFogNear, 0.0);
-  float tau = 1.1 * min(dn, 12000.0) / uFogFar + 0.3 * max(dn - 12000.0, 0.0) / uFogFar;
-  float f = (1.0 - exp(-tau)) * 0.9;
-  fragColor = vec4(mix(col, uFogColor, f), 1.0);
+  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
 }`;
 
 function gridGeometry(n: number) {
@@ -151,9 +149,9 @@ function gridGeometry(n: number) {
   return g;
 }
 
-async function bitmap(url: string, signal: AbortSignal): Promise<ImageBitmap | null> {
+async function bitmap(url: string): Promise<ImageBitmap | null> {
   try {
-    const r = await fetch(url, { signal });
+    const r = await fetch(url);
     if (!r.ok) return null;
     return await createImageBitmap(await r.blob());
   } catch {
@@ -162,24 +160,30 @@ async function bitmap(url: string, signal: AbortSignal): Promise<ImageBitmap | n
 }
 
 type Ring = {
-  z: number; n: number;
+  z: number; n: number; maxD: number;
   key: string;
   mesh: THREE.Mesh;
   mat: THREE.RawShaderMaterial;
   elevTex: THREE.DataTexture;
   imgTex: THREE.CanvasTexture;
   box: [number, number, number, number]; // lon/lat box covered: w, s, e, n
+  loaded: boolean;
   abort: AbortController | null;
 };
+
+type CachedTile = { elev: Float32Array | null; img: ImageBitmap | null };
+const MAX_CACHE = 400;
 
 export class FarField {
   readonly group = new THREE.Group();
   private rings: Ring[] = [];
   private origin = new THREE.Vector4();
-  private window: [number, number, number, number] = [0, 0, 0, 0];
+  private scale = new THREE.Vector2(1, 1);
+  private window: [number, number, number, number] = NONE;
+  private cache = new Map<string, Promise<CachedTile>>();
   private disposed = false;
-  /** Rings with their tiles in. */
-  ready = 0;
+  private scratch = new OffscreenCanvas(T, T);
+  private sctx = this.scratch.getContext('2d', { willReadFrequently: true })!;
 
   constructor(shared: Record<string, THREE.IUniform>, small: boolean) {
     for (const r of RINGS) {
@@ -189,9 +193,6 @@ export class FarField {
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 2;
       const imgTex = new THREE.CanvasTexture(canvas);
-      imgTex.colorSpace = THREE.NoColorSpace;
-      imgTex.minFilter = THREE.LinearMipmapLinearFilter;
-      imgTex.anisotropy = 4;
       const mat = new THREE.RawShaderMaterial({
         glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS,
         uniforms: {
@@ -202,40 +203,85 @@ export class FarField {
           uRingCell: { value: new THREE.Vector2(1000, 1000) },
           uMerc: { value: new THREE.Vector4(0, 0, 1, 1) },
           uOrigin: { value: this.origin },
+          uScale: { value: this.scale },
           uHole: { value: new THREE.Vector4(0, 0, 0, 0) },
           uHasImg: { value: 0 },
         },
       });
-      const mesh = new THREE.Mesh(gridGeometry(small ? r.grid / 2 : r.grid), mat);
+      // Outer rings sit a hair behind the ones inside them where they overlap.
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = 1 + this.rings.length;
+      mat.polygonOffsetUnits = 4 * (1 + this.rings.length);
+      const mesh = new THREE.Mesh(gridGeometry(small ? Math.round(r.grid * 0.6) : r.grid), mat);
       mesh.frustumCulled = false;
       mesh.visible = false;
       this.group.add(mesh);
-      this.rings.push({ z: r.z, n: r.n, key: '', mesh, mat, elevTex, imgTex, box: [0, 0, 0, 0], abort: null });
+      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, key: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null });
     }
   }
 
-  /** The detailed window's lon/lat box and its size in local metres. Moves the
-   *  rings' origin and reloads a ring once the window leaves its centre tile. */
+  /** The detailed window's lon/lat box and its size in local metres: the
+   *  local origin and the lon/lat → metres mapping the rings share with it. */
   setWindow(bbox: [number, number, number, number], extent: [number, number]) {
     this.window = bbox;
     const [w, s, e, n] = bbox;
     this.origin.set((w + e) / 2, (s + n) / 2, extent[0] / 2, extent[1] / 2);
-    this.rings.forEach((r, i) => {
-      const cx = Math.floor(tileX(this.origin.x, r.z)), cy = Math.floor(tileY(this.origin.y, r.z));
-      const key = `${r.z}/${cx}/${cy}`;
-      if (key !== r.key) { r.key = key; void this.load(r, cx, cy); }
-      this.updateHole(i);
-    });
+    this.scale.set(extent[0] / (e - w), extent[1] / (n - s));
   }
 
-  private updateHole(i: number) {
-    const hole = this.rings[i].mat.uniforms.uHole.value as THREE.Vector4;
-    if (i === 0) hole.set(...this.window);
-    else {
-      const inner = this.rings[i - 1];
-      // Until the inner ring is in, draw everything outside the window.
-      hole.set(...(inner.mesh.visible ? inner.box : this.window));
+  /** Local metres → lon/lat, with the window's mapping. */
+  lonLat(x: number, z: number): [number, number] {
+    return [this.origin.x + (x - this.origin.z) / this.scale.x, this.origin.y - (z - this.origin.w) / this.scale.y];
+  }
+
+  /** Per frame: centre the rings on what the camera looks at, show the ones
+   *  that matter at this distance, and cut each ring's hole to whatever draws
+   *  inside it (the next ring in, or the detailed window when it is on). */
+  update(x: number, z: number, distance: number, nearOn: boolean) {
+    const [lon, lat] = this.lonLat(x, z);
+    for (const r of this.rings) {
+      const cx = Math.floor(tileX(lon, r.z)), cy = Math.floor(tileY(Math.max(-84, Math.min(84, lat)), r.z));
+      const key = `${r.z}/${cx}/${cy}`;
+      if (key !== r.key) { r.key = key; void this.load(r, cx, cy); }
+      r.mesh.visible = r.loaded && distance < r.maxD;
     }
+    // Holes are a little smaller than what fills them: the overlap hides
+    // cracks where the two meshes' edges don't share vertices.
+    let inner = nearOn ? this.window : NONE;
+    for (const r of this.rings) {
+      (r.mat.uniforms.uHole.value as THREE.Vector4).set(...inner);
+      if (r.mesh.visible) {
+        const [w, s, e, n] = r.box;
+        const mx = (e - w) * 0.004, my = (n - s) * 0.004;
+        inner = [w + mx, s + my, e - mx, n - my];
+      }
+    }
+  }
+
+  private tile(z: number, x: number, y: number): Promise<CachedTile> {
+    const k = `${z}/${x}/${y}`;
+    let p = this.cache.get(k);
+    if (p) { this.cache.delete(k); this.cache.set(k, p); return p; } // most recently used last
+    const n = 2 ** z;
+    const xx = ((x % n) + n) % n;
+    p = Promise.all([bitmap(TERRAIN(z, xx, y)), bitmap(IMAGERY(z, xx, y))]).then(([eb, img]) => {
+      let elev: Float32Array | null = null;
+      if (eb) {
+        this.sctx.drawImage(eb, 0, 0);
+        const d = this.sctx.getImageData(0, 0, T, T).data;
+        elev = new Float32Array(T * T);
+        for (let i = 0; i < T * T; i++) elev[i] = d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768;
+        eb.close();
+      }
+      return { elev, img };
+    });
+    this.cache.set(k, p);
+    while (this.cache.size > MAX_CACHE) {
+      const old = this.cache.keys().next().value!;
+      void this.cache.get(old)!.then((t) => t.img?.close());
+      this.cache.delete(old);
+    }
+    return p;
   }
 
   private async load(r: Ring, cx: number, cy: number) {
@@ -243,39 +289,24 @@ export class FarField {
     const ac = new AbortController();
     r.abort = ac;
     const h = (r.n - 1) / 2;
-    const x0 = cx - h, y0 = cy - h;
+    const x0 = cx - h, y0 = Math.max(0, Math.min(2 ** r.z - r.n, cy - h));
+    const tiles: Array<Promise<CachedTile>> = [];
+    for (let ty = 0; ty < r.n; ty++) for (let tx = 0; tx < r.n; tx++) tiles.push(this.tile(r.z, x0 + tx, y0 + ty));
+    const got = await Promise.all(tiles);
+    if (ac.signal.aborted || this.disposed) return;
     const size = r.n * T;
-    const jobs: Array<Promise<void>> = [];
-    const elev = new Float32Array(size * size).fill(0);
+    const elev = new Float32Array(size * size);
     const can = document.createElement('canvas');
     can.width = can.height = size;
-    const ctx = can.getContext('2d', { willReadFrequently: true })!;
+    const ctx = can.getContext('2d')!;
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, size, size);
-    const scratch = new OffscreenCanvas(T, T);
-    const sctx = scratch.getContext('2d', { willReadFrequently: true })!;
     let imgs = 0;
-    for (let ty = 0; ty < r.n; ty++)
-      for (let tx = 0; tx < r.n; tx++) {
-        const X = x0 + tx, Y = y0 + ty;
-        jobs.push(bitmap(TERRAIN(r.z, X, Y), ac.signal).then((bm) => {
-          if (!bm) return;
-          sctx.drawImage(bm, 0, 0);
-          const d = sctx.getImageData(0, 0, T, T).data;
-          for (let y = 0; y < T; y++)
-            for (let x = 0; x < T; x++) {
-              const k = (y * T + x) * 4;
-              elev[(ty * T + y) * size + tx * T + x] = d[k] * 256 + d[k + 1] + d[k + 2] / 256 - 32768;
-            }
-        }));
-        jobs.push(bitmap(IMAGERY(r.z, X, Y), ac.signal).then((bm) => {
-          if (!bm) return;
-          ctx.drawImage(bm, tx * T, ty * T, T, T);
-          imgs++;
-        }));
-      }
-    await Promise.all(jobs);
-    if (ac.signal.aborted || this.disposed) return;
+    got.forEach((t, i) => {
+      const tx = i % r.n, ty = Math.floor(i / r.n);
+      if (t.elev) for (let y = 0; y < T; y++) elev.set(t.elev.subarray(y * T, y * T + T), (ty * T + y) * size + tx * T);
+      if (t.img) { ctx.drawImage(t.img, tx * T, ty * T, T, T); imgs++; }
+    });
     const Z = 2 ** r.z;
     const merc = [x0 / Z, y0 / Z, (x0 + r.n) / Z, (y0 + r.n) / Z] as const;
     const lonOf = (mx: number) => mx * 360 - 180;
@@ -288,6 +319,7 @@ export class FarField {
     r.imgTex.dispose();
     r.imgTex = new THREE.CanvasTexture(can);
     r.imgTex.colorSpace = THREE.NoColorSpace;
+    r.imgTex.flipY = false; // row 0 is the north edge, as in the elevation texture
     r.imgTex.minFilter = THREE.LinearMipmapLinearFilter;
     r.imgTex.anisotropy = 4;
     const u = r.mat.uniforms;
@@ -298,9 +330,7 @@ export class FarField {
     (u.uRingCell.value as THREE.Vector2).set(((r.box[2] - r.box[0]) * M_PER_DEG * Math.cos((midLat * Math.PI) / 180)) / size, ((r.box[3] - r.box[1]) * M_PER_DEG) / size);
     (u.uMerc.value as THREE.Vector4).set(...merc);
     u.uHasImg.value = imgs > 0 ? 1 : 0;
-    r.mesh.visible = true;
-    this.ready = this.rings.filter((x) => x.mesh.visible).length;
-    this.rings.forEach((_, i) => this.updateHole(i));
+    r.loaded = true;
   }
 
   dispose() {

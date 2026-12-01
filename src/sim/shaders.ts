@@ -150,13 +150,22 @@ vec3 skyColor(vec3 r) {
   }
   return c;
 }
-vec3 applyFog(vec3 col, vec3 pos) {
+// Haze between the eye and a point, scaled to visibility. The haze sits in
+// the lowest few km of air: the path's length is weighted by the mean haze
+// density along it, so looking down from high up stays clear while the
+// horizon still fades. Beyond 12 km of hazy path it thins (stylised: distant
+// ridges should still read against the sky).
+float hazeAt(vec3 pos) {
   float d = length(pos - uEye);
-  // Exponential haze scaled to visibility (stretched 2x so a foggy scene stays readable).
-  // Beyond 12 km it thins (as the horizon rings do), so a zoomed-out view
-  // doesn't wash the detailed window out against the rings around it.
   float dn = max(d - uFogNear, 0.0);
-  float f = (1.0 - exp(-(1.1 * min(dn, 12000.0) + 0.3 * max(dn - 12000.0, 0.0)) / uFogFar)) * 0.9;
+  const float H = 4000.0; // haze scale height (scene units)
+  float y0 = max(uEye.y, 0.0), y1 = max(pos.y, 0.0);
+  float w = abs(y1 - y0) < 1.0 ? exp(-y0 / H) : H * (exp(-y0 / H) - exp(-y1 / H)) / (y1 - y0);
+  float de = dn * w;
+  return (1.0 - exp(-(1.1 * min(de, 12000.0) + 0.3 * max(de - 12000.0, 0.0)) / uFogFar)) * 0.9;
+}
+vec3 applyFog(vec3 col, vec3 pos) {
+  float f = hazeAt(pos);
   if (uEdgeFade > 0.0) {
     float e = min(min(pos.x, uExtent.x - pos.x), min(pos.z, uExtent.y - pos.z));
     f = max(f, 1.0 - smoothstep(0.0, uEdgeFade, e));
@@ -186,6 +195,18 @@ void main() {
   vec3 c = skyColor(dir);
   // Below the horizon: deep haze, so the cut-away block floats in air.
   if (dir.y < 0.0) c = mix(uFogColor, uFogColor * 0.62, smoothstep(0.0, -0.6, dir.y));
+  // Zoomed far out: the sky above the Earth's limb turns to space, with a
+  // thin bright band of air along the horizon.
+  float space = smoothstep(30000.0, 400000.0, uEye.y);
+  if (space > 0.0) {
+    float dip = -sqrt(max(2.0 * uEye.y / 6371000.0, 0.0)); // horizon below level, radians-ish
+    float above = dir.y - dip;
+    vec3 night = vec3(0.004, 0.008, 0.02);
+    vec2 sp = vec2(atan(dir.z, dir.x), asin(clamp(dir.y, -1.0, 1.0))) * 180.0;
+    night += vec3(0.8) * step(0.997, hash(floor(sp))) * smoothstep(0.16, 0.04, length(fract(sp) - 0.5)) * 0.6;
+    vec3 limb = mix(night, uHorizon * 1.1, exp(-max(above, 0.0) * 40.0));
+    c = mix(c, limb, space);
+  }
   fragColor = vec4(c, 1.0);
 }`;
 

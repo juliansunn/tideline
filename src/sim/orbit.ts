@@ -12,7 +12,7 @@ export function attachOrbit(scene: Scene, onChange?: () => void): () => void {
   let pinch: { d: number; a: number; cx: number; cy: number } | null = null;
   const cam = scene.camera;
   const clampPitch = () => (cam.pitch = Math.min(1.45, Math.max(0.08, cam.pitch)));
-  const clampDist = () => (cam.distance = Math.min(40000, Math.max(120, cam.distance)));
+  const clampDist = () => (cam.distance = Math.min(scene.maxDistance, Math.max(120, cam.distance)));
 
   function pan(dx: number, dy: number) {
     const k = cam.distance / canvas.clientHeight;
@@ -20,8 +20,10 @@ export function attachOrbit(scene: Scene, onChange?: () => void): () => void {
     const fwd = [-Math.sin(cam.yaw), -Math.cos(cam.yaw)];
     cam.target[0] -= (right[0] * dx - fwd[0] * dy) * k;
     cam.target[2] -= (right[1] * dx - fwd[1] * dy) * k;
-    cam.target[0] = Math.min(scene.extent[0], Math.max(0, cam.target[0]));
-    cam.target[2] = Math.min(scene.extent[1], Math.max(0, cam.target[2]));
+    if (!scene.explore) {
+      cam.target[0] = Math.min(scene.extent[0], Math.max(0, cam.target[0]));
+      cam.target[2] = Math.min(scene.extent[1], Math.max(0, cam.target[2]));
+    }
     const g = scene.elevationAtWorld(cam.target[0], cam.target[2]);
     cam.target[1] = Math.max(g ?? 0, scene.level) * scene.exag;
   }

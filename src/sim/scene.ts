@@ -141,6 +141,18 @@ export class Scene {
   private tmpV = new THREE.Vector3();
   showFocus = true;
   private far: FarField | null = null;
+  /** Explore mode: the camera roams freely and can zoom out to the continent. */
+  explore = false;
+  /** Whether the detailed window is drawn this frame (explore mode: off when
+   *  far away or looking somewhere else; the horizon rings carry the view). */
+  nearOn = true;
+  get maxDistance() {
+    return this.explore ? 2_500_000 : 40000;
+  }
+  /** Explore mode: stream the detailed window only below this distance, and
+   *  draw it only below NEAR_MAX (between the two it stays where it is). */
+  static readonly STREAM_MAX = 25000;
+  static readonly NEAR_MAX = 45000;
 
   constructor(canvas: HTMLCanvasElement, opts: {
     elev: Float32Array; width: number; height: number; extent: [number, number];
@@ -373,6 +385,7 @@ export class Scene {
 
   /** Explore mode: no cut-away walls; the world's edge dissolves into haze. */
   setExplore(on: boolean) {
+    this.explore = on;
     this.meshes.earth.visible = !on;
     this.meshes.seaWall.visible = !on;
     this.uniforms.uEdgeFade.value = on ? Math.min(this.extent[0], this.extent[1]) * 0.22 : 0;
@@ -466,7 +479,7 @@ export class Scene {
   }
 
   private placeLabels() {
-    const on = this.showFocus;
+    const on = this.showFocus && this.nearOn;
     if (this.focusPts) this.focusPts.visible = on;
     const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
     for (const l of this.labels) {
@@ -580,6 +593,14 @@ export class Scene {
         sw[i].set(s.h, s.period, (2 * Math.PI) / s.period, 1);
         sd[i].set(s.dir[0], s.dir[1]);
       } else sw[i].set(0, 10, 0.6, 0);
+    }
+    if (this.far) {
+      const [tx, , tz] = this.camera.target;
+      const inside = tx >= 0 && tz >= 0 && tx <= this.extent[0] && tz <= this.extent[1];
+      this.nearOn = this.camera.distance < Scene.NEAR_MAX && inside;
+      for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn;
+      if (this.labelBox) this.labelBox.style.display = this.nearOn ? '' : 'none';
+      this.far.update(tx, tz, this.camera.distance, this.nearOn);
     }
     this.placeLabels();
     this.renderer.render(this.scene, this.view);
