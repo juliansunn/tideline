@@ -1,6 +1,5 @@
-import WorldView from '@/components/WorldView';
+import NationalMap from '@/components/NationalMap';
 
-// Home: one explorable globe, from the whole US down to a street.
 export default function Home() {
-  return <WorldView />;
+  return <NationalMap />;
 }

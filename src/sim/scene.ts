@@ -10,6 +10,7 @@ import type { LightMap } from './lighting';
 import { shiftGrid } from './shift';
 import { CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
+import { FarField } from './farField';
 
 export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
@@ -139,6 +140,7 @@ export class Scene {
   private labels: Array<{ el: HTMLDivElement; pos: THREE.Vector3; u: number; v: number }> = [];
   private tmpV = new THREE.Vector3();
   showFocus = true;
+  private far: FarField | null = null;
 
   constructor(canvas: HTMLCanvasElement, opts: {
     elev: Float32Array; width: number; height: number; extent: [number, number];
@@ -376,6 +378,17 @@ export class Scene {
     this.uniforms.uEdgeFade.value = on ? Math.min(this.extent[0], this.extent[1]) * 0.22 : 0;
   }
 
+  /** Explore mode: horizon rings around the window (lon/lat box w, s, e, n). */
+  setGeo(bbox: [number, number, number, number]) {
+    if (!this.far) {
+      this.far = new FarField(this.uniforms, Math.min(window.innerWidth, window.innerHeight) < 700);
+      this.scene.add(this.far.group);
+      // The rings carry on where the window ends: no haze wall at its edge.
+      this.uniforms.uEdgeFade.value = 0;
+    }
+    this.far.setWindow(bbox, this.extent);
+  }
+
   /** The elevation array was edited in place (explore mode streaming). */
   elevChanged() {
     let mn = Infinity;
@@ -496,7 +509,7 @@ export class Scene {
     const v = this.view;
     v.aspect = w / Math.max(1, h);
     v.near = Math.max(0.5, d / 800);
-    v.far = d * 12 + 60000;
+    v.far = d * 12 + (this.far ? 450000 : 60000);
     v.updateProjectionMatrix();
     const eye = this.eye();
     v.position.set(...eye);
@@ -643,6 +656,7 @@ export class Scene {
     this.setFocus(null, String);
     this.labelBox?.remove();
     for (const d of this.disposables) d.dispose();
+    this.far?.dispose();
     this.renderer.dispose();
   }
 }

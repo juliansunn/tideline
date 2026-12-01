@@ -215,7 +215,10 @@ export class Engine {
       distance: region.camera.distance,
     });
     if (data.imagery) scene.setImagery(data.imagery);
-    if (data.explore) scene.setExplore(true);
+    if (data.explore) {
+      scene.setExplore(true);
+      scene.setGeo(region.bbox);
+    }
 
     this.seeds = findOceanSeeds(elev, width, height);
     this.mask = new Uint8Array(width * height * 2);
@@ -304,6 +307,7 @@ export class Engine {
     t[0] -= di * tileM[0];
     t[2] += dj * tileM[1];
     this.info.region.bbox = bbox;
+    this.scene.setGeo(bbox);
     const { width: gw, height: gh } = this.waveGrid;
     const gx = Math.round((di * gw) / 3), gy = Math.round((-dj * gh) / 3);
     // Wave fields: a texture offset until the next bake (no copy, no upload).

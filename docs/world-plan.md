@@ -53,6 +53,22 @@ Built, on the home page (preview):
 The 2D map moved to `/map`. Next: bring the 3D wave/tide/runup renderer into
 the globe when zoomed into a coast (today a card links to it), then vessels.
 
+## Pivot (2026-12-01, later): option A
+The globe home page (3d-tiles-renderer) was rolled back: it lost the coast
+simulation and its terrain looked worse (~30 m Terrarium vs NOAA 3 m + NAIP).
+New direction: keep the coast engine (src/sim, explore mode) as the core and
+grow it outward. The globe is parked at `/world` (non-production).
+1. Horizon rings in the engine: Terrarium terrain + USGS imagery in two
+   rings (~60 m to ±32 km, ~500 m to ±250 km) around the 3×3 window, with
+   Earth curvature, a distant sea and long-range haze. Done when the Santa
+   Lucia range and the far side of Monterey Bay show from Santa Cruz.
+2. Zoom out continuously: the camera can rise above the window; above a
+   height the near window fades and the rings carry the view; the 2D map
+   becomes the top of the same zoom.
+3. Port the globe's layers into the engine as toggles: labels, currents,
+   buildings/trees, live clouds, search fly-to.
+4. Vessels (helicopter, balloon, UFO) on the engine's camera.
+
 ## A. Horizon and endless terrain
 Problem: the world ends at the 3×3 window, so looking down a coast you see
 haze instead of mountains.

@@ -31,7 +31,7 @@ const FIXED = {
 };
 
 const PAGES = [
-  { name: 'map', path: '/map', ready: '.map-time', canvas: '.maplibregl-canvas' },
+  { name: 'map', path: '/', ready: '.map-time', canvas: '.maplibregl-canvas' },
   { name: 'spot', path: '/at/36.9517,-122.0275', ready: '.cards, .spot-error' },
   { name: 'santa-cruz', path: '/s/santa-cruz', three: true },
   { name: 'huntington', path: '/3d/33.6553,-118.0050', three: true },

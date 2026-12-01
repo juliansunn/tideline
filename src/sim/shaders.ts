@@ -4,7 +4,7 @@
 // World space: x east (m), y up (m, vertically exaggerated), z south (m).
 // Grid row 0 is the north edge, so z = v * extentY.
 
-const COMMON = /* glsl */ `
+export const COMMON = /* glsl */ `
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -153,7 +153,10 @@ vec3 skyColor(vec3 r) {
 vec3 applyFog(vec3 col, vec3 pos) {
   float d = length(pos - uEye);
   // Exponential haze scaled to visibility (stretched 2x so a foggy scene stays readable).
-  float f = (1.0 - exp(-2.2 * max(d - uFogNear, 0.0) / (uFogFar * 2.0))) * 0.9;
+  // Beyond 12 km it thins (as the horizon rings do), so a zoomed-out view
+  // doesn't wash the detailed window out against the rings around it.
+  float dn = max(d - uFogNear, 0.0);
+  float f = (1.0 - exp(-(1.1 * min(dn, 12000.0) + 0.3 * max(dn - 12000.0, 0.0)) / uFogFar)) * 0.9;
   if (uEdgeFade > 0.0) {
     float e = min(min(pos.x, uExtent.x - pos.x), min(pos.z, uExtent.y - pos.z));
     f = max(f, 1.0 - smoothstep(0.0, uEdgeFade, e));
@@ -595,6 +598,10 @@ void main() {
   float foot = dist * uPixelAngle / max(abs(V.y), 0.04);
   float detailFade = 1.0 - smoothstep(0.6, 2.5, foot);
   n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * detailFade);
+  // From far away a pixel averages many wave facets, which flattens the
+  // mean normal; without this the exaggerated swell reflects too much sky
+  // and the sea reads pale next to the horizon rings.
+  n = normalize(mix(n, vec3(0.0, 1.0, 0.0), smoothstep(6.0, 40.0, foot)));
   // Raindrop rings.
   if (uRain > 0.02 && detailFade > 0.0) {
     vec2 rc = xz / 1.6;

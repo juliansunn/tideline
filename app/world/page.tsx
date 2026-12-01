@@ -1,6 +1,8 @@
-import { redirect } from 'next/navigation';
+import { notFound } from 'next/navigation';
+import WorldView from '@/components/WorldView';
 
-// The globe moved to the home page.
+// Globe prototype (parked): kept for reference, not shipped to production.
 export default function Page() {
-  redirect('/');
+  if (process.env.VERCEL_ENV === 'production') notFound();
+  return <WorldView />;
 }
