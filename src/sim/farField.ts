@@ -10,6 +10,7 @@
 import * as THREE from 'three';
 import { COMMON } from './shaders';
 import { gridMeshHeight } from './meshHeight';
+import { stats } from './stats';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const IMAGERY = (z: number, x: number, y: number) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
@@ -170,6 +171,7 @@ async function bitmap(url: string): Promise<ImageBitmap | null> {
 type Ring = {
   z: number; n: number; maxD: number;
   grid: number; // mesh vertices per side
+  loadedKey: string;
   key: string;
   mesh: THREE.Mesh;
   mat: THREE.RawShaderMaterial;
@@ -196,6 +198,11 @@ export class FarField {
   private disposed = false;
   private scratch = new OffscreenCanvas(T, T);
   private sctx = this.scratch.getContext('2d', { willReadFrequently: true })!;
+
+  /** Rings that matter at this distance still loading their current tiles. */
+  busy(distance: number) {
+    return this.rings.filter((r) => distance < r.maxD && r.loadedKey !== r.key).length;
+  }
 
   constructor(shared: Record<string, THREE.IUniform>, small: boolean) {
     for (const r of RINGS) {
@@ -230,7 +237,7 @@ export class FarField {
       mesh.frustumCulled = false;
       mesh.visible = false;
       this.group.add(mesh);
-      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1] });
+      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', loadedKey: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1] });
     }
   }
 
@@ -349,7 +356,9 @@ export class FarField {
     u.uHasImg.value = imgs > 0 ? 1 : 0;
     r.elev = elev;
     r.merc = merc;
+    if (r.mesh.visible) stats.note('ring' + r.z);
     r.loaded = true;
+    r.loadedKey = `${r.z}/${cx}/${cy}`;
   }
 
   /** lon/lat → local metres, with the window's mapping. */

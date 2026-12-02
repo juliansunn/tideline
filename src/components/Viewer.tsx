@@ -16,6 +16,7 @@ import { Detail } from '@/sim/detail';
 import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
 import { exploreHref, lastSpotCookie } from '@/lib/lastSpot';
+import { stats } from '@/sim/stats';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 
@@ -457,7 +458,7 @@ export default function Viewer(props: Source) {
         cleanupWorld = detach;
         setTiles(`${data.world.loadedCount()}/9 tiles`);
       }
-      if (process.env.NODE_ENV !== 'production') (window as unknown as { __tideline: Engine }).__tideline = engine;
+      if (process.env.NODE_ENV !== 'production') Object.assign(window, { __tideline: engine, __tlStats: stats });
       // Swell partitions over time (Open-Meteo) for the scene's centre. Optional.
       const [w, s, e, n] = region.bbox;
       getJSON<{ marine: { hourly: MarineHourLike[] } | null; weather: { hourly: Parameters<Engine['setWeather']>[0] } | null }>(`/api/conditions?lat=${((s + n) / 2).toFixed(4)}&lon=${((w + e) / 2).toFixed(4)}`)

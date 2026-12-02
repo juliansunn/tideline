@@ -15,6 +15,7 @@ import { COMMON } from './shaders';
 import { isExtraBuilding, overtureHeight, overtureTile } from './overture';
 import { CANOPY_PX, canopySpots, fetchCanopy } from './canopy';
 import type { Scene } from './scene';
+import { stats } from './stats';
 
 const Z = 14;
 const MAX_TREES = 12000;
@@ -200,6 +201,8 @@ type Tile = {
   /** what drew the ground at a few points when built (see groundSig) */
   sig: string;
   trees: boolean;
+  /** ground (m, before exaggeration) at a 3×3 grid when built: how far a rebuild moves things */
+  probe: number[];
   fade: number;
   used: number;
   mats: THREE.RawShaderMaterial[];
@@ -215,7 +218,10 @@ export class Detail {
   private last = 0;
   enabled = true;
 
-  constructor(private scene: Scene, private url: Promise<string>) {}
+  private missing = 0;
+  constructor(private scene: Scene, private url: Promise<string>) {
+    stats.busy.detail = () => (this.enabled ? this.pending.size + this.missing : 0);
+  }
 
   private fetchTile(x: number, y: number) {
     const k = `${x}/${y}`;
@@ -273,7 +279,12 @@ export class Detail {
     const mats: THREE.RawShaderMaterial[] = [];
     const sig = this.groundSig(x, y);
     if (sig.includes('-')) return null; // no ground there yet: try again later
-    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, fade: 0, used: this.frame, mats };
+    const probe: number[] = [];
+    for (const fy of [0.1, 0.5, 0.9]) for (const fx of [0.1, 0.5, 0.9]) {
+      const [lx, lz] = far.toLocal(lonOf(x + fx), latOf(y + fy));
+      probe.push(this.scene.groundAt(lx, lz) ?? 0);
+    }
+    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, used: this.frame, mats };
     const vt = buf ? new VectorTile(new PbfReader(new Uint8Array(buf))) : null;
     const ov = extraBuf ? new VectorTile(new PbfReader(new Uint8Array(extraBuf))) : null;
     if (!vt && !ov) return tile;
@@ -493,7 +504,9 @@ export class Detail {
     // New tiles first (nearest first), then rebuilds: trees now wanted, or a
     // different mesh drawing the ground (the window's tile came in or moved,
     // a sharper ring loaded).
-    for (const [k, trees] of want) if (!this.tiles.has(k)) this.load(k, false, trees);
+    let missing = 0;
+    for (const [k, trees] of want) if (!this.tiles.has(k)) { missing++; this.load(k, false, trees); }
+    this.missing = missing;
     if (this.frame % 15 === 0)
       for (const [k, trees] of want) {
         const t = this.tiles.get(k);
@@ -514,7 +527,11 @@ export class Detail {
     this.build(x, y, trees).then((t) => {
       if (!t) return;
       const old = this.tiles.get(k);
-      if (old) { t.fade = replace ? 1 : old.fade; this.drop(k); }
+      if (old) {
+        t.fade = replace ? 1 : old.fade;
+        if (old.group.visible) stats.note('detail-rebuild', Math.max(...t.probe.map((h, i) => Math.abs(h - old.probe[i]))) * this.scene.exag);
+        this.drop(k);
+      } else stats.note('detail-new');
       this.tiles.set(k, t);
       this.scene.layers.add(t.group);
     }).catch((e) => console.warn('detail tile failed', k, e)).finally(() => this.pending.delete(k));

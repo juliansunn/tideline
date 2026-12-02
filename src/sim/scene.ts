@@ -8,6 +8,7 @@ import {
 } from './shaders';
 import type { LightMap } from './lighting';
 import { shiftGrid } from './shift';
+import { stats } from './stats';
 import { CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
 import { FarField } from './farField';
@@ -237,6 +238,7 @@ export class Scene {
   /** Explore mode: which window tiles are loaded (see World.tileReady). With
    *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
   setTileReady(ready: number[], snap = false) {
+    if (!snap) ready.forEach((v, i) => { if (v >= 1 && this.tileTarget[i] < 1 && this.nearOn) stats.note('window-tile'); });
     this.tileTarget = ready.slice();
     if (snap) (this.uniforms.uTileFade.value as number[]).splice(0, 9, ...ready);
   }
@@ -256,6 +258,8 @@ export class Scene {
     for (let i = 0; i < elev.length; i++) mn = Math.min(mn, elev[i]);
     this.minElev = mn;
     this.camera = { target: [extent[0] / 2, 0, extent[1] / 2], yaw: 0, pitch: 0.55, distance: 4000 };
+    stats.busy.window = () => (this.nearOn ? this.tileTarget.filter((v) => v < 1).length : 0);
+    stats.busy.rings = () => this.far?.busy(this.viewRange) ?? 0;
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
