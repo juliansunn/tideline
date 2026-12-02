@@ -807,6 +807,31 @@ export class Engine {
     });
   }
 
+  private camGround: number | null = null;
+  private camFloor: number | null = null;
+
+  /** Keep the orbit target on the ground and the eye above it, smoothly:
+   *  the target height follows the ground averaged over a patch that grows
+   *  with the camera distance (from high up, bumps don't move the view), and
+   *  eases there instead of snapping. The eye's floor rises quickly and
+   *  sinks slowly, so crossing a ridge doesn't make the view bob. */
+  private followGround(dt: number) {
+    const scene = this.scene, cam = scene.camera, exag = scene.exag;
+    const at = (x: number, z: number) => Math.max(scene.groundAt(x, z) ?? 0, this.level);
+    const ease = (cur: number | null, want: number, tau: number) => (cur === null || dt <= 0 ? want : cur + (want - cur) * (1 - Math.exp(-dt / tau)));
+    const [tx, , tz] = cam.target;
+    const r = Math.min(cam.distance * 0.15, 4000);
+    const g = (at(tx, tz) * 2 + at(tx + r, tz) + at(tx - r, tz) + at(tx, tz + r) + at(tx, tz - r)) / 6;
+    this.camGround = ease(this.camGround, g * exag, 0.3);
+    cam.target[1] = this.camGround;
+    // The eye: the highest ground near it, plus a margin.
+    const [ex, ey, ez] = scene.eye();
+    const m = 80;
+    const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + 60;
+    this.camFloor = ease(this.camFloor, under, this.camFloor !== null && under > this.camFloor ? 0.12 : 0.8);
+    if (ey < this.camFloor) cam.pitch = Math.min(1.45, Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)));
+  }
+
   private frame = (nowMs: number) => {
     const dt = Math.min(0.1, Math.max(0, (nowMs - this.prev) / 1000));
     this.prev = nowMs;
@@ -841,14 +866,7 @@ export class Engine {
     this.updateSky();
     this.requestLight(false);
     this.govern(nowMs);
-    const cam = scene.camera;
-    const g = scene.groundAt(cam.target[0], cam.target[2]);
-    cam.target[1] = Math.max(g ?? 0, this.level) * scene.exag;
-    // Keep the eye out of the hills: tilt up if it would be inside them.
-    const [ex, ey, ez] = scene.eye();
-    const under = scene.groundAt(ex, ez);
-    const floor = (Math.max(under ?? 0, this.level) * scene.exag) + 60;
-    if (ey < floor) cam.pitch = Math.min(1.45, Math.asin(Math.min(1, (floor - cam.target[1]) / cam.distance)));
+    this.followGround(dt);
 
     this.updateFlood();
     this.updateFocus(nowMs);

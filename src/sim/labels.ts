@@ -27,6 +27,8 @@ const MAX_TILES = 120;
 type Label = {
   id: string; name: string; kind: string; layer: string; rank: number; lat: number; lon: number;
   el: HTMLButtonElement | null; w: number; h: number | null; hKey: number;
+  /** behind terrain as seen from the eye (re-checked every few frames) */
+  hidden: boolean; checked: number;
 };
 
 function kindOf(layer: string, p: Record<string, unknown>) {
@@ -124,7 +126,7 @@ export class Labels {
           if (this.labels.has(id)) continue;
           const ele = layer === 'mountain_peak' ? Number(p.ele_ft ?? 0) : 0;
           const text = (layer === 'mountain_peak' ? '▲ ' : '') + name + (ele ? ` ${ele.toLocaleString()} ft` : '');
-          this.labels.set(id, { id, name: text, kind, layer, rank: rankOf(layer, p), lat, lon, el: null, w: text.length * 6.8 + 12, h: null, hKey: -1 });
+          this.labels.set(id, { id, name: text, kind, layer, rank: rankOf(layer, p), lat, lon, el: null, w: text.length * 6.8 + 12, h: null, hKey: -1, hidden: false, checked: -99 });
         }
       }
     } catch {
@@ -180,6 +182,7 @@ export class Labels {
     const maxDist = Math.max(cam.distance * 5, 15000);
     // Heights are re-sampled when the window switches on or off.
     const hKey = s.nearOn ? 1 : 0;
+    this.frame++;
     const items = [...this.labels.values()].sort((a, b) => a.rank - b.rank);
     let shown = 0;
     for (const l of items) {
@@ -198,6 +201,14 @@ export class Labels {
           }
           px = s.project(x, l.h * s.exag + 30, z);
           if (!px || px[0] < -50 || px[0] > w + 50 || px[1] < -20 || px[1] > h + 20) visible = false;
+          else {
+            // Behind a hill? Spread the checks over frames; each label every 4th.
+            if ((this.frame + Math.round(l.rank)) % 4 === 0 || l.checked < this.frame - 8) {
+              l.hidden = this.occluded(eye, x, l.h * s.exag + 30, z);
+              l.checked = this.frame;
+            }
+            if (l.hidden) visible = false;
+          }
         }
       }
       if (visible && px) {
@@ -214,6 +225,29 @@ export class Labels {
       }
       if (l.el) l.el.style.display = 'none';
     }
+  }
+
+  private frame = 0;
+
+  /** Whether terrain blocks the line from the eye to a point (local metres,
+   *  y as drawn). Both are compared after the Earth's curvature drop, as the
+   *  rings draw it. */
+  private occluded(eye: { x: number; y: number; z: number }, x: number, y: number, z: number) {
+    const s = this.scene;
+    const R2 = 2 * 6371000;
+    const dist = Math.hypot(x - eye.x, z - eye.z);
+    const yEnd = y - (dist * dist) / R2;
+    const n = Math.max(12, Math.min(64, Math.round(dist / 150)));
+    for (let i = 1; i < n; i++) {
+      const t = i / n;
+      const px = eye.x + (x - eye.x) * t, pz = eye.z + (z - eye.z) * t;
+      const g = s.groundAt(px, pz);
+      if (g === null) continue;
+      const d = dist * t;
+      const ground = Math.max(g, s.level) * s.exag - (d * d) / R2;
+      if (ground > eye.y + (yEnd - eye.y) * t + 4) return true;
+    }
+    return false;
   }
 
   dispose() {
