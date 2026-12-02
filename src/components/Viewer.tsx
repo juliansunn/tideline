@@ -15,6 +15,7 @@ import { Currents } from '@/sim/currents';
 import { Detail } from '@/sim/detail';
 import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
+import { exploreHref, lastSpotCookie } from '@/lib/lastSpot';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 
@@ -406,6 +407,25 @@ export default function Viewer(props: Source) {
     return next;
   });
   useEffect(() => setTouch(matchMedia('(pointer: coarse)').matches), []);
+  // Explore: the address bar and the remembered spot follow where you look.
+  const metaName = useRef<string | undefined>(undefined);
+  metaName.current = meta?.name;
+  useEffect(() => {
+    if (!('explore' in props)) return;
+    let lastHref = '';
+    const id = window.setInterval(() => {
+      const s = engineRef.current?.scene, far = s?.farField;
+      if (!s || !far) return;
+      const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+      const href = exploreHref(lat, lon, metaName.current);
+      if (href === lastHref) return;
+      lastHref = href;
+      window.history.replaceState(window.history.state, '', href);
+      document.cookie = lastSpotCookie(lat, lon, metaName.current);
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, ['explore' in props]); // eslint-disable-line react-hooks/exhaustive-deps
   const key = 'regionId' in props ? props.regionId : 'spot' in props ? `${props.spot.lat},${props.spot.lon}` : `x${props.explore.lat},${props.explore.lon}`;
 
   useEffect(() => {
@@ -510,7 +530,7 @@ export default function Viewer(props: Source) {
 
       <header className={`hud${hudOpen ? '' : ' folded'}${chromeHidden ? ' hidden' : ''}`} aria-live="polite">
         <div className="brand">
-          <h1><a href="/">Tideline</a></h1>
+          <h1><a href="/map" title="National map">Tideline</a></h1>
           <span className="place">{meta?.name ?? 'Loading…'}</span>
           {meta?.demo && <span className="badge">DEMO DATA</span>}
           {s?.simulated && <span className="badge sim">WHAT-IF</span>}
@@ -667,7 +687,7 @@ export default function Viewer(props: Source) {
 
       <div className={`overlay${s ? ' done' : ''}`}>
         <p>{error ?? progress}</p>
-        {error && <a className="back" href="/">← Back to the globe</a>}
+        {error && <a className="back" href="/map">← Back to the map</a>}
       </div>
     </>
   );

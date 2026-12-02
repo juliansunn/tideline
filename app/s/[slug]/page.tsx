@@ -1,22 +1,10 @@
-import type { Metadata } from 'next';
-import { notFound } from 'next/navigation';
+import { notFound, permanentRedirect } from 'next/navigation';
 import { REGIONS } from '@/data/regions';
-import Viewer from '@/components/Viewer';
+import { exploreHref } from '@/lib/lastSpot';
 
-export const dynamicParams = false;
-
-export function generateStaticParams() {
-  return Object.keys(REGIONS).map((slug) => ({ slug }));
-}
-
-export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
-  const { slug } = await params;
-  const region = REGIONS[slug];
-  return { title: region ? `Tideline · ${region.name}` : 'Tideline' };
-}
-
+// Curated regions now open in explore, centred on their camera target.
 export default async function SpotPage({ params }: { params: Promise<{ slug: string }> }) {
-  const { slug } = await params;
-  if (!REGIONS[slug]) notFound();
-  return <Viewer regionId={slug} />;
+  const r = REGIONS[(await params).slug];
+  if (!r) notFound();
+  permanentRedirect(exploreHref(r.camera.target[1], r.camera.target[0], r.name));
 }

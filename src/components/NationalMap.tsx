@@ -398,9 +398,6 @@ export default function NationalMap() {
           <button type="button" className="primary" onClick={() => router.push(spotHref(picked.lat, picked.lon, picked.named ? picked.title : undefined))}>
             See tides &amp; waves →
           </button>
-          <button type="button" onClick={() => router.push(`/3d/${picked.lat.toFixed(4)},${picked.lon.toFixed(4)}${picked.named ? `?name=${encodeURIComponent(picked.title)}` : ''}`)}>
-            Fly into 3D →
-          </button>
           <button type="button" onClick={() => router.push(`/explore/${picked.lat.toFixed(4)},${picked.lon.toFixed(4)}${picked.named ? `?name=${encodeURIComponent(picked.title)}` : ''}`)}>
             Explore along the coast →
           </button>

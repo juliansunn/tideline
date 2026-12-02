@@ -31,10 +31,10 @@ const FIXED = {
 };
 
 const PAGES = [
-  { name: 'map', path: '/', ready: '.map-time', canvas: '.maplibregl-canvas' },
+  { name: 'map', path: '/map', ready: '.map-time', canvas: '.maplibregl-canvas' },
   { name: 'spot', path: '/at/36.9517,-122.0275', ready: '.cards, .spot-error' },
-  { name: 'santa-cruz', path: '/s/santa-cruz', three: true },
-  { name: 'huntington', path: '/3d/33.6553,-118.0050', three: true },
+  { name: 'home', path: '/', three: true, noBaseline: true }, // redirects into explore
+  { name: 'huntington', path: '/explore/33.6553,-118.0050', three: true, noBaseline: true },
   // Streams tiles, so no pixel baseline: errors, contrast and frame rate only.
   { name: 'explore', path: '/explore/36.9600,-122.0200', three: true, noBaseline: true },
 ];

@@ -9,6 +9,7 @@ import { REGIONS } from '@/data/regions';
 import { ForecastChart, windColor, type ForecastData } from '@/sim/forecastChart';
 import { tideAt, tideTrend } from '@/sim/physics';
 import { compass, coordLabel, degF, ft, kt, miles, mph, sky } from '@/lib/format';
+import { exploreHref } from '@/lib/lastSpot';
 
 const SPEEDS = [
   { value: 3600, label: '1 h/s' },
@@ -192,8 +193,7 @@ export default function SpotView({ lat, lon, name }: { lat: number; lon: number;
             {data?.moon && <> · {data.moon.name}{data.moon.cycle && data.tide ? ` · ${data.moon.cycle} tides` : ''}</>}
           </p>
         </div>
-        {region ? <Link className="primary" href={`/s/${region.id}`}>Open 3D coast →</Link>
-          : data?.tide && data.tide.station.distanceKm < 60 ? <Link className="primary" href={`/3d/${lat.toFixed(4)},${lon.toFixed(4)}${name ? `?name=${encodeURIComponent(name)}` : ''}`}>Open 3D coast →</Link> : null}
+        <Link className="primary" href={exploreHref(lat, lon, name)}>Explore in 3D →</Link>
       </section>
 
       {data?.alerts.length ? (
