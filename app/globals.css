@@ -363,6 +363,10 @@ button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-
 .flight-inst .thr { min-width: 18px; width: 14px; height: 40px; position: relative; border: 1px solid var(--line); border-radius: 4px; align-self: center; }
 .flight-inst .thr i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--sea); border-radius: 3px; }
 .flight-inst .thr small { position: absolute; bottom: -16px; }
+.flight-inst .power { grid-template-columns: auto auto auto; align-items: center; column-gap: 4px; }
+.flight-inst .power small { grid-column: 1 / -1; }
+.flight-inst .power span { font-size: 18px; min-width: 34px; text-align: center; }
+.flight-inst .power button { width: 24px; height: 24px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; font: 700 15px inherit; }
 .flight-status { font: 700 14px var(--font-mono, monospace); letter-spacing: 0.1em; padding: 2px 10px; border-radius: 6px; background: #c9a227; color: #111; }
 .flight-status.bad { background: #c0392b; color: #fff; }
 .flight-keys { margin: 0; font-size: 12px; padding: 4px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); }

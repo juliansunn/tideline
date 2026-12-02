@@ -13,7 +13,7 @@ import { Labels, flyTo, tilesUrl } from '@/sim/labels';
 import { Clouds } from '@/sim/clouds';
 import { Currents } from '@/sim/currents';
 import { Detail } from '@/sim/detail';
-import { Aircraft, type FlightState } from '@/sim/aircraft';
+import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
@@ -336,10 +336,16 @@ function FlightHud({ f, onExit }: { f: FlightState; onExit: () => void }) {
         <div><span>{Math.round(f.aglFt).toLocaleString()}</span><small>ft above ground</small></div>
         <div><span>{f.climbFpm > 0 ? '+' : ''}{Math.round(f.climbFpm / 50) * 50}</span><small>ft/min</small></div>
         <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>thr</small></div>
+        <div className="power" role="group" aria-label="Engine power">
+          <button type="button" aria-label="Less power" onClick={() => explorePlane?.setPower(f.power - 1)}>−</button>
+          <span>{POWERS[f.power]}×</span>
+          <button type="button" aria-label="More power" onClick={() => explorePlane?.setPower(f.power + 1)}>+</button>
+          <small>power</small>
+        </div>
       </div>
       {status && <div className={`flight-status${f.crashed ? ' bad' : ''}`}>{status}</div>}
       <p className="flight-keys">
-        <kbd>W</kbd>/<kbd>S</kbd> nose down/up · <kbd>A</kbd>/<kbd>D</kbd> roll · <kbd>Q</kbd>/<kbd>E</kbd> rudder · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> throttle · <kbd>Space</kbd> boost · <kbd>C</kbd> cockpit · scroll to zoom · <kbd>Esc</kbd> land here
+        <kbd>W</kbd>/<kbd>S</kbd> nose down/up · <kbd>A</kbd>/<kbd>D</kbd> roll · <kbd>Q</kbd>/<kbd>E</kbd> rudder · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> throttle · <kbd>[</kbd>/<kbd>]</kbd> power · <kbd>Space</kbd> boost · <kbd>C</kbd> cockpit · scroll to zoom · <kbd>Esc</kbd> land here
       </p>
       <div className="flight-touch">
         <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>

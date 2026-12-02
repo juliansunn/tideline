@@ -10,7 +10,9 @@ import type { Scene } from './scene';
 
 const G = 9.81;
 const THRUST = 12; // m/s² at full throttle
-const DRAG = 0.001; // per metre: full throttle tops out near 110 m/s level
+const DRAG = 0.001; // per metre: full throttle tops out near 110 m/s level at power 1
+/** Engine power levels: top speed grows with the square root (≈215, 300, 425, 600, 850 kt). */
+export const POWERS = [1, 2, 4, 8, 16];
 const STALL = 35; // m/s
 const GEAR = 1.6; // m from the centre to the wheels
 
@@ -92,11 +94,11 @@ function planeGeometry() {
 }
 
 export type FlightState = {
-  knots: number; altFt: number; aglFt: number; throttle: number; climbFpm: number;
+  knots: number; power: number; altFt: number; aglFt: number; throttle: number; climbFpm: number;
   stalled: boolean; onGround: boolean; crashed: boolean; view: 'chase' | 'cockpit'; lat: number; lon: number;
 };
 
-const KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'Space', 'KeyC']);
+const KEYS = new Set(['BracketLeft', 'BracketRight', 'Equal', 'Minus', ...Array.from({ length: 10 }, (_, i) => `Digit${i}`), 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'Space', 'KeyC']);
 
 export class Aircraft {
   private mesh: THREE.Mesh;
@@ -108,6 +110,8 @@ export class Aircraft {
   private speed = 70;
   private vy = 0; // extra vertical speed (sink when slow)
   throttle = 0.6;
+  /** Index into POWERS. */
+  power = 0;
   private keys = new Set<string>();
   /** Touch or on-screen input, -1..1 (pitch: + nose up; roll: + right). */
   stick = { pitch: 0, roll: 0, yaw: 0 };
@@ -182,9 +186,18 @@ export class Aircraft {
     if (!KEYS.has(e.code)) return;
     e.preventDefault();
     if (e.code === 'KeyC' && !e.repeat) this.view = this.view === 'chase' ? 'cockpit' : 'chase';
+    if (!e.repeat && (e.code === 'BracketRight' || e.code === 'Equal')) this.setPower(this.power + 1);
+    if (!e.repeat && (e.code === 'BracketLeft' || e.code === 'Minus')) this.setPower(this.power - 1);
+    // 1-9, 0: throttle 10-90 %, 100 %.
+    const digit = /^Digit(\d)$/.exec(e.code);
+    if (digit) this.throttle = digit[1] === '0' ? 1 : Number(digit[1]) / 10;
     this.keys.add(e.code);
   };
   private up = (e: KeyboardEvent) => this.keys.delete(e.code);
+
+  setPower(i: number) {
+    this.power = Math.max(0, Math.min(POWERS.length - 1, i));
+  }
 
   private axis(neg: string[], pos: string[]) {
     return (pos.some((k) => this.keys.has(k)) ? 1 : 0) - (neg.some((k) => this.keys.has(k)) ? 1 : 0);
@@ -196,8 +209,11 @@ export class Aircraft {
     if (!s.flying || !far || dt <= 0) return;
     const k = this.keys;
     // Throttle: Shift / R up, Ctrl / F down.
-    this.throttle = Math.min(1, Math.max(0, this.throttle + this.axis(['ControlLeft', 'KeyF'], ['ShiftLeft', 'ShiftRight', 'KeyR']) * dt * 0.6));
-    const boost = k.has('Space') ? 1.8 : 1;
+    this.throttle = Math.min(1, Math.max(0, this.throttle + this.axis(['ControlLeft', 'KeyF'], ['ShiftLeft', 'ShiftRight', 'KeyR']) * dt * 0.8));
+    // More power: a higher top speed (∝ √power) reached over a few seconds,
+    // not a catapult: thrust grows gently, drag falls with power.
+    const p = POWERS[this.power] * (k.has('Space') ? 1.8 : 1);
+    const thrust = THRUST * p ** 0.4, drag = (THRUST * p ** 0.4) / (p * (THRUST / DRAG));
     // Stick: W/↑ nose down, S/↓ nose up (like a yoke); A/D or ←/→ roll; Q/E rudder.
     const pitchIn = Math.max(-1, Math.min(1, this.axis(['KeyW', 'ArrowUp'], ['KeyS', 'ArrowDown']) + this.stick.pitch));
     const rollIn = Math.max(-1, Math.min(1, this.axis(['KeyA', 'ArrowLeft'], ['KeyD', 'ArrowRight']) + this.stick.roll));
@@ -235,7 +251,7 @@ export class Aircraft {
 
     // Speed along the nose: thrust, drag, gravity on climbs and dives.
     const roll = this.onGround ? 0.02 * G : 0;
-    this.speed += (this.throttle * THRUST * boost - DRAG * this.speed * this.speed - G * fwd.y - roll) * dt;
+    this.speed += (this.throttle * thrust - drag * this.speed * this.speed - G * fwd.y - roll) * dt;
     this.speed = Math.max(0, this.speed);
     // Below stall the wings stop holding the plane up.
     const lift = Math.min(1, (this.speed / STALL) ** 2);
@@ -336,7 +352,7 @@ export class Aircraft {
       agl = this.y - Math.max(s.groundAt(x, z) ?? 0, s.level) * s.exag;
     }
     return {
-      knots: this.speed * 1.944, altFt: (this.y / s.exag) * 3.281, aglFt: Math.max(0, agl - GEAR) / s.exag * 3.281,
+      knots: this.speed * 1.944, power: this.power, altFt: (this.y / s.exag) * 3.281, aglFt: Math.max(0, agl - GEAR) / s.exag * 3.281,
       throttle: this.throttle, climbFpm: (this.climb / s.exag) * 196.85,
       stalled: this.speed < STALL && !this.onGround, onGround: this.onGround, crashed: this.crashed > 0, view: this.view,
       lat: this.lat, lon: this.lon,
