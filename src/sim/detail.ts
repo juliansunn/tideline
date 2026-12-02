@@ -1,6 +1,8 @@
 // Close-up detail for explore mode: buildings extruded from OpenStreetMap
-// footprints (OpenFreeMap vector tiles, z14, OSM heights where mapped) and
-// instanced trees scattered through mapped woods. They stand on whatever
+// footprints (OpenFreeMap vector tiles, z14, OSM heights where mapped), filled
+// in with Overture's other footprints (ML-detected and the like) where OSM has
+// none, and instanced trees placed from NLCD tree canopy cover (US) or, where
+// there is none, scattered through mapped woods. They stand on whatever
 // ground the scene draws there (the detailed window where its tile is in,
 // else the horizon ring, triangle for triangle) and are rebuilt when what
 // draws the ground changes. Built per z14 tile out to the haze, nearest
@@ -10,10 +12,14 @@ import * as THREE from 'three';
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import { COMMON } from './shaders';
+import { isExtraBuilding, overtureHeight, overtureTile } from './overture';
+import { CANOPY_PX, canopySpots, fetchCanopy } from './canopy';
 import type { Scene } from './scene';
 
 const Z = 14;
-const MAX_TREES = 9000;
+const MAX_TREES = 12000;
+/** Canopy area per drawn tree (m²): roughly one rendered crown. */
+const M2_PER_TREE = 110;
 const MAX_TILES = 70;
 /** Tiles out to this many from the centre one (7×7 at most). */
 const MAX_RING = 3;
@@ -202,6 +208,8 @@ type Tile = {
 export class Detail {
   private tiles = new Map<string, Tile>();
   private bufs = new Map<string, Promise<ArrayBuffer | null>>();
+  private extra = new Map<string, Promise<ArrayBuffer | null>>();
+  private canopy = new Map<string, Promise<Uint8Array | null>>();
   private pending = new Set<string>();
   private frame = 0;
   private last = 0;
@@ -217,6 +225,18 @@ export class Detail {
         .then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
       this.bufs.set(k, p);
       if (this.bufs.size > MAX_TILES) this.bufs.delete(this.bufs.keys().next().value!);
+    }
+    return p;
+  }
+
+  /** Per-tile cache in front of a fetcher, capped like the vector tiles. */
+  private cached<T>(m: Map<string, Promise<T>>, x: number, y: number, get: () => Promise<T>) {
+    const k = `${x}/${y}`;
+    let p = m.get(k);
+    if (!p) {
+      p = get();
+      m.set(k, p);
+      if (m.size > MAX_TILES) m.delete(m.keys().next().value!);
     }
     return p;
   }
@@ -240,7 +260,11 @@ export class Detail {
   }
 
   private async build(x: number, y: number, withTrees: boolean): Promise<Tile | null> {
-    const buf = await this.fetchTile(x, y);
+    const [buf, extraBuf, cover] = await Promise.all([
+      this.fetchTile(x, y),
+      this.cached(this.extra, x, y, () => overtureTile(x, y)),
+      withTrees ? this.cached(this.canopy, x, y, () => fetchCanopy(x, y)) : null,
+    ]);
     const far = this.scene.farField;
     if (!far) return null;
     const lon0 = lonOf(x), lat0 = latOf(y), lon1 = lonOf(x + 1), lat1 = latOf(y + 1);
@@ -250,8 +274,9 @@ export class Detail {
     const sig = this.groundSig(x, y);
     if (sig.includes('-')) return null; // no ground there yet: try again later
     const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, fade: 0, used: this.frame, mats };
-    if (!buf) return tile;
-    const vt = new VectorTile(new PbfReader(new Uint8Array(buf)));
+    const vt = buf ? new VectorTile(new PbfReader(new Uint8Array(buf))) : null;
+    const ov = extraBuf ? new VectorTile(new PbfReader(new Uint8Array(extraBuf))) : null;
+    if (!vt && !ov) return tile;
     // Tile units → metres from the north-west corner, and the ground there.
     const mx = (px: number, ext: number) => (px / ext) * (lon1 - lon0) * sx;
     const mz = (py: number, ext: number) => {
@@ -264,18 +289,27 @@ export class Detail {
       return this.scene.groundAt(lx, lz);
     };
 
-    // --- buildings
-    const bl = vt.layers.building;
-    if (bl) {
-      const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [];
+    // --- buildings: OpenStreetMap, then Overture's footprints from other sources
+    // Footprints as tile fractions, binned on a coarse grid, so trees keep off roofs.
+    const GRID = 16;
+    const roofs: Pt[][][] = Array.from({ length: GRID * GRID }, () => []);
+    const onRoof = (u: number, v: number) => {
+      const cell = roofs[Math.min(GRID - 1, Math.floor(v * GRID)) * GRID + Math.min(GRID - 1, Math.floor(u * GRID))];
+      return cell?.some((r) => insideRing(u, v, r)) ?? false;
+    };
+    const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [];
+    const c = new THREE.Color();
+    let nb = 0;
+    type Pick = { top: number; minH: number; colour?: unknown };
+    const addLayer = (bl: VectorTile['layers'][string] | undefined, pick: (p: Record<string, unknown>) => Pick | null) => {
+      if (!bl) return;
       const ext = bl.extent;
-      const c = new THREE.Color();
-      let nb = 0;
       for (let i = 0; i < bl.length; i++) {
         const f = bl.feature(i);
-        if (f.type !== 3 || f.properties.hide_3d) continue;
-        const top = Number(f.properties.render_height ?? 6);
-        const minH = Number(f.properties.render_min_height ?? 0);
+        if (f.type !== 3) continue;
+        const pk = pick(f.properties as Record<string, unknown>);
+        if (!pk) continue;
+        const { top, minH } = pk;
         // One feature can hold many buildings (OpenFreeMap merges footprints
         // with the same attributes), so ownership is decided per polygon.
         polys: for (const poly of polygons(f.loadGeometry() as Pt[][])) {
@@ -286,7 +320,12 @@ export class Detail {
           let base = Infinity;
           for (const p of ring) base = Math.min(base, ground(p.x, p.y, ext) ?? Infinity);
           if (!Number.isFinite(base) || base < 0.3) continue; // no ground yet, or in the sea
-          const wall = typeof f.properties.colour === 'string' && f.properties.colour.startsWith('#') ? c.set(f.properties.colour) : c.copy(WALLS[Math.floor(hash(nb + i * 0.37) * WALLS.length)]);
+          const frac = ring.map((p) => ({ x: p.x / ext, y: p.y / ext }));
+          let x0 = 1, y0b = 1, x1 = 0, y1b = 0;
+          for (const p of frac) { x0 = Math.min(x0, p.x); y0b = Math.min(y0b, p.y); x1 = Math.max(x1, p.x); y1b = Math.max(y1b, p.y); }
+          for (let gy = Math.max(0, Math.floor(y0b * GRID)); gy <= Math.min(GRID - 1, Math.floor(y1b * GRID)); gy++)
+            for (let gx = Math.max(0, Math.floor(x0 * GRID)); gx <= Math.min(GRID - 1, Math.floor(x1 * GRID)); gx++) roofs[gy * GRID + gx].push(frac);
+          const wall = typeof pk.colour === 'string' && pk.colour.startsWith('#') ? c.set(pk.colour) : c.copy(WALLS[Math.floor(hash(nb + i * 0.37) * WALLS.length)]);
           const roof = wall.clone().multiplyScalar(0.78);
           const y0 = minH ? minH : -4, y1 = Math.max(top, minH + 2);
           let along = 0;
@@ -311,25 +350,46 @@ export class Detail {
             }
         }
       }
-      if (pos.length) {
-        const g = new THREE.BufferGeometry();
-        g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-        g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-        g.setAttribute('facade', new THREE.Float32BufferAttribute(fac, 2));
-        g.setAttribute('aGround', new THREE.Float32BufferAttribute(gnd, 1));
-        g.computeVertexNormals();
-        const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide);
-        mats.push(m);
-        const mesh = new THREE.Mesh(g, m);
-        mesh.frustumCulled = false;
-        group.add(mesh);
-      }
+    };
+    addLayer(vt?.layers.building, (p) => (p.hide_3d ? null : { top: Number(p.render_height ?? 6), minH: Number(p.render_min_height ?? 0), colour: p.colour }));
+    addLayer(ov?.layers.building, (p) => (isExtraBuilding(p) ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0 } : null));
+    if (pos.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+      g.setAttribute('facade', new THREE.Float32BufferAttribute(fac, 2));
+      g.setAttribute('aGround', new THREE.Float32BufferAttribute(gnd, 1));
+      g.computeVertexNormals();
+      const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide);
+      mats.push(m);
+      const mesh = new THREE.Mesh(g, m);
+      mesh.frustumCulled = false;
+      group.add(mesh);
     }
 
-    // --- trees in mapped woods
-    const lc = withTrees ? vt.layers.landcover : undefined;
+    // --- trees: from canopy cover where there is any, else in mapped woods
+    const spots: number[] = [];
+    let crown = 1;
+    if (withTrees && cover) {
+      const tileW = (lon1 - lon0) * sx, tileH = (lat0 - lat1) * sy;
+      const pixelM2 = (tileW / CANOPY_PX) * (tileH / CANOPY_PX);
+      const uv = canopySpots(cover, CANOPY_PX, pixelM2, M2_PER_TREE, MAX_TREES, x * 31 + y);
+      let wanted = 0;
+      for (const v of cover) wanted += v;
+      wanted = (wanted / 100) * pixelM2 / M2_PER_TREE;
+      const E = 4096;
+      for (let k = 0; k < uv.length; k += 2) {
+        const u = uv[k], v = uv[k + 1];
+        if (onRoof(u, v)) continue;
+        const gz = ground(u * E, v * E, E);
+        if (gz == null || gz < 0.5) continue;
+        spots.push(mx(u * E, E), gz, mz(v * E, E));
+      }
+      // Thinned out to the cap: widen the crowns so the canopy still reads as closed.
+      if (uv.length) crown = Math.min(1.6, Math.sqrt(Math.max(1, wanted / (uv.length / 2))));
+    }
+    const lc = withTrees && !cover ? vt?.layers.landcover : undefined;
     if (lc) {
-      const spots: number[] = [];
       const ext = lc.extent;
       const m2PerUnit = ((lon1 - lon0) * sx / ext) * ((lat0 - lat1) * sy / ext);
       for (let i = 0; i < lc.length && spots.length < MAX_TREES * 3; i++) {
@@ -351,6 +411,8 @@ export class Detail {
           }
         }
       }
+    }
+    {
       const count = spots.length / 3;
       if (count) {
         const kinds = Array.from({ length: count }, (_, k) => (hash(k * 2.3 + x) < 0.55 ? 0 : 1));
@@ -363,7 +425,7 @@ export class Detail {
             const h = (9 + hash(k * 1.7) * 16) * (s === 1 ? 0.75 : 1);
             inst.set([spots[k * 3], spots[k * 3 + 1], spots[k * 3 + 2], h], j * 4);
             const a = hash(k) * Math.PI * 2;
-            shp.set([Math.cos(a), Math.sin(a), 0.8 + 0.4 * hash(k * 3.1)], j * 3);
+            shp.set([Math.cos(a), Math.sin(a), (0.8 + 0.4 * hash(k * 3.1)) * crown], j * 3);
             t.setHSL(0.25 + 0.08 * hash(k * 9.7), 0.28 + 0.18 * hash(k * 2.9), 0.08 + 0.08 * hash(k * 4.1));
             tint.set([t.r, t.g, t.b], j * 3);
           });
