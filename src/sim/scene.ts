@@ -11,6 +11,7 @@ import { shiftGrid } from './shift';
 import { CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
 import { FarField } from './farField';
+import { gridMeshHeight } from './meshHeight';
 
 export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
@@ -159,14 +160,27 @@ export class Scene {
   /** Ground (or sea floor) height in metres at a local point: the detailed
    *  window where its tile is in, else the horizon rings. */
   groundAt(x: number, z: number): number | null {
+    return this.groundWithSource(x, z)?.h ?? null;
+  }
+  /** Ground as drawn (the meshes' own triangles) and what draws it there:
+   *  'w' for the detailed window, else the ring's zoom. */
+  groundWithSource(x: number, z: number): { h: number; src: string } | null {
     const u = x / this.extent[0], v = z / this.extent[1];
     if (u >= 0 && v >= 0 && u <= 1 && v <= 1) {
       const i = Math.min(2, Math.floor(v * 3)) * 3 + Math.min(2, Math.floor(u * 3));
-      if (!this.far || this.tileTarget[i] >= 1) return this.elevationAtWorld(x, z);
+      if (!this.far || this.tileTarget[i] >= 1) {
+        // The terrain mesh: one vertex per terrainStep texels, each at its nearest texel.
+        const step = this.quality.terrainStep, w = this.width, h = this.height;
+        const vert = (ci: number, cj: number) =>
+          this.elev[Math.round((cj / (rows - 1)) * (h - 1)) * w + Math.round((ci / (cols - 1)) * (w - 1))];
+        const cols = Math.ceil(w / step), rows = Math.ceil(h / step);
+        return { h: gridMeshHeight(u, v, cols, rows, vert), src: 'w' };
+      }
     }
     if (!this.far) return null;
     const [lon, lat] = this.far.lonLat(x, z);
-    return this.far.heightAt(lon, lat);
+    const g = this.far.ground(lon, lat);
+    return g && { h: g.h, src: String(g.z) };
   }
   /** Extra layers (clouds, currents, buildings): drawn with the scene. */
   readonly layers = new THREE.Group();

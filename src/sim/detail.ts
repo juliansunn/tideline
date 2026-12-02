@@ -2,8 +2,9 @@
 // footprints (OpenFreeMap vector tiles, z14, OSM heights where mapped) and
 // instanced trees scattered through mapped woods. They stand on whatever
 // ground the scene draws there (the detailed window where its tile is in,
-// else the horizon ring) and are rebuilt when that changes. Built per z14
-// tile around the camera target, only close to the ground.
+// else the horizon ring, triangle for triangle) and are rebuilt when what
+// draws the ground changes. Built per z14 tile out to the haze, nearest
+// first; trees only on the tiles next to the camera target.
 
 import * as THREE from 'three';
 import { VectorTile } from '@mapbox/vector-tile';
@@ -13,6 +14,9 @@ import type { Scene } from './scene';
 
 const Z = 14;
 const MAX_TREES = 9000;
+const MAX_TILES = 70;
+/** Tiles out to this many from the centre one (7×7 at most). */
+const MAX_RING = 3;
 /** Shown below DETAIL_MAX camera distance (fading over the last km). */
 export const DETAIL_MAX = 5000;
 const D = Math.PI / 180;
@@ -187,8 +191,9 @@ type Tile = {
   group: THREE.Group;
   /** metres per degree when built (the local frame can be re-centred) */
   scale: [number, number];
-  /** ground came from the detailed window (else the rings) */
-  onWindow: boolean;
+  /** what drew the ground at a few points when built (see groundSig) */
+  sig: string;
+  trees: boolean;
   fade: number;
   used: number;
   mats: THREE.RawShaderMaterial[];
@@ -211,7 +216,7 @@ export class Detail {
       p = this.url.then((u) => fetch(u.replace('{z}', String(Z)).replace('{x}', String(x)).replace('{y}', String(y))))
         .then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
       this.bufs.set(k, p);
-      if (this.bufs.size > 40) this.bufs.delete(this.bufs.keys().next().value!);
+      if (this.bufs.size > MAX_TILES) this.bufs.delete(this.bufs.keys().next().value!);
     }
     return p;
   }
@@ -223,7 +228,18 @@ export class Detail {
     });
   }
 
-  private async build(x: number, y: number): Promise<Tile | null> {
+  /** Which mesh draws the ground at the tile's corners and centre. */
+  private groundSig(x: number, y: number) {
+    const far = this.scene.farField!;
+    let sig = '';
+    for (const [fx, fy] of [[0.5, 0.5], [0.02, 0.02], [0.98, 0.02], [0.02, 0.98], [0.98, 0.98]]) {
+      const [lx, lz] = far.toLocal(lonOf(x + fx), latOf(y + fy));
+      sig += (this.scene.groundWithSource(lx, lz)?.src ?? '-') + ',';
+    }
+    return sig;
+  }
+
+  private async build(x: number, y: number, withTrees: boolean): Promise<Tile | null> {
     const buf = await this.fetchTile(x, y);
     const far = this.scene.farField;
     if (!far) return null;
@@ -231,9 +247,9 @@ export class Detail {
     const sx = far.scale.x, sy = far.scale.y;
     const group = new THREE.Group();
     const mats: THREE.RawShaderMaterial[] = [];
-    const [cx, cz] = far.toLocal((lon0 + lon1) / 2, (lat0 + lat1) / 2);
-    if (this.scene.groundAt(cx, cz) == null) return null; // no ground there yet: try again later
-    const tile: Tile = { group, scale: [sx, sy], onWindow: this.scene.windowHas(cx, cz), fade: 0, used: this.frame, mats };
+    const sig = this.groundSig(x, y);
+    if (sig.includes('-')) return null; // no ground there yet: try again later
+    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, fade: 0, used: this.frame, mats };
     if (!buf) return tile;
     const vt = new VectorTile(new PbfReader(new Uint8Array(buf)));
     // Tile units → metres from the north-west corner, and the ground there.
@@ -254,20 +270,23 @@ export class Detail {
       const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [];
       const ext = bl.extent;
       const c = new THREE.Color();
+      let nb = 0;
       for (let i = 0; i < bl.length; i++) {
         const f = bl.feature(i);
         if (f.type !== 3 || f.properties.hide_3d) continue;
-        const rings = f.loadGeometry() as Pt[][];
-        const first = rings[0]?.[0];
-        if (!first || first.x < 0 || first.y < 0 || first.x >= ext || first.y >= ext) continue; // the neighbouring tile owns it
         const top = Number(f.properties.render_height ?? 6);
         const minH = Number(f.properties.render_min_height ?? 0);
-        for (const poly of polygons(rings)) {
+        // One feature can hold many buildings (OpenFreeMap merges footprints
+        // with the same attributes), so ownership is decided per polygon.
+        polys: for (const poly of polygons(f.loadGeometry() as Pt[][])) {
           const ring = poly.outer;
+          nb++;
+          const first = ring[0];
+          if (first.x < 0 || first.y < 0 || first.x >= ext || first.y >= ext) continue polys; // the neighbouring tile owns it
           let base = Infinity;
           for (const p of ring) base = Math.min(base, ground(p.x, p.y, ext) ?? Infinity);
           if (!Number.isFinite(base) || base < 0.3) continue; // no ground yet, or in the sea
-          const wall = typeof f.properties.colour === 'string' && f.properties.colour.startsWith('#') ? c.set(f.properties.colour) : c.copy(WALLS[Math.floor(hash(i) * WALLS.length)]);
+          const wall = typeof f.properties.colour === 'string' && f.properties.colour.startsWith('#') ? c.set(f.properties.colour) : c.copy(WALLS[Math.floor(hash(nb + i * 0.37) * WALLS.length)]);
           const roof = wall.clone().multiplyScalar(0.78);
           const y0 = minH ? minH : -4, y1 = Math.max(top, minH + 2);
           let along = 0;
@@ -277,7 +296,7 @@ export class Detail {
             const len = Math.hypot(bx - ax, bz - az);
             fac.push(along, y0, along + len, y0, along + len, y1, along, y0, along + len, y1, along, y1);
             along += len;
-            const shade = 0.85 + 0.15 * hash(i * 7 + k);
+            const shade = 0.85 + 0.15 * hash(nb * 7 + k);
             for (let v = 0; v < 6; v++) { col.push(wall.r * shade, wall.g * shade, wall.b * shade); gnd.push(base); }
           }
           const contour = ring.map((p) => new THREE.Vector2(p.x, p.y));
@@ -308,7 +327,7 @@ export class Detail {
     }
 
     // --- trees in mapped woods
-    const lc = vt.layers.landcover;
+    const lc = withTrees ? vt.layers.landcover : undefined;
     if (lc) {
       const spots: number[] = [];
       const ext = lc.extent;
@@ -383,11 +402,18 @@ export class Detail {
     this.last = now;
     const d = s.camera.distance;
     const show = this.enabled ? 1 - THREE.MathUtils.smoothstep(d, DETAIL_MAX - 1000, DETAIL_MAX) : 0;
-    const want = new Set<string>();
+    // Tile key → whether it gets trees, nearest first. The block grows with
+    // the camera distance: looking across, buildings go out to the haze.
+    const want = new Map<string, boolean>();
     if (show > 0) {
       const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
       const cx = tileX(lon), cy = tileY(lat);
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) want.add(`${cx + dx}/${cy + dy}`);
+      const tileM = (40_075_016 * Math.cos(lat * D)) / 2 ** Z;
+      const r = Math.max(1, Math.min(MAX_RING, Math.ceil((d * 1.3) / tileM)));
+      const offs: Array<[number, number]> = [];
+      for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) offs.push([dx, dy]);
+      offs.sort((a, b) => Math.max(Math.abs(a[0]), Math.abs(a[1])) - Math.max(Math.abs(b[0]), Math.abs(b[1])) || Math.hypot(...a) - Math.hypot(...b));
+      for (const [dx, dy] of offs) want.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)) <= 1);
     }
     for (const [k, t] of this.tiles) {
       const on = want.has(k);
@@ -401,24 +427,29 @@ export class Detail {
       t.group.scale.set(far.scale.x / t.scale[0], 1, far.scale.y / t.scale[1]);
       t.fade = Math.min(1, t.fade + dt / 0.6);
       for (const m of t.mats) m.uniforms.uFade.value = t.fade * show;
-      // The ground under it changed (the window's tile came in or moved away): rebuild.
-      if (this.frame % 20 === 0 && !this.pending.has(k)) {
-        const [cx, cz] = far.toLocal((lon0 + lonOf(x + 1)) / 2, (lat0 + latOf(y + 1)) / 2);
-        if (s.windowHas(cx, cz) !== t.onWindow) this.load(k, true);
-      }
     }
-    for (const k of want) if (!this.tiles.has(k)) this.load(k, false);
-    if (this.tiles.size > 18) {
-      const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - 18);
+    // New tiles first (nearest first), then rebuilds: trees now wanted, or a
+    // different mesh drawing the ground (the window's tile came in or moved,
+    // a sharper ring loaded).
+    for (const [k, trees] of want) if (!this.tiles.has(k)) this.load(k, false, trees);
+    if (this.frame % 15 === 0)
+      for (const [k, trees] of want) {
+        const t = this.tiles.get(k);
+        if (!t || this.pending.has(k)) continue;
+        const [x, y] = k.split('/').map(Number);
+        if ((trees && !t.trees) || this.groundSig(x, y) !== t.sig) this.load(k, true, trees);
+      }
+    if (this.tiles.size > MAX_TILES) {
+      const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - MAX_TILES);
       for (const [k] of old) if (!want.has(k)) this.drop(k);
     }
   }
 
-  private load(k: string, replace: boolean) {
-    if (this.pending.has(k) || this.pending.size >= 2) return;
+  private load(k: string, replace: boolean, trees: boolean) {
+    if (this.pending.has(k) || this.pending.size >= 3) return;
     this.pending.add(k);
     const [x, y] = k.split('/').map(Number);
-    this.build(x, y).then((t) => {
+    this.build(x, y, trees).then((t) => {
       if (!t) return;
       const old = this.tiles.get(k);
       if (old) { t.fade = replace ? 1 : old.fade; this.drop(k); }

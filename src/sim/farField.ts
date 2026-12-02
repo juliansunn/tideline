@@ -9,6 +9,7 @@
 
 import * as THREE from 'three';
 import { COMMON } from './shaders';
+import { gridMeshHeight } from './meshHeight';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const IMAGERY = (z: number, x: number, y: number) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
@@ -24,6 +25,7 @@ const RINGS = [
   { z: 5, n: 7, grid: 384, maxD: Infinity },
 ];
 const NONE: [number, number, number, number] = [0, 0, 0, 0];
+const SEA_M = 1.5; // as SEA in the shaders
 
 const tileX = (lon: number, z: number) => ((lon + 180) / 360) * 2 ** z;
 const tileY = (lat: number, z: number) => {
@@ -167,6 +169,7 @@ async function bitmap(url: string): Promise<ImageBitmap | null> {
 
 type Ring = {
   z: number; n: number; maxD: number;
+  grid: number; // mesh vertices per side
   key: string;
   mesh: THREE.Mesh;
   mat: THREE.RawShaderMaterial;
@@ -222,11 +225,12 @@ export class FarField {
       mat.polygonOffset = true;
       mat.polygonOffsetFactor = 1 + this.rings.length;
       mat.polygonOffsetUnits = 4 * (1 + this.rings.length);
-      const mesh = new THREE.Mesh(gridGeometry(small ? Math.round(r.grid * 0.6) : r.grid), mat);
+      const grid = small ? Math.round(r.grid * 0.6) : r.grid;
+      const mesh = new THREE.Mesh(gridGeometry(grid), mat);
       mesh.frustumCulled = false;
       mesh.visible = false;
       this.group.add(mesh);
-      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, key: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1] });
+      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1] });
     }
   }
 
@@ -355,17 +359,26 @@ export class FarField {
 
   /** Ground height (m, sea = 0) from the sharpest ring that covers the point. */
   heightAt(lon: number, lat: number): number | null {
+    return this.ground(lon, lat)?.h ?? null;
+  }
+
+  /** Ground height as the sharpest covering ring draws it (its triangles,
+   *  not the finer texture under them), and that ring's zoom. */
+  ground(lon: number, lat: number): { h: number; z: number } | null {
+    const mx = tileX(lon, 0), my = tileY(lat, 0);
     for (const r of this.rings) {
       if (!r.elev || lon < r.box[0] || lon > r.box[2] || lat < r.box[1] || lat > r.box[3]) continue;
-      const size = r.n * T;
-      const fx = ((tileX(lon, 0) - r.merc[0]) / (r.merc[2] - r.merc[0])) * size - 0.5;
-      const fy = ((tileY(lat, 0) - r.merc[1]) / (r.merc[3] - r.merc[1])) * size - 0.5;
-      // Bilinear, like the ring's own vertices.
-      const cx = Math.max(0, Math.min(size - 1, fx)), cy = Math.max(0, Math.min(size - 1, fy));
-      const x0 = Math.floor(cx), y0 = Math.floor(cy), x1 = Math.min(size - 1, x0 + 1), y1 = Math.min(size - 1, y0 + 1);
-      const tx = cx - x0, ty = cy - y0, e = r.elev;
-      const h = (e[y0 * size + x0] * (1 - tx) + e[y0 * size + x1] * tx) * (1 - ty) + (e[y1 * size + x0] * (1 - tx) + e[y1 * size + x1] * tx) * ty;
-      return Math.max(0, h);
+      const size = r.n * T, e = r.elev;
+      // The vertex shader's ringElev: bilinear at uv * (size - 1); sea vertices sit at sea level.
+      const vert = (i: number, j: number) => {
+        const fx = (i / (r.grid - 1)) * (size - 1), fy = (j / (r.grid - 1)) * (size - 1);
+        const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(size - 1, x0 + 1), y1 = Math.min(size - 1, y0 + 1);
+        const tx = fx - x0, ty = fy - y0;
+        const h = (e[y0 * size + x0] * (1 - tx) + e[y0 * size + x1] * tx) * (1 - ty) + (e[y1 * size + x0] * (1 - tx) + e[y1 * size + x1] * tx) * ty;
+        return h > SEA_M ? h : 0;
+      };
+      const u = (mx - r.merc[0]) / (r.merc[2] - r.merc[0]), v = (my - r.merc[1]) / (r.merc[3] - r.merc[1]);
+      return { h: gridMeshHeight(u, v, r.grid, r.grid, vert), z: r.z };
     }
     return null;
   }
