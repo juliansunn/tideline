@@ -9,6 +9,7 @@
 
 import * as THREE from 'three';
 import type { Scene } from './scene';
+import { Cancelled, hostOf, loads } from './loadQueue';
 
 const FADE_S = 0.8;
 const D = Math.PI / 180;
@@ -101,7 +102,9 @@ export class CloseUp {
     const dt = this.last ? Math.min(1 / 30, now - this.last) : 0;
     this.last = now;
     if (!far) return;
-    const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
+    // Centred a little ahead when moving, so the tiles you're heading for come first.
+    const [lx, lz] = s.lead(0.8, 400);
+    const [lon, lat] = far.lonLat(lx, lz);
     const range = s.viewRange;
     this.levels.forEach((L, i) => {
       const u = s.shared;
@@ -139,9 +142,18 @@ export class CloseUp {
     const k = `${tx}/${ty}`;
     L.pending.add(k);
     L.loads++;
-    fetch(L.url(tx, ty))
+    const url = L.url(tx, ty);
+    // Through the shared queue: nearer tiles first; dropped if the level moved on.
+    const prio = () => {
+      if (L.slot[si] !== k) return null;
+      const s = this.scene, far = s.farField;
+      if (!far) return null;
+      const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
+      return (L.z === 16 ? 250 : 210) - 10 * Math.hypot(tx + 0.5 - tileX(lon, L.z), ty + 0.5 - tileY(lat, L.z));
+    };
+    loads.add(`close:${L.z}/${k}`, hostOf(url), prio, () => fetch(url)
       .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
-      .then((b) => createImageBitmap(b, { imageOrientation: 'none', colorSpaceConversion: 'none' }))
+      .then((b) => createImageBitmap(b, { imageOrientation: 'none', colorSpaceConversion: 'none' })))
       .then((bmp) => {
         if (L.slot[si] !== k) { bmp.close(); return; } // moved on meanwhile
         const src = new THREE.Texture(bmp);
@@ -156,7 +168,7 @@ export class CloseUp {
         bmp.close();
         L.ready[si] = true;
       })
-      .catch(() => { L.failed.add(k); })
+      .catch((e) => { if (!(e instanceof Cancelled)) L.failed.add(k); })
       .finally(() => { L.pending.delete(k); L.loads--; });
   }
 

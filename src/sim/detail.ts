@@ -16,6 +16,7 @@ import { isExtraBuilding, overtureHeight, overtureTile } from './overture';
 import { CANOPY_PX, canopySpots, fetchCanopy } from './canopy';
 import type { Scene } from './scene';
 import { stats } from './stats';
+import { Cancelled, hostOf, loads } from './loadQueue';
 import { GROUND_MAP_GLSL } from './groundMap';
 
 const Z = 14;
@@ -25,6 +26,9 @@ const M2_PER_TREE = 110;
 const MAX_TILES = 70;
 /** Tiles out to this many from the centre one (7×7 at most). */
 const MAX_RING = 3;
+/** Trees thin out past this distance (m) to at most THIN_MIN of them. */
+const THIN_D = 900;
+const THIN_MIN = 0.2;
 /** Seconds a new tile takes to dissolve in. */
 const FADE_S = 1.0;
 /** Shown below DETAIL_MAX camera distance (fading over the last km). */
@@ -74,16 +78,23 @@ in vec3 color;
 in vec2 facade;
 in float aGround;
 in vec2 aAnchor;
+in float aSize;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
+uniform float uPixelAngle;
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
 out vec2 vFacade;
+out float vKeep;
 void main() {
   vec4 a = modelMatrix * vec4(aAnchor.x, 0.0, aAnchor.y, 1.0);
   float g = mapGround(a.xz, aGround);
+  // A building under ~1.5 px across dissolves (the imagery shows its roof).
+  float dist = max(1.0, length(vec3(a.x, g * uExag, a.z) - uEye));
+  vKeep = smoothstep(1.0, 2.0, aSize / (uPixelAngle * dist));
+  if (vKeep <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   vec4 w = modelMatrix * vec4(position.x, g * uExag + position.y, position.z, 1.0);
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
@@ -110,11 +121,12 @@ in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
 in vec2 vFacade;
+in float vKeep;
 uniform float uFade;
 out highp vec4 fragColor;
 ${LIT}
 void main() {
-  if (doorHidden(uFade)) discard;
+  if (doorHidden(uFade) || doorHidden(vKeep)) discard;
   vec3 n = normalize(vN);
   if (!gl_FrontFacing) n = -n;
   vec3 albedo = vCol;
@@ -135,6 +147,9 @@ void main() {
 
 // Trees: a y-up model per instance. aInst = (x, ground, z, height),
 // aShape = (cos, sin of the turn, crown width factor).
+// Thinning with distance: past THIN_D only a share of the trees (the first by
+// aRank, a random order) is kept, each a little larger so woods still read as
+// woods; and anything under ~1.5 px across dissolves (vKeep → dither).
 const TREE_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
 in vec3 position;
 in vec3 normal;
@@ -142,20 +157,30 @@ in vec3 color;
 in vec4 aInst;
 in vec3 aShape;
 in vec3 aTint;
+in float aRank;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
+uniform float uPixelAngle;
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
+out float vKeep;
 void main() {
+  vec4 base = modelMatrix * vec4(aInst.x, 0.0, aInst.z, 1.0);
+  float g = mapGround(base.xz, aInst.y);
+  float dist = max(1.0, length(vec3(base.x, g * uExag, base.z) - uEye));
+  float share = clamp(${THIN_D.toFixed(1)} / dist, ${THIN_MIN.toFixed(2)}, 1.0);
+  float grow = min(1.6, inversesqrt(share));
+  float keep = clamp((share - aRank) / 0.06, 0.0, 1.0);
+  keep *= smoothstep(1.0, 2.0, aInst.w * aShape.z * 0.7 * grow / (uPixelAngle * dist));
+  vKeep = keep;
+  if (keep <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   mat2 rot = mat2(aShape.x, aShape.y, -aShape.y, aShape.x);
-  vec3 p = position * vec3(aShape.z * aInst.w, aInst.w, aShape.z * aInst.w);
+  vec3 p = position * vec3(aShape.z * aInst.w, aInst.w, aShape.z * aInst.w) * grow;
   p.xz = rot * p.xz;
   vec3 n = normal;
   n.xz = rot * n.xz;
-  vec4 base = modelMatrix * vec4(aInst.x, 0.0, aInst.z, 1.0);
-  float g = mapGround(base.xz, aInst.y);
   vec4 w = modelMatrix * vec4(aInst.x + p.x, g * uExag + p.y - 0.5, aInst.z + p.z, 1.0);
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
@@ -169,11 +194,12 @@ const TREE_FS = /* glsl */ `${COMMON}
 in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
+in float vKeep;
 uniform float uFade;
 out highp vec4 fragColor;
 ${LIT}
 void main() {
-  if (doorHidden(uFade)) discard;
+  if (doorHidden(uFade) || doorHidden(vKeep)) discard;
   vec3 col = litColor(vCol, normalize(vN));
   fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
 }`;
@@ -234,20 +260,30 @@ export class Detail {
   enabled = true;
 
   private missing = 0;
+  /** Tiles wanted now and their ring (0 = the centre tile), for download priority. */
+  private wantRing = new Map<string, number>();
   constructor(private scene: Scene, private url: Promise<string>) {
     stats.busy.detail = () => (this.enabled ? this.pending.size + this.missing : 0);
   }
 
+  /** Download priority of a tile's data (loadQueue.ts); null once not wanted. */
+  private prio(x: number, y: number): number | null {
+    const ring = this.wantRing.get(`${x}/${y}`);
+    const far = this.scene.farField;
+    if (ring == null || !far) return null;
+    const [ax, az] = far.toLocal(lonOf(x), latOf(y)), [bx, bz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
+    return 200 - 25 * ring + this.scene.viewPriority(ax, az, bx, bz, 600);
+  }
+  /** Fetch through the shared queue. */
+  private queued<T>(kind: string, x: number, y: number, url: string, get: () => Promise<T>) {
+    return loads.add(`detail:${kind}:${x}/${y}`, hostOf(url), () => this.prio(x, y), get);
+  }
+
   private fetchTile(x: number, y: number) {
-    const k = `${x}/${y}`;
-    let p = this.bufs.get(k);
-    if (!p) {
-      p = this.url.then((u) => fetch(u.replace('{z}', String(Z)).replace('{x}', String(x)).replace('{y}', String(y))))
-        .then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
-      this.bufs.set(k, p);
-      if (this.bufs.size > MAX_TILES) this.bufs.delete(this.bufs.keys().next().value!);
-    }
-    return p;
+    return this.cached(this.bufs, x, y, () => this.url.then((u) => {
+      const url = u.replace('{z}', String(Z)).replace('{x}', String(x)).replace('{y}', String(y));
+      return this.queued('osm', x, y, url, () => fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null));
+    }));
   }
 
   /** Per-tile cache in front of a fetcher, capped like the vector tiles. */
@@ -257,6 +293,7 @@ export class Detail {
     if (!p) {
       p = get();
       m.set(k, p);
+      p.catch(() => m.get(k) === p && m.delete(k)); // dropped from the queue: fetch again later
       if (m.size > MAX_TILES) m.delete(m.keys().next().value!);
     }
     return p;
@@ -283,8 +320,8 @@ export class Detail {
   private async build(x: number, y: number, withTrees: boolean): Promise<Tile | null> {
     const [buf, extraBuf, cover] = await Promise.all([
       this.fetchTile(x, y),
-      this.cached(this.extra, x, y, () => overtureTile(x, y)),
-      withTrees ? this.cached(this.canopy, x, y, () => fetchCanopy(x, y)) : null,
+      this.cached(this.extra, x, y, () => this.queued('overture', x, y, 'https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/', () => overtureTile(x, y))),
+      withTrees ? this.cached(this.canopy, x, y, () => this.queued('canopy', x, y, '/api/canopy', () => fetchCanopy(x, y))) : null,
     ]);
     const far = this.scene.farField;
     if (!far) return null;
@@ -324,7 +361,7 @@ export class Detail {
       const cell = roofs[Math.min(GRID - 1, Math.floor(v * GRID)) * GRID + Math.min(GRID - 1, Math.floor(u * GRID))];
       return cell?.some((r) => insideRing(u, v, r)) ?? false;
     };
-    const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [];
+    const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
     const c = new THREE.Color();
     let nb = 0;
     type Pick = { top: number; minH: number; colour?: unknown };
@@ -353,6 +390,10 @@ export class Detail {
           for (const p of frac) { x0 = Math.min(x0, p.x); y0b = Math.min(y0b, p.y); x1 = Math.max(x1, p.x); y1b = Math.max(y1b, p.y); }
           for (let gy = Math.max(0, Math.floor(y0b * GRID)); gy <= Math.min(GRID - 1, Math.floor(y1b * GRID)); gy++)
             for (let gx = Math.max(0, Math.floor(x0 * GRID)); gx <= Math.min(GRID - 1, Math.floor(x1 * GRID)); gx++) roofs[gy * GRID + gx].push(frac);
+          // Size on screen is judged by the larger of the footprint's width and the height.
+          let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity;
+          for (const p of ring) { bx0 = Math.min(bx0, mx(p.x, ext)); bx1 = Math.max(bx1, mx(p.x, ext)); bz0 = Math.min(bz0, mz(p.y, ext)); bz1 = Math.max(bz1, mz(p.y, ext)); }
+          const size = Math.max(Math.hypot(bx1 - bx0, bz1 - bz0) * 0.7, top * this.scene.exag * 0.7);
           const wall = typeof pk.colour === 'string' && pk.colour.startsWith('#') ? c.set(pk.colour) : c.copy(WALLS[Math.floor(hash(nb + i * 0.37) * WALLS.length)]);
           const roof = wall.clone().multiplyScalar(0.78);
           const y0 = minH ? minH : -4, y1 = Math.max(top, minH + 2);
@@ -364,7 +405,7 @@ export class Detail {
             fac.push(along, y0, along + len, y0, along + len, y1, along, y0, along + len, y1, along, y1);
             along += len;
             const shade = 0.85 + 0.15 * hash(nb * 7 + k);
-            for (let v = 0; v < 6; v++) { col.push(wall.r * shade, wall.g * shade, wall.b * shade); gnd.push(base); anc.push(ax0, az0); }
+            for (let v = 0; v < 6; v++) { col.push(wall.r * shade, wall.g * shade, wall.b * shade); gnd.push(base); anc.push(ax0, az0); siz.push(size); }
           }
           const contour = ring.map((p) => new THREE.Vector2(p.x, p.y));
           const holes = poly.holes.map((h) => h.map((p) => new THREE.Vector2(p.x, p.y)));
@@ -376,6 +417,7 @@ export class Detail {
               fac.push(-1, -1);
               gnd.push(base);
               anc.push(ax0, az0);
+              siz.push(size);
             }
         }
       }
@@ -389,6 +431,7 @@ export class Detail {
       g.setAttribute('facade', new THREE.Float32BufferAttribute(fac, 2));
       g.setAttribute('aGround', new THREE.Float32BufferAttribute(gnd, 1));
       g.setAttribute('aAnchor', new THREE.Float32BufferAttribute(anc, 2));
+      g.setAttribute('aSize', new THREE.Float32BufferAttribute(siz, 1));
       g.computeVertexNormals();
       const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide);
       mats.push(m);
@@ -447,8 +490,10 @@ export class Detail {
       if (count) {
         const kinds = Array.from({ length: count }, (_, k) => (hash(k * 2.3 + x) < 0.55 ? 0 : 1));
         shapes().forEach((shape, s) => {
-          const idx = kinds.flatMap((v, k) => (v === s ? [k] : []));
+          // A random order, so the first n of them are an even thinning (see TREE_VS).
+          const idx = kinds.flatMap((v, k) => (v === s ? [k] : [])).sort((a, b) => hash(a * 3.17 + x + s) - hash(b * 3.17 + x + s));
           if (!idx.length) return;
+          const rank = new Float32Array(idx.length).map((_, j) => j / idx.length);
           const inst = new Float32Array(idx.length * 4), shp = new Float32Array(idx.length * 3), tint = new Float32Array(idx.length * 3);
           const t = new THREE.Color();
           idx.forEach((k, j) => {
@@ -464,7 +509,9 @@ export class Detail {
           g.setAttribute('aInst', new THREE.InstancedBufferAttribute(inst, 4));
           g.setAttribute('aShape', new THREE.InstancedBufferAttribute(shp, 3));
           g.setAttribute('aTint', new THREE.InstancedBufferAttribute(tint, 3));
+          g.setAttribute('aRank', new THREE.InstancedBufferAttribute(rank, 1));
           g.instanceCount = idx.length;
+          g.userData.full = idx.length;
           const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide);
           treeMats.push(m);
           const mesh = new THREE.Mesh(g, m);
@@ -497,15 +544,22 @@ export class Detail {
     // Tile key → whether it gets trees, nearest first. The block grows with
     // the camera distance: looking across, buildings go out to the haze.
     const want = new Map<string, boolean>();
+    if (show <= 0) this.wantRing.clear();
     if (show > 0) {
-      const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
+      // Centred a little ahead when moving: the tiles you're heading for load first.
+      const [lx, lz] = s.lead(1.2, 1200);
+      const [lon, lat] = far.lonLat(lx, lz);
       const cx = tileX(lon), cy = tileY(lat);
       const tileM = (40_075_016 * Math.cos(lat * D)) / 2 ** Z;
       const r = Math.max(1, Math.min(MAX_RING, Math.ceil((d * 1.3) / tileM)));
       const offs: Array<[number, number]> = [];
       for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) offs.push([dx, dy]);
       offs.sort((a, b) => Math.max(Math.abs(a[0]), Math.abs(a[1])) - Math.max(Math.abs(b[0]), Math.abs(b[1])) || Math.hypot(...a) - Math.hypot(...b));
-      for (const [dx, dy] of offs) want.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)) <= 1);
+      this.wantRing.clear();
+      for (const [dx, dy] of offs) {
+        want.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)) <= 1);
+        this.wantRing.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)));
+      }
       // The ground map covers every tile in the block.
       const [gx, gz] = far.toLocal(lonOf(cx + 0.5), latOf(cy + 0.5));
       s.groundMap?.place(gx, gz, (2 * r + 1.25) * tileM);
@@ -522,6 +576,17 @@ export class Detail {
       const [qx, qz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
       const top = (Math.max(...t.probe) + 250) * s.exag;
       t.group.visible = s.inView(px - 20, -50, pz - 20, qx + 20, top, qz + 20);
+      // Draw only the share of trees the nearest point of the tile keeps (TREE_VS).
+      if (t.group.visible && t.trees) {
+        const e = s.eyePos();
+        const dx = Math.max(Math.min(px, qx) - e.x, 0, e.x - Math.max(px, qx)), dz = Math.max(Math.min(pz, qz) - e.z, 0, e.z - Math.max(pz, qz));
+        const dy = Math.max(0, e.y - Math.max(...t.probe) * s.exag);
+        const share = Math.min(1, Math.max(THIN_MIN, THIN_D / Math.max(1, Math.hypot(dx, dz, dy))) + 0.06);
+        t.group.traverse((o) => {
+          const g = (o as THREE.Mesh).geometry as THREE.InstancedBufferGeometry | undefined;
+          if (g?.isInstancedBufferGeometry && g.userData.full) g.instanceCount = Math.min(g.userData.full, Math.ceil(g.userData.full * share));
+        });
+      }
       t.group.position.set(px, 0, pz);
       t.group.scale.set(far.scale.x / t.scale[0], 1, far.scale.y / t.scale[1]);
       t.fade = Math.min(1, t.fade + dt / FADE_S);
@@ -569,7 +634,7 @@ export class Detail {
       } else stats.note('detail-new');
       this.tiles.set(k, t);
       this.scene.layers.add(t.group);
-    }).catch((e) => console.warn('detail tile failed', k, e)).finally(() => this.pending.delete(k));
+    }).catch((e) => { if (!(e instanceof Cancelled)) console.warn('detail tile failed', k, e); }).finally(() => this.pending.delete(k));
   }
 
   dispose() {

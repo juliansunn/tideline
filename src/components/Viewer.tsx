@@ -223,6 +223,15 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     pending.image ||= w.image;
     if (!timer) timer = window.setTimeout(flush, 350);
   };
+  // Window tiles: fetch the way the camera looks and moves first (re-sorted each second).
+  world.bias = (di, dj) => {
+    const s = engine.scene, f = s.forwardXZ, v = s.velocity, sp = Math.hypot(v[0], v[1]);
+    const len = Math.hypot(di, dj), x = di / len, z = -dj / len; // north is -z
+    const look = (x * f[0] + z * f[1] + 1) / 2;
+    const move = sp > 20 ? (x * v[0] + z * v[1]) / sp : 0;
+    return Math.max(0, Math.min(1, 0.6 * look + 0.4 * Math.max(0, move)));
+  };
+  const resort = window.setInterval(() => world.schedule(), 1000);
   const check = window.setInterval(() => {
     // High up the window stays put (the horizon rings carry the view); once
     // back down it jumps to wherever the camera is now, however far.
@@ -316,6 +325,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     currents.dispose();
     detail.dispose();
     closeup.dispose();
+    window.clearInterval(resort);
     world.dispose();
   };
 }

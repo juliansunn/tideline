@@ -9,6 +9,7 @@ import {
 } from './shaders';
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { GroundMap } from './groundMap';
+import { loads } from './loadQueue';
 import type { LightMap } from './lighting';
 import { shiftGrid } from './shift';
 import { stats } from './stats';
@@ -559,6 +560,7 @@ export class Scene {
     if (!this.far) {
       const small = Math.min(window.innerWidth, window.innerHeight) < 700;
       this.far = new FarField(this.uniforms, small);
+      this.far.priority = (x0, z0, x1, z1) => this.viewPriority(x0, z0, x1, z1);
       this.scene.add(this.far.group);
       const draw = this.uniforms.uGDraw as THREE.IUniform<THREE.Vector3>;
       this.groundMap = new GroundMap(this.renderer, draw, small);
@@ -790,6 +792,29 @@ export class Scene {
     this.boxTmp.max.set(x1, y1 - dropMin, z1);
     return this.frustum.intersectsBox(this.boxTmp);
   }
+  /** Download priority for a local box (see loadQueue.ts): on screen first,
+   *  then toward the middle of the view, then nearer. Higher is sooner. */
+  viewPriority(x0: number, z0: number, x1: number, z1: number, top = 3000) {
+    const e = this.uniforms.uEye.value as THREE.Vector3;
+    const cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
+    const dx = cx - e.x, dz = cz - e.z, dist = Math.max(1, Math.hypot(dx, dz));
+    const f = this.forwardXZ;
+    const centre = (dx * f[0] + dz * f[1]) / dist; // -1 behind .. 1 straight ahead
+    const near = Math.max(0, Math.max(Math.abs(x0 - e.x) - (x1 - x0) / 2, 0) + Math.max(Math.abs(z0 - e.z) - (z1 - z0) / 2, 0));
+    return (this.inView(x0, -100, z0, x1, top * this.exag, z1) ? 100 : 0) + 15 * centre - 12 * Math.log2(1 + near / 500);
+  }
+  /** Camera look direction on the ground (unit x, z). */
+  forwardXZ: [number, number] = [0, -1];
+  /** Camera target velocity (m/s, smoothed), for loading ahead. */
+  readonly velocity: [number, number] = [0, 0];
+  private lastTarget: [number, number] | null = null;
+  /** Where the target will be in t seconds at this speed (at most maxM away). */
+  lead(t: number, maxM: number): [number, number] {
+    let vx = this.velocity[0] * t, vz = this.velocity[1] * t;
+    const m = Math.hypot(vx, vz);
+    if (m > maxM) { vx *= maxM / m; vz *= maxM / m; }
+    return [this.camera.target[0] + vx, this.camera.target[2] + vz];
+  }
   /** Highest point of the window's elevation (m), for view tests. */
   maxElev = 1000;
 
@@ -797,6 +822,19 @@ export class Scene {
     const eye = this.syncCamera();
     this.frustumM.multiplyMatrices(this.view.projectionMatrix, this.view.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.frustumM);
+    {
+      const fx = this.camera.target[0] - eye[0], fz = this.camera.target[2] - eye[2], fl = Math.hypot(fx, fz) || 1;
+      this.forwardXZ = [fx / fl, fz / fl];
+      const t = this.camera.target, nowS = performance.now() / 1000, dts = this.lastRender ? Math.min(0.1, nowS - this.lastRender) : 0;
+      if (this.lastTarget && dts > 0) {
+        const k = Math.min(1, dts / 0.5);
+        const vx = (t[0] - this.lastTarget[0]) / dts, vz = (t[2] - this.lastTarget[1]) / dts;
+        // A world shift jumps the target: ignore jumps faster than any flight.
+        if (Math.hypot(vx, vz) < 2000) { this.velocity[0] += (vx - this.velocity[0]) * k; this.velocity[1] += (vz - this.velocity[1]) * k; }
+      }
+      this.lastTarget = [t[0], t[2]];
+    }
+    loads.pump();
     const now = performance.now() / 1000;
     const dt = this.lastRender ? Math.min(0.1, now - this.lastRender) : 0;
     this.lastRender = now;

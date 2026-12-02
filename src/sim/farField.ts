@@ -12,6 +12,7 @@ import { COMMON } from './shaders';
 import { gridMeshHeight } from './meshHeight';
 import { stats } from './stats';
 import { GDRAW_GLSL } from './groundMap';
+import { hostOf, loads } from './loadQueue';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const IMAGERY = (z: number, x: number, y: number) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
@@ -460,7 +461,12 @@ export class FarField {
   /** Per frame: centre the rings on what the camera looks at, show the ones
    *  that matter at this distance, and cut each ring's hole to whatever draws
    *  inside it (the next ring in, or the detailed window when it is on). */
+  /** Set by the scene: download priority of a local box (Scene.viewPriority). */
+  priority: ((x0: number, z0: number, x1: number, z1: number) => number) | null = null;
+  private lastDistance = 0;
+
   update(x: number, z: number, distance: number, nearOn: boolean, inView?: InView) {
+    this.lastDistance = distance;
     const [lon, lat] = this.lonLat(x, z);
     const now = performance.now() / 1000;
     const dt = this.lastUpdate ? Math.min(1 / 30, now - this.lastUpdate) : 0; // a stall pauses blends (see Scene.render)
@@ -529,13 +535,32 @@ export class FarField {
     }
   }
 
+  /** Download priority of a ring tile (loadQueue.ts): sharper rings first (the
+   *  ground near the camera), on screen / central / near first; null once no
+   *  ring wants it. */
+  private tilePrio(z: number, x: number, y: number): number | null {
+    const r = this.rings.find((q) => q.z === z);
+    if (!r || !r.key) return null;
+    const [, cx, cy] = r.key.split('/').map(Number);
+    const h = (r.n - 1) / 2;
+    const x0 = cx - h, y0 = Math.max(0, Math.min(2 ** r.z - r.n, cy - h));
+    if (x < x0 || x >= x0 + r.n || y < y0 || y >= y0 + r.n) return null;
+    const base = { 11: 300, 8: 220, 5: 160 }[z] ?? 100;
+    const inRange = this.lastDistance < r.maxD ? 0 : -150;
+    const Z = 2 ** z;
+    const [ax, az] = this.toLocal((x / Z) * 360 - 180, latOfMerc(y / Z)), [bx, bz] = this.toLocal(((x + 1) / Z) * 360 - 180, latOfMerc((y + 1) / Z));
+    const view = this.priority ? this.priority(Math.min(ax, bx), Math.min(az, bz), Math.max(ax, bx), Math.max(az, bz)) * 0.5 : 0;
+    return base + inRange + view;
+  }
+
   private tile(z: number, x: number, y: number): Promise<CachedTile> {
     const k = `${z}/${x}/${y}`;
     let p = this.cache.get(k);
     if (p) { this.cache.delete(k); this.cache.set(k, p); return p; } // most recently used last
     const n = 2 ** z;
     const xx = ((x % n) + n) % n;
-    p = Promise.all([bitmap(TERRAIN(z, xx, y)), bitmap(IMAGERY(z, xx, y))]).then(([eb, img]) => {
+    const q = (kind: string, url: string) => loads.add(`ring:${kind}:${k}`, hostOf(url), () => this.tilePrio(z, x, y), () => bitmap(url));
+    p = Promise.all([q('t', TERRAIN(z, xx, y)), q('i', IMAGERY(z, xx, y))]).then(([eb, img]) => {
       let elev: Float32Array | null = null;
       if (eb) {
         this.sctx.drawImage(eb, 0, 0);
@@ -547,6 +572,7 @@ export class FarField {
       return { elev, img };
     });
     this.cache.set(k, p);
+    p.catch(() => this.cache.get(k) === p && this.cache.delete(k)); // dropped from the queue: fetch again if wanted later
     while (this.cache.size > MAX_CACHE) {
       const old = this.cache.keys().next().value!;
       void this.cache.get(old)!.then((t) => t.img?.close());
@@ -563,7 +589,8 @@ export class FarField {
     const x0 = cx - h, y0 = Math.max(0, Math.min(2 ** r.z - r.n, cy - h));
     const tiles: Array<Promise<CachedTile>> = [];
     for (let ty = 0; ty < r.n; ty++) for (let tx = 0; tx < r.n; tx++) tiles.push(this.tile(r.z, x0 + tx, y0 + ty));
-    const got = await Promise.all(tiles);
+    let got: CachedTile[];
+    try { got = await Promise.all(tiles); } catch { return; } // the ring moved on before its tiles came
     if (ac.signal.aborted || this.disposed) return;
     // Mid-blend, what's drawn is neither the old tiles nor the new: let the
     // blend finish first, then blend again from what's drawn now.

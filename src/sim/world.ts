@@ -171,11 +171,16 @@ export class World {
     }
   }
 
-  /** Download order: the window (nearest first), then the ring around it. */
-  private schedule() {
+  /** Set by the viewer: 0..1 for a tile offset (di east, dj north): how much
+   *  it lies the way the camera looks / moves, to fetch those first. */
+  bias: ((di: number, dj: number) => number) | null = null;
+
+  /** Download order: the window (nearest first), then the ring around it,
+   *  each ring the way the camera looks and moves first. */
+  schedule() {
     const want: Array<[number, number, number]> = [];
     for (let dj = -2; dj <= 2; dj++)
-      for (let di = -2; di <= 2; di++) want.push([this.ci + di, this.cj + dj, Math.max(Math.abs(di), Math.abs(dj)) * 10 + Math.abs(di) + Math.abs(dj)]);
+      for (let di = -2; di <= 2; di++) want.push([this.ci + di, this.cj + dj, Math.max(Math.abs(di), Math.abs(dj)) * 10 + Math.abs(di) + Math.abs(dj) - (di || dj ? 6 * (this.bias?.(di, dj) ?? 0) : 0)]);
     want.sort((a, b) => a[2] - b[2]);
     this.queue = want.flatMap(([i, j]) => ['t' + key(i, j), 'i' + key(i, j)]);
     this.pump();

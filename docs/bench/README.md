@@ -64,3 +64,24 @@ Visible triangles (scene traversal): 450 m low over town ≈ 0.9 M; 3 km up ≈ 
 
 Open: right after first view, before the sharp ring arrives, the coarsest ring
 (4 km pixels) shows near the camera and blends to z8 visibly (smooth, fast).
+
+## B4 + B6 (2026-12-02): b4-desktop.json, b6-desktop.json, b6-cpu4.json
+
+B4: one download queue (loadQueue.ts) for rings, buildings/trees data and
+close-up imagery: on screen / central / near first, sharper rings first,
+stale requests dropped, per-host limits; buildings and close-up imagery load
+around where the camera is heading; window tiles fetched the way it looks
+and moves. The sharp ring now arrives first, so the lumpy start is gone.
+B6: trees thin with distance (random subset per tile, kept ones larger;
+draw count per tile follows its nearest point); trees and buildings under
+~1.5 px dissolve.
+
+| run | p95 ms | frames >50 ms | worst ground step |
+|---|---|---|---|
+| cold-beach | 21 | 3 | 0.03 px |
+| zoom-in | 21 | 4 | 0.14 px |
+| low-pass | 20 | 5 | 1.3 px (window-data edit) |
+| cruise | 25 | 28 | 0.1 px |
+
+4× CPU: no jumps; stalls up to ~1.2 s remain (main-thread decode/mesh: B5).
+Visible triangles 3 km up ≈ 1.5 M (trees 0.54 → 0.40 M).
