@@ -13,6 +13,7 @@ import { Labels, flyTo, tilesUrl } from '@/sim/labels';
 import { Clouds } from '@/sim/clouds';
 import { Currents } from '@/sim/currents';
 import { Detail } from '@/sim/detail';
+import { CloseUp } from '@/sim/closeup';
 import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
 import { exploreHref, lastSpotCookie } from '@/lib/lastSpot';
@@ -188,6 +189,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
   const clouds = new Clouds(engine.scene);
   const currents = new Currents(engine.scene);
   const detail = new Detail(engine.scene, tilesUrl());
+  const closeup = new CloseUp(engine.scene, Math.min(window.innerWidth, window.innerHeight) < 700);
   exploreLayers = { labels, clouds, currents, detail };
   const plane = new Aircraft(engine.scene);
   explorePlane = plane;
@@ -198,12 +200,13 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     clouds.update();
     currents.update();
     detail.update();
+    closeup.update();
   };
   // Grabbing the view stops a flight.
   const stopFlight = () => { cancelFlight?.(); cancelFlight = null; };
   engine.scene.canvas.addEventListener('pointerdown', stopFlight);
   engine.scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
-  if (process.env.NODE_ENV !== 'production') (window as unknown as { __world: World }).__world = world;
+  if (process.env.NODE_ENV !== 'production') Object.assign(window, { __world: world, __closeup: closeup });
   let pending = { elev: false, image: false };
   let timer = 0;
   const flush = () => {
@@ -312,6 +315,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     clouds.dispose();
     currents.dispose();
     detail.dispose();
+    closeup.dispose();
     world.dispose();
   };
 }

@@ -518,6 +518,10 @@ export class Detail {
       const [x, y] = k.split('/').map(Number);
       const lon0 = lonOf(x), lat0 = latOf(y);
       const [px, pz] = far.toLocal(lon0, lat0);
+      // Off screen: not drawn (still kept, and fading in as if it were).
+      const [qx, qz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
+      const top = (Math.max(...t.probe) + 250) * s.exag;
+      t.group.visible = s.inView(px - 20, -50, pz - 20, qx + 20, top, qz + 20);
       t.group.position.set(px, 0, pz);
       t.group.scale.set(far.scale.x / t.scale[0], 1, far.scale.y / t.scale[1]);
       t.fade = Math.min(1, t.fade + dt / FADE_S);

@@ -2,6 +2,8 @@
 // adds the #version line (RawShaderMaterial + GLSL3).
 
 import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
+import { CLIP_GLSL } from './clipmap';
+import { CLOSEUP_GLSL } from './closeup';
 //
 // World space: x east (m), y up (m, vertically exaggerated), z south (m).
 // Grid row 0 is the north edge, so z = v * extentY.
@@ -442,7 +444,8 @@ float tileFadeAt(vec2 uv) {
 }
 `;
 
-const terrainVS = (height: boolean) => /* glsl */ `${COMMON}${TERRAIN_MORPH}
+// clip: one level of the explore-mode LOD (see clipmap.ts) instead of the full grid.
+const terrainVS = (height: boolean, clip = false) => /* glsl */ `${COMMON}${TERRAIN_MORPH}${clip ? CLIP_GLSL : ''}
 in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
@@ -450,12 +453,14 @@ out vec2 vUV;
 out vec3 vPos;
 out float vH;
 void main() {
-  float e = elevAt(ivec2(round(aUV * vec2(uSize - 1))));
-  vec2 xz = aUV * uExtent;
-  float k = smoothstep(0.0, 1.0, tileFadeAt(aUV));
+  ${clip
+    ? 'vec2 t = lodPoint(aUV); float e = lodVertexHeight(uLod, t); vec2 uvT = t / vec2(uSize - 1);'
+    : 'float e = elevAt(ivec2(round(aUV * vec2(uSize - 1)))); vec2 uvT = aUV;'}
+  vec2 xz = uvT * uExtent;
+  float k = smoothstep(0.0, 1.0, tileFadeAt(clamp(uvT, 0.0, 1.0)));
   if (k < 1.0) e = mix(underElev(xz, e), e, k);
   vec3 pos = vec3(xz.x, e * uExag, xz.y);
-  vUV = aUV;
+  vUV = uvT;
   vPos = pos;
   vH = e;
   ${height ? 'gl_Position = mapClip(xz);' : 'gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);'}
@@ -472,7 +477,19 @@ void main() {
   fragColor = vec4(vH, 0.0, 0.0, 1.0);
 }`;
 
-export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}
+// Explore-mode LOD levels: outside the window, or where a finer level draws, nothing.
+const CLIP_SKIP = /* glsl */ `
+bool clipSkip(vec2 uv) {
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return true;
+  return lodSkip(uv * vec2(uSize - 1));
+}
+`;
+const withClip = (fs: string) => fs.replace(/void main\(\) \{\n/, () => `${CLIP_GLSL}${CLIP_SKIP}void main() {\n  if (clipSkip(vUV)) discard;\n`);
+export const TERRAIN_CLIP_VS = terrainVS(false, true);
+export const TERRAIN_CLIP_HEIGHT_VS = terrainVS(true, true);
+export const TERRAIN_CLIP_HEIGHT_FS = withClip(TERRAIN_HEIGHT_FS);
+
+export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}${CLOSEUP_GLSL}
 in vec2 vUV;
 in vec3 vPos;
 uniform sampler2D uMask;
@@ -513,7 +530,7 @@ void main() {
 
   vec3 albedo;
   if (uUseImagery) {
-    vec3 img = texture(uImagery, vUV).rgb;
+    vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
     // Steep faces: imagery is smeared there, so blend toward rock.
     albedo = mix(img, vec3(0.52, 0.47, 0.40) * (0.8 + 0.4 * vnoise(vPos.xz * 0.2 + vPos.y * 0.3)), smoothstep(0.35, 0.7, slope) * 0.6);
     // Outside the aerial photo's coverage (offshore rocks) the image is black.
@@ -528,7 +545,7 @@ void main() {
   col *= 1.0 - 0.22 * uRain * step(uLevel, e);
   // Night: warm streetlights where the imagery looks built-up.
   if (uNight > 0.05 && uUseImagery && e > 1.0) {
-    vec3 img = texture(uImagery, vUV).rgb;
+    vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
     float sat = max(img.r, max(img.g, img.b)) - min(img.r, min(img.g, img.b));
     float built = smoothstep(0.12, 0.05, sat) * smoothstep(0.25, 0.5, dot(img, vec3(0.33)));
     vec2 cellId = floor(vPos.xz / 9.0);
@@ -874,3 +891,5 @@ void main() {
   float a = smoothstep(1.0, 0.25, r) * 0.9;
   outColor = vec4(applyFog(col, vPos), a);
 }`;
+
+export const TERRAIN_CLIP_FS = withClip(TERRAIN_FS);

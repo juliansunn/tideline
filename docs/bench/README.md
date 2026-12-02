@@ -42,3 +42,25 @@ jumps; new trees dissolve in over 1 s). Pops now counted in screen pixels.
 4× CPU: no jumps except a startup blend (coarsest ring → z8) right after
 first view on the low pass (smooth but fast, up to 18 px/frame). Triangles
 unchanged (5–8 M): cutting them is the clipmap step (B2 proper).
+
+## B2: detail where you look (2026-12-02): b2-desktop.json
+
+- Window terrain as LOD levels around the eye (clipmap.ts): 2.76 M → ~0.15–0.8 M
+  triangles, 6 m vertices near the camera (was 12 m everywhere), smooth morphs.
+- Off-screen culling: ring chunks (8×8 per ring), window LOD blocks (also
+  outside the window or under a finer level), building/tree tiles.
+- Close-up imagery (closeup.ts): USGS z16 (~1.9 m/px, ~4 km) and NAIP z17
+  (~0.5 m/px, ~1 km, via /api/closeup) blended in where magnified.
+
+Visible triangles (scene traversal): 450 m low over town ≈ 0.9 M; 3 km up ≈ 1.7 M
+(was 3.0 M / 3.3 M). renderer.info in the bench also counts ground-map passes.
+
+| run | first view s | settle s | p95 ms | worst ground step |
+|---|---|---|---|---|
+| cold-beach | 1.8 | 3.5 | 20 | 0.03 px |
+| zoom-in | 1.5 | — | 20 | 0.3 px |
+| low-pass | 1.7 | — | 22 | 11 px (startup coarse→z8 blend) |
+| cruise | 1.4 | 0.3 | 26 | 5.7 px (same) |
+
+Open: right after first view, before the sharp ring arrives, the coarsest ring
+(4 km pixels) shows near the camera and blends to z8 visibly (smooth, fast).

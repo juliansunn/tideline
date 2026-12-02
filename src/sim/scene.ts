@@ -4,8 +4,10 @@
 
 import * as THREE from 'three';
 import {
-  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_HEIGHT_FS, TERRAIN_HEIGHT_VS, TERRAIN_VS, WATER_FS, WATER_VS,
+  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
+  TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
+import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { GroundMap } from './groundMap';
 import type { LightMap } from './lighting';
 import { shiftGrid } from './shift';
@@ -21,6 +23,25 @@ export type OrbitCamera = { target: [number, number, number]; yaw: number; pitch
 export type Pick = { x: number; z: number; u: number; v: number; cell: number };
 
 /** A grid of UVs in [0,1]², indexed as triangles. Uses a custom `aUV` attribute, no positions. */
+/** Cells [i0, i1) × [j0, j1) of a cols × cols vertex grid, with the grid's own aUV (0..1). */
+function gridBlock(cols: number, i0: number, i1: number, j0: number, j1: number): THREE.BufferGeometry {
+  const w = i1 - i0 + 1, h = j1 - j0 + 1;
+  const uv = new Float32Array(w * h * 2);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { uv[(y * w + x) * 2] = (i0 + x) / (cols - 1); uv[(y * w + x) * 2 + 1] = (j0 + y) / (cols - 1); }
+  const idx = new Uint32Array((w - 1) * (h - 1) * 6);
+  let k = 0;
+  for (let y = 0; y < h - 1; y++)
+    for (let x = 0; x < w - 1; x++) {
+      const a = y * w + x, b = a + 1, c = a + w, d = c + 1;
+      idx[k++] = a; idx[k++] = c; idx[k++] = b; idx[k++] = b; idx[k++] = c; idx[k++] = d;
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('aUV', new THREE.BufferAttribute(uv, 2));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
+  return g;
+}
+
 function gridGeometry(cols: number, rows: number): THREE.BufferGeometry {
   const uv = new Float32Array(cols * rows * 2);
   for (let y = 0; y < rows; y++)
@@ -110,7 +131,7 @@ export class Scene {
   sky: SkyState = skyState({ alt: 20, az: 250 }, { alt: -20, az: 0 }, 0, CLEAR);
   camera: OrbitCamera;
 
-  private renderer: THREE.WebGLRenderer;
+  readonly renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private view = new THREE.PerspectiveCamera(45, 1, 1, 80000);
   private terrainMat: THREE.RawShaderMaterial;
@@ -178,7 +199,9 @@ export class Scene {
         const vert = (ci: number, cj: number) =>
           this.elev[Math.round((cj / (rows - 1)) * (h - 1)) * w + Math.round((ci / (cols - 1)) * (w - 1))];
         const cols = Math.ceil(w / step), rows = Math.ceil(h / step);
-        let gh = gridMeshHeight(u, v, cols, rows, vert);
+        let gh = this.clip
+          ? clipHeight(this.clip, u * (w - 1), v * (h - 1), this.elevTexel)
+          : gridMeshHeight(u, v, cols, rows, vert);
         // Still growing out of the ring under it (see TERRAIN_VS).
         if (f < 1 && this.far) {
           const [lon, lat] = this.far.lonLat(x, z);
@@ -255,7 +278,13 @@ export class Scene {
   /** Debug (bench): the last window-morph sample: fade, window height, ring height, ring zoom. */
   lastMorph: [number, number, number, number] | null = null;
   private ringMap: GroundMap | null = null;
-  private heightWindow: THREE.Mesh | null = null;
+  /** Explore mode: the window terrain's LOD levels (see clipmap.ts), and the same for the ground map. */
+  private clip: ClipState | null = null;
+  /** Per level: its blocks (drawn when they can be seen and a finer level doesn't cover them). */
+  private clipBlocks: Array<Array<{ mesh: THREE.Mesh; i0: number; i1: number; j0: number; j1: number }>> = [];
+  private heightWindow: THREE.Group | null = null;
+  private readonly elevTexel = (x: number, y: number) =>
+    this.elev[Math.min(this.height - 1, Math.max(0, Math.round(y))) * this.width + Math.min(this.width - 1, Math.max(0, Math.round(x)))];
   /** Explore mode: which window tiles are loaded (see World.tileReady). With
    *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
   setTileReady(ready: number[], snap = false) {
@@ -275,9 +304,10 @@ export class Scene {
     this.height = height;
     this.extent = extent;
     this.gridRows = opts.waterGrid;
-    let mn = Infinity;
-    for (let i = 0; i < elev.length; i++) mn = Math.min(mn, elev[i]);
+    let mn = Infinity, mxe = -Infinity;
+    for (let i = 0; i < elev.length; i++) { mn = Math.min(mn, elev[i]); mxe = Math.max(mxe, elev[i]); }
     this.minElev = mn;
+    this.maxElev = mxe;
     this.camera = { target: [extent[0] / 2, 0, extent[1] / 2], yaw: 0, pitch: 0.55, distance: 4000 };
     stats.busy.window = () => (this.nearOn ? this.tileTarget.filter((v) => v < 1).length : 0);
     stats.busy.rings = () => this.far?.busy(this.viewRange) ?? 0;
@@ -377,6 +407,19 @@ export class Scene {
       // Ground maps (explore mode, see groundMap.ts): the one being drawn,
       // and the rings-only one the window's tiles grow out of.
       uGDraw: { value: new THREE.Vector3(0, 0, 1) },
+      // Close-up imagery levels (closeup.ts); off until a CloseUp drives them.
+      uClose0: { value: null },
+      uClose1: { value: null },
+      uCloseFade0: { value: null },
+      uCloseFade1: { value: null },
+      uCloseMap0: { value: new THREE.Vector4(0, 0, 1, 1) },
+      uCloseMap1: { value: new THREE.Vector4(0, 0, 1, 1) },
+      uCloseSlot0: { value: new THREE.Vector4(0, 0, 0, 1) },
+      uCloseSlot1: { value: new THREE.Vector4(0, 0, 0, 1) },
+      uLodN: { value: 256 },
+      uLodS0: { value: 1 },
+      uLodEye: { value: new THREE.Vector3() },
+      uLodC: { value: Array.from({ length: MAX_LEVELS }, () => new THREE.Vector2()) },
       uRingMap: { value: null },
       uRMap: { value: new THREE.Vector3(0, 0, 1) },
       uROn: { value: 0 },
@@ -517,28 +560,96 @@ export class Scene {
       const small = Math.min(window.innerWidth, window.innerHeight) < 700;
       this.far = new FarField(this.uniforms, small);
       this.scene.add(this.far.group);
-      const hMat = new THREE.RawShaderMaterial({
-        glslVersion: THREE.GLSL3, vertexShader: TERRAIN_HEIGHT_VS, fragmentShader: TERRAIN_HEIGHT_FS,
-        uniforms: this.uniforms, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
-      });
-      this.heightWindow = new THREE.Mesh(this.meshes.terrain.geometry, hMat);
-      this.heightWindow.frustumCulled = false;
-      this.heightWindow.renderOrder = 100;
       const draw = this.uniforms.uGDraw as THREE.IUniform<THREE.Vector3>;
       this.groundMap = new GroundMap(this.renderer, draw, small);
       this.ringMap = new GroundMap(this.renderer, draw, small);
       Object.assign(this.uniforms, this.ringMap.as({ tex: 'uRingMap', map: 'uRMap', on: 'uROn', size: 'uRSize' }));
-      this.disposables.push(hMat, this.groundMap, this.ringMap);
+      this.disposables.push(this.groundMap, this.ringMap);
+      this.buildClip(small ? 160 : 256);
       // The rings carry on where the window ends: no haze wall at its edge.
       this.uniforms.uEdgeFade.value = 0;
     }
     this.far.setWindow(bbox, this.extent);
   }
 
+  /** Explore mode: the window terrain as LOD levels around the eye (clipmap.ts),
+   *  replacing the full-resolution grid; each level also draws into the ground map. */
+  private buildClip(n: number) {
+    const s0 = 1;
+    let levels = 1;
+    while (levels < MAX_LEVELS && n * s0 * 2 ** (levels - 1) < 2 * Math.max(this.width, this.height)) levels++;
+    this.clip = { n, s0, levels, eye: [this.width / 2, this.height / 2], hEye: 0, centres: [] };
+    placeLevels(this.clip);
+    this.uniforms.uLodN.value = n;
+    this.uniforms.uLodS0.value = s0;
+    const geom = gridGeometry(n + 1, n + 1);
+    const B = 8, step = n / B;
+    const blocks: Array<{ g: THREE.BufferGeometry; i0: number; i1: number; j0: number; j1: number }> = [];
+    for (let bj = 0; bj < B; bj++) for (let bi = 0; bi < B; bi++) {
+      const i0 = bi * step, i1 = (bi + 1) * step, j0 = bj * step, j1 = (bj + 1) * step;
+      blocks.push({ g: gridBlock(n + 1, i0, i1, j0, j1), i0, i1, j0, j1 });
+    }
+    this.disposables.push(...blocks.map((b) => b.g));
+    this.heightWindow = new THREE.Group();
+    for (let l = 0; l < levels; l++) {
+      const u = { ...this.uniforms, uLod: { value: l } };
+      const mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: TERRAIN_CLIP_VS, fragmentShader: TERRAIN_CLIP_FS, uniforms: u });
+      this.clipBlocks.push(blocks.map((b) => {
+        const mesh = new THREE.Mesh(b.g, mat);
+        mesh.frustumCulled = false;
+        this.scene.add(mesh);
+        return { mesh, i0: b.i0, i1: b.i1, j0: b.j0, j1: b.j1 };
+      }));
+      const hMat = new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3, vertexShader: TERRAIN_CLIP_HEIGHT_VS, fragmentShader: TERRAIN_CLIP_HEIGHT_FS,
+        uniforms: u, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+      });
+      const hMesh = new THREE.Mesh(geom, hMat);
+      hMesh.frustumCulled = false;
+      hMesh.renderOrder = 100;
+      this.heightWindow.add(hMesh);
+      this.disposables.push(mat, hMat);
+    }
+    this.disposables.push(geom);
+    this.meshes.terrain.visible = false;
+  }
+
+  /** Per frame: put the LOD levels under the eye. */
+  private updateClip(eye: [number, number, number]) {
+    const c = this.clip;
+    if (!c) return;
+    const cellX = this.extent[0] / (this.width - 1);
+    c.eye = [(eye[0] / this.extent[0]) * (this.width - 1), (eye[2] / this.extent[1]) * (this.height - 1)];
+    const g = this.groundAt(eye[0], eye[2]);
+    c.hEye = Math.max(0, (eye[1] - Math.max(g ?? 0, this.level) * this.exag) / cellX);
+    placeLevels(c);
+    (this.uniforms.uLodEye.value as THREE.Vector3).set(c.eye[0], c.eye[1], c.hEye);
+    const cs = this.uniforms.uLodC.value as THREE.Vector2[];
+    c.centres.forEach((p, l) => cs[l].set(p[0], p[1]));
+    // Blocks: skip those outside the window, under the finer level's kept
+    // area, or out of view (the ground map draws whole levels).
+    const W = this.width - 1, H = this.height - 1, ex = this.extent[0] / W, ez = this.extent[1] / H;
+    const y0 = (Math.min(this.minElev, this.level) - 10) * this.exag, y1 = (this.maxElev + 250) * this.exag;
+    this.clipBlocks.forEach((blocks, l) => {
+      const shown = this.nearOn && levelShown(c, l);
+      this.heightWindow!.children[l].visible = shown;
+      const s = spacing(c, l), [cx, cy] = c.centres[l];
+      const keep = l > 0 && c.hEye < M1 * half(c, l - 1) ? M1 * half(c, l - 1) : 0;
+      for (const b of blocks) {
+        if (!shown) { b.mesh.visible = false; continue; }
+        const tx0 = cx + (b.i0 - c.n / 2) * s, tx1 = cx + (b.i1 - c.n / 2) * s, ty0 = cy + (b.j0 - c.n / 2) * s, ty1 = cy + (b.j1 - c.n / 2) * s;
+        const outside = tx1 < 0 || ty1 < 0 || tx0 > W || ty0 > H;
+        const covered = keep > 0 && tx0 > c.eye[0] - keep && tx1 < c.eye[0] + keep && ty0 > c.eye[1] - keep && ty1 < c.eye[1] + keep;
+        b.mesh.visible = !outside && !covered && this.inView(Math.max(0, tx0) * ex, y0, Math.max(0, ty0) * ez, Math.min(W, tx1) * ex, y1, Math.min(H, ty1) * ez);
+      }
+    });
+  }
+
   /** The elevation array was edited in place (explore mode streaming). */
   elevChanged() {
-    let mn = Infinity;
-    for (let i = 0; i < this.elev.length; i += 7) mn = Math.min(mn, this.elev[i]);
+    let mn = Infinity, mxe = -Infinity;
+    for (let i = 0; i < this.elev.length; i += 7) { mn = Math.min(mn, this.elev[i]); mxe = Math.max(mxe, this.elev[i]); }
+    this.maxElev = mxe;
     this.minElev = mn;
     this.elevTex.needsUpdate = true;
   }
@@ -664,8 +775,28 @@ export class Scene {
     return eye;
   }
 
+  /** The camera's view volume this frame (local coords; see inView). */
+  readonly frustum = new THREE.Frustum();
+  private frustumM = new THREE.Matrix4();
+  private boxTmp = new THREE.Box3();
+  /** Whether a local box (min x, y, z, max x, y, z; y as drawn before the
+   *  Earth's curvature) can be on screen, allowing for the curvature drop. */
+  inView(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) {
+    const e = this.uniforms.uEye.value as THREE.Vector3;
+    const dx = Math.max(x0 - e.x, 0, e.x - x1), dz = Math.max(z0 - e.z, 0, e.z - z1);
+    const fx = Math.max(Math.abs(x0 - e.x), Math.abs(x1 - e.x)), fz = Math.max(Math.abs(z0 - e.z), Math.abs(z1 - e.z));
+    const dropMin = (dx * dx + dz * dz) / 12742000, dropMax = (fx * fx + fz * fz) / 12742000;
+    this.boxTmp.min.set(x0, y0 - dropMax, z0);
+    this.boxTmp.max.set(x1, y1 - dropMin, z1);
+    return this.frustum.intersectsBox(this.boxTmp);
+  }
+  /** Highest point of the window's elevation (m), for view tests. */
+  maxElev = 1000;
+
   render(time: number) {
     const eye = this.syncCamera();
+    this.frustumM.multiplyMatrices(this.view.projectionMatrix, this.view.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.frustumM);
     const now = performance.now() / 1000;
     const dt = this.lastRender ? Math.min(0.1, now - this.lastRender) : 0;
     this.lastRender = now;
@@ -749,15 +880,17 @@ export class Scene {
       const want = this.camera.distance < Scene.NEAR_MAX && inside;
       this.winFade = want ? Math.min(1, this.winFade + bdt / Scene.TILE_FADE_S) : Math.max(0, this.winFade - bdt / Scene.TILE_FADE_S);
       this.nearOn = this.winFade > 0;
-      for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn;
+      for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn && (k === 'water' || !this.clip);
       if (this.labelBox) this.labelBox.style.display = this.nearOn ? '' : 'none';
     }
     for (let i = 0; i < 9; i++) fades[i] = this.tileProg[i] * (this.far ? this.winFade : 1);
     if (this.far) {
       const [tx, , tz] = this.camera.target;
       // The rings draw under window tiles that aren't in yet (see FarField).
-      this.far.update(tx, tz, this.viewRange, this.nearOn);
+      this.far.exag = this.exag;
+      this.far.update(tx, tz, this.viewRange, this.nearOn, (...b) => this.inView(...b));
     }
+    this.updateClip(eye);
     this.placeLabels();
     this.onRender?.();
     if (this.groundMap && this.ringMap && this.far && this.heightWindow) {
@@ -766,9 +899,11 @@ export class Scene {
       const ringSig = `${this.far.signature()}|${this.level.toFixed(2)}`;
       this.ringMap.place(this.extent[0] / 2, this.extent[1] / 2, Math.max(this.extent[0], this.extent[1]) * 1.04);
       this.ringMap.update(ringSig, [this.far.heightGroup]);
-      this.heightWindow.geometry = this.meshes.terrain.geometry;
       this.heightWindow.visible = this.nearOn;
-      this.groundMap.update(`${ringSig}|${fades.map((f) => f.toFixed(3)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}`, [this.far.heightGroup, this.heightWindow]);
+      // The LOD surface shifts a little as the eye moves: redraw in steps.
+      const c = this.clip;
+      const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
+      this.groundMap.update(`${ringSig}|${fades.map((f) => f.toFixed(3)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
     }
     this.renderer.render(this.scene, this.view);
     if (sk.rain > 0.01) {

@@ -234,6 +234,28 @@ function gridGeometry(n: number) {
   return g;
 }
 
+/** Cells [i0, i1) × [j0, j1) of a grid × grid ring mesh, with the mesh's own aUV. */
+function gridBlock(n: number, i0: number, i1: number, j0: number, j1: number) {
+  const w = i1 - i0 + 1, h = j1 - j0 + 1;
+  const uv = new Float32Array(w * h * 2);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { uv[(y * w + x) * 2] = (i0 + x) / (n - 1); uv[(y * w + x) * 2 + 1] = (j0 + y) / (n - 1); }
+  const idx = new Uint32Array((w - 1) * (h - 1) * 6);
+  let k = 0;
+  for (let y = 0; y < h - 1; y++)
+    for (let x = 0; x < w - 1; x++) {
+      const a = y * w + x, b = a + 1, c = a + w, d = c + 1;
+      idx[k++] = a; idx[k++] = c; idx[k++] = b; idx[k++] = b; idx[k++] = c; idx[k++] = d;
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('aUV', new THREE.BufferAttribute(uv, 2));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
+  return g;
+}
+/** Chunks per ring side: each is drawn only when it can be on screen. */
+const CHUNKS = 8;
+export type InView = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) => boolean;
+
 async function bitmap(url: string): Promise<ImageBitmap | null> {
   try {
     const r = await fetch(url);
@@ -245,6 +267,8 @@ async function bitmap(url: string): Promise<ImageBitmap | null> {
 }
 
 /** Bilinear at (u, v) of a size × size grid, as the shader's texElev. */
+const latOfMerc = (my: number) => (Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) * 180) / Math.PI;
+
 function bilinear(e: Float32Array, size: number, u: number, v: number) {
   const fx = Math.min(size - 1, Math.max(0, u * size - 0.5)), fy = Math.min(size - 1, Math.max(0, v * size - 0.5));
   const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(size - 1, x0 + 1), y1 = Math.min(size - 1, y0 + 1);
@@ -279,6 +303,10 @@ type Ring = {
   morph: number;
   /** the tiles before the last load, kept while blending from them */
   prev: { elev: Float32Array; elevTex: THREE.DataTexture; imgTex: THREE.CanvasTexture; merc: readonly [number, number, number, number]; size: number } | null;
+  /** the visible pass, in chunks (u0..u1, v0..v1 of the ring's uv); mesh draws the height pass only */
+  chunks: Array<{ mesh: THREE.Mesh; u0: number; u1: number; v0: number; v1: number }>;
+  /** highest elevation in the ring's tiles (m) */
+  maxE: number;
   /** the coarser ring blended from, fixed when a blend starts (switching mid-blend would jump) */
   par: Ring | null;
   /** the same mesh with the height-pass material (see groundMap.ts) */
@@ -303,6 +331,8 @@ export class FarField {
   /** The rings with the height-pass material, coarse first (see groundMap.ts). */
   readonly heightGroup = new THREE.Group();
   private lastUpdate = 0;
+  /** vertical exaggeration (for view tests), set by the scene */
+  exag = 2;
   private blankElev = blank();
   private blankImg = new THREE.CanvasTexture(document.createElement('canvas'));
   private rings: Ring[] = [];
@@ -374,10 +404,22 @@ export class FarField {
         glslVersion: THREE.GLSL3, vertexShader: ringVS(true), fragmentShader: HEIGHT_FS,
         uniforms: mat.uniforms, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
       });
+      const chunks: Ring['chunks'] = [];
+      for (let cj = 0; cj < CHUNKS; cj++) for (let ci = 0; ci < CHUNKS; ci++) {
+        const i0 = Math.floor((ci * (grid - 1)) / CHUNKS), i1 = Math.floor(((ci + 1) * (grid - 1)) / CHUNKS);
+        const j0 = Math.floor((cj * (grid - 1)) / CHUNKS), j1 = Math.floor(((cj + 1) * (grid - 1)) / CHUNKS);
+        const cm = new THREE.Mesh(gridBlock(grid, i0, i1, j0, j1), mat);
+        cm.frustumCulled = false;
+        cm.visible = false;
+        cm.renderOrder = mesh.renderOrder;
+        this.group.add(cm);
+        chunks.push({ mesh: cm, u0: i0 / (grid - 1), u1: i1 / (grid - 1), v0: j0 / (grid - 1), v1: j1 / (grid - 1) });
+      }
+      this.group.remove(mesh);
       const hMesh = new THREE.Mesh(mesh.geometry, hMat);
       hMesh.frustumCulled = false;
       hMesh.visible = false;
-      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', loadedKey: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1], shown: false, morph: 0, prev: null, par: null, hMesh, hMat });
+      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', loadedKey: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1], shown: false, morph: 0, prev: null, par: null, hMesh, hMat, chunks, maxE: 1000 });
     }
     // Coarse first, so finer rings overwrite them in the ground map.
     [...this.rings].reverse().forEach((r, i) => { r.hMesh.renderOrder = i; this.heightGroup.add(r.hMesh); });
@@ -418,7 +460,7 @@ export class FarField {
   /** Per frame: centre the rings on what the camera looks at, show the ones
    *  that matter at this distance, and cut each ring's hole to whatever draws
    *  inside it (the next ring in, or the detailed window when it is on). */
-  update(x: number, z: number, distance: number, nearOn: boolean) {
+  update(x: number, z: number, distance: number, nearOn: boolean, inView?: InView) {
     const [lon, lat] = this.lonLat(x, z);
     const now = performance.now() / 1000;
     const dt = this.lastUpdate ? Math.min(1 / 30, now - this.lastUpdate) : 0; // a stall pauses blends (see Scene.render)
@@ -445,6 +487,18 @@ export class FarField {
       }
       if (r.prev && r.morph >= 1) this.dropPrev(r);
       r.mesh.visible = r.hMesh.visible = r.shown;
+      // Chunks that can't be on screen aren't drawn (curvature allowed for in inView).
+      const yTop = Math.max(r.maxE, r.par?.maxE ?? 0, r.prev ? r.maxE : 0) * (this.exag ?? 2) + 50;
+      const yBot = -200;
+      for (const c of r.chunks) {
+        if (!r.shown) { c.mesh.visible = false; continue; }
+        if (!inView) { c.mesh.visible = true; continue; }
+        const m = r.merc;
+        const mx0 = m[0] + c.u0 * (m[2] - m[0]), mx1 = m[0] + c.u1 * (m[2] - m[0]);
+        const my0 = m[1] + c.v0 * (m[3] - m[1]), my1 = m[1] + c.v1 * (m[3] - m[1]);
+        const [ax, az] = this.toLocal(mx0 * 360 - 180, latOfMerc(my0)), [bx, bz] = this.toLocal(mx1 * 360 - 180, latOfMerc(my1));
+        c.mesh.visible = inView(Math.min(ax, bx), yBot, Math.min(az, bz), Math.max(ax, bx), yTop, Math.max(az, bz));
+      }
       const u = r.mat.uniforms;
       u.uMorph.value = r.morph;
       u.uHasPrev.value = r.prev ? 1 : 0;
@@ -569,6 +623,9 @@ export class FarField {
     u.uHasImg.value = imgs > 0 ? 1 : 0;
     r.elev = elev;
     r.merc = merc;
+    let mxE = 0;
+    for (let i = 0; i < elev.length; i += 3) if (elev[i] > mxE) mxE = elev[i];
+    r.maxE = mxE;
     if (r.shown) stats.note('ring' + r.z);
     r.loaded = true;
     r.loadedKey = `${r.z}/${cx}/${cy}`;
@@ -627,6 +684,7 @@ export class FarField {
     for (const r of this.rings) {
       this.dropPrev(r);
       r.hMat.dispose();
+      for (const c of r.chunks) c.mesh.geometry.dispose();
       r.abort?.abort();
       r.mesh.geometry.dispose();
       r.mat.dispose();
