@@ -400,7 +400,7 @@ export class Detail {
     const now = performance.now() / 1000;
     const dt = this.last ? Math.min(0.1, now - this.last) : 0;
     this.last = now;
-    const d = s.camera.distance;
+    const d = s.viewRange;
     const show = this.enabled ? 1 - THREE.MathUtils.smoothstep(d, DETAIL_MAX - 1000, DETAIL_MAX) : 0;
     // Tile key → whether it gets trees, nearest first. The block grows with
     // the camera distance: looking across, buildings go out to the haze.

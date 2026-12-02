@@ -167,7 +167,8 @@ export class Labels {
     this.host.style.display = '';
     const cam = s.camera;
     const [lon, lat] = far.lonLat(cam.target[0], cam.target[2]);
-    const keys = this.want(lon, lat, cam.distance);
+    const range = s.viewRange;
+    const keys = this.want(lon, lat, range);
     const key = keys.join('|');
     if (key !== this.wanted) {
       this.wanted = key;
@@ -179,7 +180,7 @@ export class Labels {
     const eye = s.eyePos();
     const w = s.canvas.clientWidth, h = s.canvas.clientHeight;
     const taken: Array<[number, number, number, number]> = [];
-    const maxDist = Math.max(cam.distance * 5, 15000);
+    const maxDist = Math.max(range * 5, 15000);
     // Heights are re-sampled when the window switches on or off.
     const hKey = s.nearOn ? 1 : 0;
     this.frame++;

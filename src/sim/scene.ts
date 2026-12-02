@@ -140,7 +140,8 @@ export class Scene {
   private labelBox: HTMLDivElement | null = null;
   private labels: Array<{ el: HTMLDivElement; pos: THREE.Vector3; u: number; v: number }> = [];
   private tmpV = new THREE.Vector3();
-  showFocus = true;
+  /** Surf-peak dots and labels along the shore: off by default (tap the shore for the numbers). */
+  showFocus = false;
   private far: FarField | null = null;
   get farField() {
     return this.far;
@@ -201,6 +202,15 @@ export class Scene {
   /** Camera position (local metres). */
   eyePos() {
     return this.uniforms.uEye.value as THREE.Vector3;
+  }
+  /** Flying: the camera target is the aircraft, not the ground. */
+  flying = false;
+  /** How far the view reaches: the camera distance, or the eye's height
+   *  above the ground when that's more (a chase camera high up). */
+  get viewRange() {
+    const e = this.eye();
+    const g = this.groundAt(e[0], e[2]);
+    return Math.max(this.camera.distance, e[1] - Math.max(g ?? 0, this.level) * this.exag);
   }
   /** Explore mode: the camera roams freely and can zoom out to the continent. */
   explore = false;
@@ -665,7 +675,8 @@ export class Scene {
       }));
     const sw = u.uSwell.value as THREE.Vector4[];
     const sd = u.uSwellDir.value as THREE.Vector2[];
-    const agl = eye[1] - this.camera.target[1];
+    const under = this.groundAt(this.camera.target[0], this.camera.target[2]);
+    const agl = eye[1] - Math.max(under ?? 0, this.level) * this.exag;
     this.waveFade = 1 - THREE.MathUtils.smoothstep(agl, Scene.WAVES_MAX - 1500, Scene.WAVES_MAX);
     for (let i = 0; i < 3; i++) {
       const s = this.swells[i];
@@ -686,7 +697,7 @@ export class Scene {
       for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn;
       if (this.labelBox) this.labelBox.style.display = this.nearOn ? '' : 'none';
       // The rings draw under window tiles that aren't in yet (see FarField).
-      this.far.update(tx, tz, this.camera.distance, this.nearOn);
+      this.far.update(tx, tz, this.viewRange, this.nearOn);
     }
     this.placeLabels();
     this.onRender?.();

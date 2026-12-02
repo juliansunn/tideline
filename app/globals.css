@@ -353,6 +353,30 @@ button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-
   background: var(--panel); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--line); opacity: 0.6;
 }
 .layer-chips button[aria-pressed='true'] { opacity: 1; border-color: var(--sea); }
+.layer-chips button.fly { opacity: 1; border-color: var(--sea); background: color-mix(in srgb, var(--sea) 30%, var(--panel)); }
+.flight-hud { position: fixed; inset: auto 0 14px 0; display: grid; justify-items: center; gap: 6px; z-index: 5; pointer-events: none; color: var(--ink); }
+.flight-hud > * { pointer-events: auto; }
+.flight-inst { display: flex; gap: 14px; align-items: end; padding: 8px 14px; border-radius: 12px; background: var(--panel); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--line); }
+.flight-inst div { display: grid; justify-items: center; min-width: 56px; }
+.flight-inst span { font: 700 22px var(--font-mono, ui-monospace, monospace); font-variant-numeric: tabular-nums; }
+.flight-inst small { font-size: 11px; opacity: 0.7; }
+.flight-inst .thr { min-width: 18px; width: 14px; height: 40px; position: relative; border: 1px solid var(--line); border-radius: 4px; align-self: center; }
+.flight-inst .thr i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--sea); border-radius: 3px; }
+.flight-inst .thr small { position: absolute; bottom: -16px; }
+.flight-status { font: 700 14px var(--font-mono, monospace); letter-spacing: 0.1em; padding: 2px 10px; border-radius: 6px; background: #c9a227; color: #111; }
+.flight-status.bad { background: #c0392b; color: #fff; }
+.flight-keys { margin: 0; font-size: 12px; padding: 4px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); }
+.flight-exit { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); font: 600 13px inherit; padding: 6px 14px; border-radius: 999px; cursor: pointer; color: var(--ink); background: var(--panel); border: 1px solid var(--sea); }
+.flight-touch { display: none; }
+@media (pointer: coarse) {
+  .flight-keys { display: none; }
+  .flight-touch { display: flex; position: fixed; left: 14px; right: 14px; bottom: 90px; justify-content: space-between; align-items: end; pointer-events: none; }
+  .flight-touch > * { pointer-events: auto; }
+  .flight-touch .stick { width: 110px; height: 110px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); display: grid; place-items: center; touch-action: none; }
+  .flight-touch .stick b { width: 40px; height: 40px; border-radius: 50%; background: var(--sea); }
+  .flight-touch .thr-btns { display: grid; gap: 8px; }
+  .flight-touch .thr-btns button { padding: 10px 14px; border-radius: 10px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
+}
 .world-layers .world-brand { all: unset; cursor: pointer; font: 700 15px var(--font-display); text-transform: uppercase; letter-spacing: 0.03em; color: var(--ink); }
 .world-layers.closed > :not(.world-brand) { display: none; }
 .world-layers .fine-link { font-size: 12px; color: var(--sea); text-decoration: none; font-weight: 600; margin-top: 2px; }

@@ -6,7 +6,7 @@ import { TideChart } from './chart';
 import { findOceanSeeds, flood, markIntertidal, reachMask, MAX_SWASH_M, type FloodScratch } from './flood';
 import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
-import { surfFocus } from './focus';
+import { surfFocus, type Focus } from './focus';
 import { surfRange } from '../lib/impactMap';
 import { attachOrbit } from './orbit';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
@@ -70,7 +70,7 @@ export type Snapshot = {
   waveSpeed: number;
   layers: Layers;
   hasImagery: boolean;
-  probe: null | { left: number; top: number; elev: string; state: string; spans: string };
+  probe: null | { left: number; top: number; elev: string; state: string; spans: string; surf?: string };
 };
 
 export type EngineData = {
@@ -123,6 +123,8 @@ export class Engine {
   private reduceMotion: boolean;
   private probeAt: { x: number; y: number; cell: number } | null = null;
   private probeText: Snapshot['probe'] = null;
+  /** Latest breaking heights along the shore (for tapping the waterline). */
+  private shoreFocus: Focus | null = null;
   private forecast: MarineHourLike[] = [];
   private calib = 1;
   private slots: Slots = [null, null, null];
@@ -491,6 +493,7 @@ export class Engine {
           this.focusPending = false;
           if (m.id !== this.focusId) return;
           if (!m.focus) { this.focusKey = ''; return; } // fields not ready yet: ask again
+          this.shoreFocus = m.focus;
           this.scene.setFocus(m.focus, (h) => surfRange(h / 0.3048));
           if (this.scene.showSwash) this.updateFlood(true); // runup now varies along the shore
           return;
@@ -580,6 +583,7 @@ export class Engine {
       return;
     }
     const focus = surfFocus(this.waveGrid, this.level, this.fields, swells);
+    this.shoreFocus = focus;
     this.scene.setFocus(focus, (h) => surfRange(h / 0.3048));
   }
 
@@ -707,6 +711,26 @@ export class Engine {
     this.emit(true);
   }
 
+  /** Breaking waves at the nearest stretch of waterline within ~250 m of a cell. */
+  private surfAt(cell: number): string | undefined {
+    const f = this.shoreFocus;
+    if (!f || this.scene.waveFade <= 0) return undefined;
+    const { width, height } = this.scene;
+    const [ex, ez] = this.scene.extent;
+    const u = (cell % width) / (width - 1), v = Math.floor(cell / width) / (height - 1);
+    let best = -1, bd = 250;
+    for (let i = 0; i < f.points.length; i += 3) {
+      const d = Math.hypot((f.points[i] - u) * ex, (f.points[i + 1] - v) * ez);
+      if (d < bd) { bd = d; best = i; }
+    }
+    if (best < 0) return undefined;
+    const h = f.points[best + 2];
+    const peak = f.peaks.some((p) => Math.hypot((p.u - f.points[best]) * ex, (p.v - f.points[best + 1]) * ez) < 200);
+    const rel = f.median > 0 ? h / f.median : 1;
+    const vs = rel > 1.25 ? 'bigger than most of this coast' : rel < 0.75 ? 'smaller than most of this coast' : 'about average for this coast';
+    return `Waves breaking here: ${surfRange(h / 0.3048)}, ${vs}${peak ? ' · a surf peak' : ''}.`;
+  }
+
   private renderProbe() {
     if (!this.probeAt) return;
     const { x, y, cell } = this.probeAt;
@@ -734,6 +758,7 @@ export class Engine {
       elev: `${ft(e)} · ${e.toFixed(2)} m`,
       state,
       spans: text,
+      surf: this.surfAt(cell),
     };
   }
 
@@ -807,6 +832,8 @@ export class Engine {
     });
   }
 
+  /** Called each frame before the camera is settled (the aircraft flies here). */
+  onFrame: ((dt: number) => void) | null = null;
   private camGround: number | null = null;
   private camFloor: number | null = null;
 
@@ -823,11 +850,11 @@ export class Engine {
     const r = Math.min(cam.distance * 0.15, 4000);
     const g = (at(tx, tz) * 2 + at(tx + r, tz) + at(tx - r, tz) + at(tx, tz + r) + at(tx, tz - r)) / 6;
     this.camGround = ease(this.camGround, g * exag, 0.3);
-    cam.target[1] = this.camGround;
+    if (!scene.flying) cam.target[1] = this.camGround;
     // The eye: the highest ground near it, plus a margin.
     const [ex, ey, ez] = scene.eye();
     const m = 80;
-    const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + 60;
+    const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + (scene.flying ? 4 : 60);
     this.camFloor = ease(this.camFloor, under, this.camFloor !== null && under > this.camFloor ? 0.12 : 0.8);
     if (ey < this.camFloor) cam.pitch = Math.min(1.45, Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)));
   }
@@ -866,6 +893,7 @@ export class Engine {
     this.updateSky();
     this.requestLight(false);
     this.govern(nowMs);
+    this.onFrame?.(dt);
     this.followGround(dt);
 
     this.updateFlood();

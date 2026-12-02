@@ -109,7 +109,7 @@ export class Currents {
     const now = performance.now() / 1000;
     const dt = this.last ? Math.min(0.1, now - this.last) : 0;
     this.last = now;
-    const d = s.camera.distance;
+    const d = s.viewRange;
     this.lines.visible = this.enabled && !!far && this.total > 0 && d > CURRENTS_MIN;
     if (!this.lines.visible || !far) return;
     const [tlon, tlat] = far.lonLat(s.camera.target[0], s.camera.target[2]);

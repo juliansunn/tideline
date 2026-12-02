@@ -12,7 +12,7 @@ export function attachOrbit(scene: Scene, onChange?: () => void): () => void {
   let pinch: { d: number; a: number; cx: number; cy: number } | null = null;
   const cam = scene.camera;
   const clampPitch = () => (cam.pitch = Math.min(1.45, Math.max(0.08, cam.pitch)));
-  const clampDist = () => (cam.distance = Math.min(scene.maxDistance, Math.max(120, cam.distance)));
+  const clampDist = () => (cam.distance = Math.min(scene.flying ? 600 : scene.maxDistance, Math.max(scene.flying ? 12 : 120, cam.distance)));
 
   function pan(dx: number, dy: number) {
     const k = cam.distance / canvas.clientHeight;

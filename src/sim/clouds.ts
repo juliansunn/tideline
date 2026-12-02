@@ -156,7 +156,7 @@ export class Clouds {
 
   update() {
     const s = this.scene, far = s.farField;
-    const d = s.camera.distance;
+    const d = s.viewRange;
     const o = this.enabled && far ? THREE.MathUtils.smoothstep(d, CLOUD_FADE[0], CLOUD_FADE[1]) : 0;
     this.mat.uniforms.uOpacity.value = o;
     this.mat.uniforms.uAlt.value = ALT * s.exag;

@@ -13,6 +13,7 @@ import { Labels, flyTo, tilesUrl } from '@/sim/labels';
 import { Clouds } from '@/sim/clouds';
 import { Currents } from '@/sim/currents';
 import { Detail } from '@/sim/detail';
+import { Aircraft, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
@@ -177,6 +178,8 @@ const LAYER_NAMES: Array<[LayerKey, string, string]> = [
 ];
 /** The explore view's toggleable layers, while a world is attached. */
 let exploreLayers: Record<LayerKey, { enabled: boolean }> | null = null;
+/** The explore view's aircraft, while a world is attached. */
+let explorePlane: Aircraft | null = null;
 
 function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void, onPlace: (name: string) => void, layerOn: Record<LayerKey, boolean>) {
   const labels = new Labels(engine.scene, engine.scene.canvas.parentElement ?? document.body, (l) => { onPlace(l.name); flyEngine(engine, l.lat, l.lon, l.kind); });
@@ -184,6 +187,9 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
   const currents = new Currents(engine.scene);
   const detail = new Detail(engine.scene, tilesUrl());
   exploreLayers = { labels, clouds, currents, detail };
+  const plane = new Aircraft(engine.scene);
+  explorePlane = plane;
+  engine.onFrame = (dt) => plane.update(dt);
   for (const k of Object.keys(layerOn) as LayerKey[]) exploreLayers[k].enabled = layerOn[k];
   engine.scene.onRender = () => {
     labels.place();
@@ -277,6 +283,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
   };
   const down = (e: KeyboardEvent) => {
     if ((e.target as HTMLElement).closest('input, select, textarea')) return;
+    if (engine.scene.flying) return; // the aircraft has the keys
     if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft'].includes(e.code)) return;
     keys.add(e.code);
     if (!raf) { prev = performance.now(); raf = requestAnimationFrame(step); }
@@ -296,12 +303,53 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     engine.scene.canvas.removeEventListener('wheel', stopFlight);
     engine.scene.onRender = null;
     exploreLayers = null;
+    engine.onFrame = null;
+    plane.dispose();
+    explorePlane = null;
     labels.dispose();
     clouds.dispose();
     currents.dispose();
     detail.dispose();
     world.dispose();
   };
+}
+
+/** Instruments, controls help and a touch stick while flying. */
+function FlightHud({ f, onExit }: { f: FlightState; onExit: () => void }) {
+  const stick = useRef<HTMLDivElement>(null);
+  const [knob, setKnob] = useState<[number, number]>([0, 0]);
+  const move = (e: React.PointerEvent) => {
+    const r = stick.current!.getBoundingClientRect();
+    const x = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width) * 2 - 1));
+    const y = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height) * 2 - 1));
+    setKnob([x, y]);
+    if (explorePlane) explorePlane.stick = { pitch: y, roll: x, yaw: 0 }; // pull back (down) = nose up
+  };
+  const release = () => { setKnob([0, 0]); if (explorePlane) explorePlane.stick = { pitch: 0, roll: 0, yaw: 0 }; };
+  const thr = (d: number) => { if (explorePlane) explorePlane.throttle = Math.max(0, Math.min(1, explorePlane.throttle + d)); };
+  const status = f.crashed ? 'CRASHED' : f.stalled ? 'STALL' : f.onGround ? 'ON GROUND' : null;
+  return (
+    <div className="flight-hud" role="region" aria-label="Flight">
+      <div className="flight-inst">
+        <div><span>{Math.round(f.knots)}</span><small>kt</small></div>
+        <div><span>{Math.round(f.altFt).toLocaleString()}</span><small>ft alt</small></div>
+        <div><span>{Math.round(f.aglFt).toLocaleString()}</span><small>ft above ground</small></div>
+        <div><span>{f.climbFpm > 0 ? '+' : ''}{Math.round(f.climbFpm / 50) * 50}</span><small>ft/min</small></div>
+        <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>thr</small></div>
+      </div>
+      {status && <div className={`flight-status${f.crashed ? ' bad' : ''}`}>{status}</div>}
+      <p className="flight-keys">
+        <kbd>W</kbd>/<kbd>S</kbd> nose down/up · <kbd>A</kbd>/<kbd>D</kbd> roll · <kbd>Q</kbd>/<kbd>E</kbd> rudder · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> throttle · <kbd>Space</kbd> boost · <kbd>C</kbd> cockpit · scroll to zoom · <kbd>Esc</kbd> land here
+      </p>
+      <div className="flight-touch">
+        <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>
+          <b style={{ transform: `translate(${knob[0] * 34}px, ${knob[1] * 34}px)` }} />
+        </div>
+        <div className="thr-btns"><button type="button" onClick={() => thr(0.15)}>Thr +</button><button type="button" onClick={() => thr(-0.15)}>Thr −</button></div>
+      </div>
+      <button type="button" className="flight-exit" onClick={onExit}>Stop flying</button>
+    </div>
+  );
 }
 
 const SPEEDS = [
@@ -332,6 +380,20 @@ export default function Viewer(props: Source) {
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, currents: true, detail: true });
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
+  const [flight, setFlight] = useState<FlightState | null>(null);
+  const toggleFlight = () => {
+    const p = explorePlane;
+    if (!p) return;
+    if (p.active) { p.stop(); setFlight(null); setChromeHidden(false); }
+    else { cancelFlight?.(); p.start(); setFlight(p.state()); setChromeHidden(true); }
+  };
+  useEffect(() => {
+    if (!flight) return;
+    const id = window.setInterval(() => { const p = explorePlane; if (p?.active) setFlight(p.state()); }, 120);
+    const esc = (e: KeyboardEvent) => { if (e.code === 'Escape' && explorePlane?.active) { explorePlane.stop(); setFlight(null); setChromeHidden(false); } };
+    window.addEventListener('keydown', esc);
+    return () => { window.clearInterval(id); window.removeEventListener('keydown', esc); };
+  }, [flight !== null]); // eslint-disable-line react-hooks/exhaustive-deps
   const toggleLayer = (k: LayerKey) => setLayerOn((l) => {
     const next = { ...l, [k]: !l[k] };
     if (exploreLayers) exploreLayers[k].enabled = next[k];
@@ -429,9 +491,12 @@ export default function Viewer(props: Source) {
             {LAYER_NAMES.map(([k, label, title]) => (
               <button key={k} type="button" aria-pressed={layerOn[k]} title={title} onClick={() => toggleLayer(k)}>{label}</button>
             ))}
+            <button type="button" className="fly" title="Fly a small plane from here" onClick={toggleFlight}>✈ Fly</button>
           </div>
         </div>
       )}
+
+      {flight && <FlightHud f={flight} onExit={toggleFlight} />}
 
       <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
@@ -527,7 +592,7 @@ export default function Viewer(props: Source) {
                 onChange={(e) => engine()?.setLayers({ swash: e.target.checked })} /> Wave runup
             </label>
             <label className="check" title="Breaking height along the waterline from refraction and shoaling; labels mark where waves focus">
-              <input type="checkbox" checked={s?.layers.focus ?? true}
+              <input type="checkbox" checked={s?.layers.focus ?? false}
                 onChange={(e) => engine()?.setLayers({ focus: e.target.checked })} /> Surf peaks
             </label>
             <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×</span></label>
@@ -590,6 +655,7 @@ export default function Viewer(props: Source) {
           <div className="probe-elev">{s.probe.elev}</div>
           <div className="probe-state">{s.probe.state}</div>
           <div className="probe-spans">{s.probe.spans}</div>
+          {s.probe.surf && <div className="probe-spans">{s.probe.surf}</div>}
         </div>
       )}
 
