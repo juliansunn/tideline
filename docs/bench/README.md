@@ -24,3 +24,21 @@ across all 9 tiles regardless of distance), horizon rings 1.1 M (drawn even
 under the holes), buildings 0.6 M, trees 0.5 M. JS heap ≈ 640 MB.
 
 Files: baseline-desktop.json, baseline-cpu4.json.
+
+## After B2/B3 smoothing (2026-12-02): b3-desktop.json, b3-cpu4.json
+
+Rings blend in from what drew before (0.8 s), window tiles grow out of the
+rings as drawn (1.5 s), the window fades in/out at the near/far switch, and
+buildings/trees read the drawn ground from a GPU height map (no rebuild
+jumps; new trees dissolve in over 1 s). Pops now counted in screen pixels.
+
+| run | first view s | settle s | p95 ms | worst ground step | detail moved |
+|---|---|---|---|---|---|
+| cold-beach | 1.3 | 5.1 | 19 | 0.02 px | 0 |
+| zoom-in | 1.4 | — | 23 | 0.3 px | 0 |
+| low-pass | 1.6 | — | 23 | 2.6 px (two 1.3 m window-data edits) | 0 |
+| cruise | 1.5 | 0.2 | 19 | 0.7 px | 0 (was 31 rebuilds, up to 85 m) |
+
+4× CPU: no jumps except a startup blend (coarsest ring → z8) right after
+first view on the low pass (smooth but fast, up to 18 px/frame). Triangles
+unchanged (5–8 M): cutting them is the clipmap step (B2 proper).

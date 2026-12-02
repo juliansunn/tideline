@@ -4,8 +4,9 @@
 
 import * as THREE from 'three';
 import {
-  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
+  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_FS, TERRAIN_HEIGHT_FS, TERRAIN_HEIGHT_VS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
+import { GroundMap } from './groundMap';
 import type { LightMap } from './lighting';
 import { shiftGrid } from './shift';
 import { stats } from './stats';
@@ -170,13 +171,21 @@ export class Scene {
     const u = x / this.extent[0], v = z / this.extent[1];
     if (u >= 0 && v >= 0 && u <= 1 && v <= 1) {
       const i = Math.min(2, Math.floor(v * 3)) * 3 + Math.min(2, Math.floor(u * 3));
-      if (!this.far || this.tileTarget[i] >= 1) {
+      const f = this.far ? (this.uniforms.uTileFade.value as number[])[i] : 1;
+      if (f > 0) {
         // The terrain mesh: one vertex per terrainStep texels, each at its nearest texel.
         const step = this.quality.terrainStep, w = this.width, h = this.height;
         const vert = (ci: number, cj: number) =>
           this.elev[Math.round((cj / (rows - 1)) * (h - 1)) * w + Math.round((ci / (cols - 1)) * (w - 1))];
         const cols = Math.ceil(w / step), rows = Math.ceil(h / step);
-        return { h: gridMeshHeight(u, v, cols, rows, vert), src: 'w' };
+        let gh = gridMeshHeight(u, v, cols, rows, vert);
+        // Still growing out of the ring under it (see TERRAIN_VS).
+        if (f < 1 && this.far) {
+          const [lon, lat] = this.far.lonLat(x, z);
+          const under = this.far.ground(lon, lat);
+          if (under) { const k = f * f * (3 - 2 * f); this.lastMorph = [f, gh, under.h, under.z]; gh = under.h + (gh - under.h) * k; }
+        }
+        return { h: gh, src: f < 1 ? 'm' : 'w' };
       }
     }
     if (!this.far) return null;
@@ -228,6 +237,8 @@ export class Scene {
   /** Waves (displacement, breakers, bakes) only below this height above the
    *  ground; they fade out over the last 1.5 km. */
   static readonly WAVES_MAX = 4000;
+  /** Seconds a window tile takes to blend in (and the window as a whole). */
+  static readonly TILE_FADE_S = 1.5;
   /** 0..1: how much of the waves to draw at the current height. */
   waveFade = 1;
   /** Explore mode: every window tile is loaded (no bakes until then). */
@@ -235,12 +246,22 @@ export class Scene {
     return this.tileTarget.every((v) => v >= 1);
   }
   private tileTarget = new Array(9).fill(1);
+  /** Per window tile: 0..1 dissolve/morph progress (the uniform is this × winFade). */
+  private tileProg = new Array(9).fill(1);
+  /** Explore mode: the whole window blends in (and out) as the camera comes near (goes far). */
+  private winFade = 1;
+  /** Ground as drawn, for buildings and trees (explore mode). */
+  groundMap: GroundMap | null = null;
+  /** Debug (bench): the last window-morph sample: fade, window height, ring height, ring zoom. */
+  lastMorph: [number, number, number, number] | null = null;
+  private ringMap: GroundMap | null = null;
+  private heightWindow: THREE.Mesh | null = null;
   /** Explore mode: which window tiles are loaded (see World.tileReady). With
    *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
   setTileReady(ready: number[], snap = false) {
     if (!snap) ready.forEach((v, i) => { if (v >= 1 && this.tileTarget[i] < 1 && this.nearOn) stats.note('window-tile'); });
     this.tileTarget = ready.slice();
-    if (snap) (this.uniforms.uTileFade.value as number[]).splice(0, 9, ...ready);
+    if (snap) this.tileProg.splice(0, 9, ...ready);
   }
 
   constructor(canvas: HTMLCanvasElement, opts: {
@@ -353,6 +374,13 @@ export class Scene {
       uFogFar: { value: 32000 },
       uEdgeFade: { value: 0 },
       uTileFade: { value: new Array(9).fill(1) },
+      // Ground maps (explore mode, see groundMap.ts): the one being drawn,
+      // and the rings-only one the window's tiles grow out of.
+      uGDraw: { value: new THREE.Vector3(0, 0, 1) },
+      uRingMap: { value: null },
+      uRMap: { value: new THREE.Vector3(0, 0, 1) },
+      uROn: { value: 0 },
+      uRSize: { value: 2 },
       uWindScreen: { value: new THREE.Vector2() },
       uResolution: { value: new THREE.Vector2(1, 1) },
     };
@@ -486,8 +514,21 @@ export class Scene {
   /** Explore mode: horizon rings around the window (lon/lat box w, s, e, n). */
   setGeo(bbox: [number, number, number, number]) {
     if (!this.far) {
-      this.far = new FarField(this.uniforms, Math.min(window.innerWidth, window.innerHeight) < 700);
+      const small = Math.min(window.innerWidth, window.innerHeight) < 700;
+      this.far = new FarField(this.uniforms, small);
       this.scene.add(this.far.group);
+      const hMat = new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3, vertexShader: TERRAIN_HEIGHT_VS, fragmentShader: TERRAIN_HEIGHT_FS,
+        uniforms: this.uniforms, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+      });
+      this.heightWindow = new THREE.Mesh(this.meshes.terrain.geometry, hMat);
+      this.heightWindow.frustumCulled = false;
+      this.heightWindow.renderOrder = 100;
+      const draw = this.uniforms.uGDraw as THREE.IUniform<THREE.Vector3>;
+      this.groundMap = new GroundMap(this.renderer, draw, small);
+      this.ringMap = new GroundMap(this.renderer, draw, small);
+      Object.assign(this.uniforms, this.ringMap.as({ tex: 'uRingMap', map: 'uRMap', on: 'uROn', size: 'uRSize' }));
+      this.disposables.push(hMat, this.groundMap, this.ringMap);
       // The rings carry on where the window ends: no haze wall at its edge.
       this.uniforms.uEdgeFade.value = 0;
     }
@@ -689,22 +730,46 @@ export class Scene {
         sd[i].set(s.dir[0], s.dir[1]);
       } else sw[i].set(0, 10, 0.6, 0);
     }
+    // Window tiles dissolve in and grow out of the ring under them over
+    // TILE_FADE_S; the whole window blends in/out as the camera nears/leaves.
     const fades = u.uTileFade.value as number[];
+    // Blends advance at most a 30 fps frame's worth per frame: a stall
+    // pauses them instead of landing a big step in one frame.
+    const bdt = Math.min(dt, 1 / 30);
+    // Tiles start growing once what they grow out of is drawn (rings + map).
+    const canGrow = !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
     for (let i = 0; i < 9; i++) {
       const g = this.tileTarget[i];
-      fades[i] = g > fades[i] ? Math.min(g, fades[i] + dt / 0.6) : g;
+      if (g > this.tileProg[i]) { if (canGrow || this.tileProg[i] > 0) this.tileProg[i] = Math.min(g, this.tileProg[i] + bdt / Scene.TILE_FADE_S); }
+      else this.tileProg[i] = g;
     }
     if (this.far) {
       const [tx, , tz] = this.camera.target;
       const inside = tx >= 0 && tz >= 0 && tx <= this.extent[0] && tz <= this.extent[1];
-      this.nearOn = this.camera.distance < Scene.NEAR_MAX && inside;
+      const want = this.camera.distance < Scene.NEAR_MAX && inside;
+      this.winFade = want ? Math.min(1, this.winFade + bdt / Scene.TILE_FADE_S) : Math.max(0, this.winFade - bdt / Scene.TILE_FADE_S);
+      this.nearOn = this.winFade > 0;
       for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn;
       if (this.labelBox) this.labelBox.style.display = this.nearOn ? '' : 'none';
+    }
+    for (let i = 0; i < 9; i++) fades[i] = this.tileProg[i] * (this.far ? this.winFade : 1);
+    if (this.far) {
+      const [tx, , tz] = this.camera.target;
       // The rings draw under window tiles that aren't in yet (see FarField).
       this.far.update(tx, tz, this.viewRange, this.nearOn);
     }
     this.placeLabels();
     this.onRender?.();
+    if (this.groundMap && this.ringMap && this.far && this.heightWindow) {
+      // Rings only, over the window: what its tiles grow out of. Then
+      // everything, over the buildings: what they stand on.
+      const ringSig = `${this.far.signature()}|${this.level.toFixed(2)}`;
+      this.ringMap.place(this.extent[0] / 2, this.extent[1] / 2, Math.max(this.extent[0], this.extent[1]) * 1.04);
+      this.ringMap.update(ringSig, [this.far.heightGroup]);
+      this.heightWindow.geometry = this.meshes.terrain.geometry;
+      this.heightWindow.visible = this.nearOn;
+      this.groundMap.update(`${ringSig}|${fades.map((f) => f.toFixed(3)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}`, [this.far.heightGroup, this.heightWindow]);
+    }
     this.renderer.render(this.scene, this.view);
     if (sk.rain > 0.01) {
       this.renderer.autoClear = false;

@@ -1,5 +1,7 @@
 // GLSL ES 3.0 for the sky, terrain, water and the cut-away walls. Three.js
 // adds the #version line (RawShaderMaterial + GLSL3).
+
+import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
 //
 // World space: x east (m), y up (m, vertically exaggerated), z south (m).
 // Grid row 0 is the north edge, so z = v * extentY.
@@ -428,18 +430,46 @@ vec2 swashPhase(vec2 uv) {
 `;
 
 // --- terrain -------------------------------------------------------------
-export const TERRAIN_VS = /* glsl */ `${COMMON}
+// Explore mode: a window tile that just loaded grows out of the horizon rings
+// under it (as drawn, from the rings-only ground map) as it dissolves in,
+// rather than jumping to its sharper heights.
+const TERRAIN_MORPH = /* glsl */ `${GDRAW_GLSL}${RING_MAP_GLSL}
+// What the rings draw here (the rings-only ground map), else no morph.
+float underElev(vec2 xz, float own) { return mapRings(xz, own); }
+float tileFadeAt(vec2 uv) {
+  ivec2 t = clamp(ivec2(floor(uv * 3.0)), ivec2(0), ivec2(2));
+  return uTileFade[t.y * 3 + t.x];
+}
+`;
+
+const terrainVS = (height: boolean) => /* glsl */ `${COMMON}${TERRAIN_MORPH}
 in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 out vec2 vUV;
 out vec3 vPos;
+out float vH;
 void main() {
   float e = elevAt(ivec2(round(aUV * vec2(uSize - 1))));
-  vec3 pos = vec3(aUV.x * uExtent.x, e * uExag, aUV.y * uExtent.y);
+  vec2 xz = aUV * uExtent;
+  float k = smoothstep(0.0, 1.0, tileFadeAt(aUV));
+  if (k < 1.0) e = mix(underElev(xz, e), e, k);
+  vec3 pos = vec3(xz.x, e * uExag, xz.y);
   vUV = aUV;
   vPos = pos;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  vH = e;
+  ${height ? 'gl_Position = mapClip(xz);' : 'gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);'}
+}`;
+export const TERRAIN_VS = terrainVS(false);
+/** Ground-map pass for the window: its drawn height where its tile is in at all. */
+export const TERRAIN_HEIGHT_VS = terrainVS(true);
+export const TERRAIN_HEIGHT_FS = /* glsl */ `${COMMON}${TERRAIN_MORPH}
+in vec2 vUV;
+in float vH;
+out highp vec4 fragColor;
+void main() {
+  if (tileFadeAt(vUV) <= 0.0) discard;
+  fragColor = vec4(vH, 0.0, 0.0, 1.0);
 }`;
 
 export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}

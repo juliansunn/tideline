@@ -27,6 +27,7 @@ async function run(browser, r) {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => { if (m.text().startsWith('POPS')) console.log(r.name, m.text()); });
   let reqs = 0, bytes = 0;
   page.on('response', async (res) => { reqs++; bytes += Number(res.headers()['content-length'] ?? 0); });
   if (CPU > 1) { const s = await ctx.newCDPSession(page); await s.send('Emulation.setCPUThrottlingRate', { rate: CPU }); }
@@ -51,9 +52,9 @@ async function run(browser, r) {
     };
     const frames = [];
     const pops = [];
-    let probe = null, probeAt = 0, settledAt = null, last = performance.now();
+    let probe = null, probeAt = 0, settledAt = null, last = performance.now(), maxStep = 0;
     const T0 = performance.now();
-    const ground = (lon, lat) => { const [x, z] = far.toLocal(lon, lat); return s.groundAt(x, z); };
+    const ground = (lon, lat) => { const [x, z] = far.toLocal(lon, lat); const g = s.groundAt(x, z); return g == null ? null : Math.max(g, s.level); };
     await new Promise((done) => {
       const step = () => {
         const now = performance.now();
@@ -78,8 +79,19 @@ async function run(browser, r) {
           probeAt = now;
         } else {
           let worst = 0;
-          for (const q of probe) { const h = ground(q[0], q[1]); if (h != null && q[2] != null) worst = Math.max(worst, Math.abs(h - q[2]) * s.exag); q[2] = h; }
-          if (worst > 0.5) pops.push({ t: el, kind: 'ground', size: worst });
+          let why = '';
+          for (const q of probe) {
+            const [x, z] = far.toLocal(q[0], q[1]);
+            // The visible surface: under water, the sea's (seafloor changes don't show).
+            const g = s.groundWithSource(x, z), h = g ? Math.max(g.h, s.level) : null;
+            if (h != null && q[2] != null && Math.abs(h - q[2]) * s.exag > worst) { worst = Math.abs(h - q[2]) * s.exag; why = (q[3] ?? '?') + '>' + g.src + (g.src === 'm' && s.lastMorph ? '[' + s.lastMorph.map((v) => v.toFixed(2)).join(' ') + ']' : ''); }
+            q[2] = h; q[3] = g?.src + '@' + (h ?? 0).toFixed(0) + (g?.src === 'm' && s.lastMorph ? '[' + s.lastMorph.map((v) => v.toFixed(2)).join(' ') + ']' : '');
+          }
+          // Visible jump: over a pixel at the target's distance (min 1 m) in one
+          // frame; a blend spreads its change over many frames.
+          const px = Math.max(1, s.metresPerPixel());
+          maxStep = Math.max(maxStep, worst / px);
+          if (worst > px) pops.push({ t: el, kind: 'ground', size: worst, why: why + ' rings:' + far.rings.map((r) => r.z + (r.shown ? 'S' : '') + (r.loaded ? 'L' : '') + r.morph.toFixed(2) + (r.par ? 'p' + r.par.z : '')).join(','), d: Math.round(cam.distance), q: s.quality.terrainStep });
         }
         const settled = st.settled();
         if (el > secs) { if (settled && settledAt == null) settledAt = el - secs; if (!settled) settledAt = null; }
@@ -96,10 +108,11 @@ async function run(browser, r) {
     const f = frames.slice(1).sort((a, b) => a - b);
     const q = (p) => f[Math.min(f.length - 1, Math.floor(p * f.length))];
     const info = s.renderer.info;
+    if (globalThis.__benchDebug ?? true) console.log('POPS ' + JSON.stringify(pops.slice(0, 12).map((p) => [p.t.toFixed(1), p.size.toFixed(1), p.why, p.d, p.q])));
     return {
       fps: Math.round(1000 / q(0.5)), p95ms: +q(0.95).toFixed(1), maxms: +f[f.length - 1].toFixed(0),
       long50: f.filter((v) => v > 50).length, settleS: settledAt == null ? 'never' : +settledAt.toFixed(1),
-      pops: byKind, loads: counts,
+      pops: byKind, loads: counts, groundStepMaxPx: +maxStep.toFixed(2),
       gpu: { geometries: info.memory.geometries, textures: info.memory.textures, tris: info.render.triangles },
       heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null,
     };

@@ -16,6 +16,7 @@ import { isExtraBuilding, overtureHeight, overtureTile } from './overture';
 import { CANOPY_PX, canopySpots, fetchCanopy } from './canopy';
 import type { Scene } from './scene';
 import { stats } from './stats';
+import { GROUND_MAP_GLSL } from './groundMap';
 
 const Z = 14;
 const MAX_TREES = 12000;
@@ -24,6 +25,8 @@ const M2_PER_TREE = 110;
 const MAX_TILES = 70;
 /** Tiles out to this many from the centre one (7×7 at most). */
 const MAX_RING = 3;
+/** Seconds a new tile takes to dissolve in. */
+const FADE_S = 1.0;
 /** Shown below DETAIL_MAX camera distance (fading over the last km). */
 export const DETAIL_MAX = 5000;
 const D = Math.PI / 180;
@@ -61,13 +64,16 @@ function polygons(rings: Pt[][]) {
 }
 
 // Positions are (x, height above the ground, z) in metres from the tile's
-// north-west corner; aGround is the ground there (m, before exaggeration).
-const BUILDING_VS = /* glsl */ `${COMMON}
+// north-west corner. The base is the drawn ground (ground map) at aAnchor,
+// the footprint's lowest corner when built; aGround is that height as it was
+// then, used where the map doesn't reach.
+const BUILDING_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
 in vec3 position;
 in vec3 normal;
 in vec3 color;
 in vec2 facade;
 in float aGround;
+in vec2 aAnchor;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
@@ -76,7 +82,9 @@ out vec3 vN;
 out vec3 vCol;
 out vec2 vFacade;
 void main() {
-  vec4 w = modelMatrix * vec4(position.x, aGround * uExag + position.y, position.z, 1.0);
+  vec4 a = modelMatrix * vec4(aAnchor.x, 0.0, aAnchor.y, 1.0);
+  float g = mapGround(a.xz, aGround);
+  vec4 w = modelMatrix * vec4(position.x, g * uExag + position.y, position.z, 1.0);
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
   vPos = w.xyz;
@@ -127,7 +135,7 @@ void main() {
 
 // Trees: a y-up model per instance. aInst = (x, ground, z, height),
 // aShape = (cos, sin of the turn, crown width factor).
-const TREE_VS = /* glsl */ `${COMMON}
+const TREE_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
 in vec3 position;
 in vec3 normal;
 in vec3 color;
@@ -146,7 +154,9 @@ void main() {
   p.xz = rot * p.xz;
   vec3 n = normal;
   n.xz = rot * n.xz;
-  vec4 w = modelMatrix * vec4(aInst.x + p.x, aInst.y * uExag + p.y - 0.5, aInst.z + p.z, 1.0);
+  vec4 base = modelMatrix * vec4(aInst.x, 0.0, aInst.z, 1.0);
+  float g = mapGround(base.xz, aInst.y);
+  vec4 w = modelMatrix * vec4(aInst.x + p.x, g * uExag + p.y - 0.5, aInst.z + p.z, 1.0);
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
   vPos = w.xyz;
@@ -194,6 +204,8 @@ const shapes = () => (treeShapes ??= (() => {
   ];
 })());
 
+const NO_MAP = { uGround: { value: null }, uGOn: { value: 0 }, uGSize: { value: 2 } };
+
 type Tile = {
   group: THREE.Group;
   /** metres per degree when built (the local frame can be re-centred) */
@@ -204,8 +216,11 @@ type Tile = {
   /** ground (m, before exaggeration) at a 3×3 grid when built: how far a rebuild moves things */
   probe: number[];
   fade: number;
+  /** trees dissolve in on their own when a tile gains them later */
+  treeFade: number;
   used: number;
   mats: THREE.RawShaderMaterial[];
+  treeMats: THREE.RawShaderMaterial[];
 };
 
 export class Detail {
@@ -250,7 +265,7 @@ export class Detail {
   private material(vs: string, fs: string, side: THREE.Side) {
     return new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, side,
-      uniforms: { ...this.scene.shared, uFade: { value: 0 } },
+      uniforms: { ...this.scene.shared, ...(this.scene.groundMap?.uniforms ?? NO_MAP), uFade: { value: 0 } },
     });
   }
 
@@ -284,7 +299,8 @@ export class Detail {
       const [lx, lz] = far.toLocal(lonOf(x + fx), latOf(y + fy));
       probe.push(this.scene.groundAt(lx, lz) ?? 0);
     }
-    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, used: this.frame, mats };
+    const treeMats: THREE.RawShaderMaterial[] = [];
+    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, treeFade: 0, used: this.frame, mats, treeMats };
     const vt = buf ? new VectorTile(new PbfReader(new Uint8Array(buf))) : null;
     const ov = extraBuf ? new VectorTile(new PbfReader(new Uint8Array(extraBuf))) : null;
     if (!vt && !ov) return tile;
@@ -308,7 +324,7 @@ export class Detail {
       const cell = roofs[Math.min(GRID - 1, Math.floor(v * GRID)) * GRID + Math.min(GRID - 1, Math.floor(u * GRID))];
       return cell?.some((r) => insideRing(u, v, r)) ?? false;
     };
-    const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [];
+    const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [];
     const c = new THREE.Color();
     let nb = 0;
     type Pick = { top: number; minH: number; colour?: unknown };
@@ -328,8 +344,9 @@ export class Detail {
           nb++;
           const first = ring[0];
           if (first.x < 0 || first.y < 0 || first.x >= ext || first.y >= ext) continue polys; // the neighbouring tile owns it
-          let base = Infinity;
-          for (const p of ring) base = Math.min(base, ground(p.x, p.y, ext) ?? Infinity);
+          let base = Infinity, low = ring[0];
+          for (const p of ring) { const h = ground(p.x, p.y, ext) ?? Infinity; if (h < base) { base = h; low = p; } }
+          const ax0 = mx(low.x, ext), az0 = mz(low.y, ext);
           if (!Number.isFinite(base) || base < 0.3) continue; // no ground yet, or in the sea
           const frac = ring.map((p) => ({ x: p.x / ext, y: p.y / ext }));
           let x0 = 1, y0b = 1, x1 = 0, y1b = 0;
@@ -347,7 +364,7 @@ export class Detail {
             fac.push(along, y0, along + len, y0, along + len, y1, along, y0, along + len, y1, along, y1);
             along += len;
             const shade = 0.85 + 0.15 * hash(nb * 7 + k);
-            for (let v = 0; v < 6; v++) { col.push(wall.r * shade, wall.g * shade, wall.b * shade); gnd.push(base); }
+            for (let v = 0; v < 6; v++) { col.push(wall.r * shade, wall.g * shade, wall.b * shade); gnd.push(base); anc.push(ax0, az0); }
           }
           const contour = ring.map((p) => new THREE.Vector2(p.x, p.y));
           const holes = poly.holes.map((h) => h.map((p) => new THREE.Vector2(p.x, p.y)));
@@ -358,6 +375,7 @@ export class Detail {
               col.push(roof.r, roof.g, roof.b);
               fac.push(-1, -1);
               gnd.push(base);
+              anc.push(ax0, az0);
             }
         }
       }
@@ -370,6 +388,7 @@ export class Detail {
       g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
       g.setAttribute('facade', new THREE.Float32BufferAttribute(fac, 2));
       g.setAttribute('aGround', new THREE.Float32BufferAttribute(gnd, 1));
+      g.setAttribute('aAnchor', new THREE.Float32BufferAttribute(anc, 2));
       g.computeVertexNormals();
       const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide);
       mats.push(m);
@@ -447,7 +466,7 @@ export class Detail {
           g.setAttribute('aTint', new THREE.InstancedBufferAttribute(tint, 3));
           g.instanceCount = idx.length;
           const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide);
-          mats.push(m);
+          treeMats.push(m);
           const mesh = new THREE.Mesh(g, m);
           mesh.frustumCulled = false;
           group.add(mesh);
@@ -462,7 +481,7 @@ export class Detail {
     if (!t) return;
     this.scene.layers.remove(t.group);
     t.group.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
-    for (const m of t.mats) m.dispose();
+    for (const m of [...t.mats, ...t.treeMats]) m.dispose();
     this.tiles.delete(k);
   }
 
@@ -487,6 +506,9 @@ export class Detail {
       for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) offs.push([dx, dy]);
       offs.sort((a, b) => Math.max(Math.abs(a[0]), Math.abs(a[1])) - Math.max(Math.abs(b[0]), Math.abs(b[1])) || Math.hypot(...a) - Math.hypot(...b));
       for (const [dx, dy] of offs) want.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)) <= 1);
+      // The ground map covers every tile in the block.
+      const [gx, gz] = far.toLocal(lonOf(cx + 0.5), latOf(cy + 0.5));
+      s.groundMap?.place(gx, gz, (2 * r + 1.25) * tileM);
     }
     for (const [k, t] of this.tiles) {
       const on = want.has(k);
@@ -498,8 +520,10 @@ export class Detail {
       const [px, pz] = far.toLocal(lon0, lat0);
       t.group.position.set(px, 0, pz);
       t.group.scale.set(far.scale.x / t.scale[0], 1, far.scale.y / t.scale[1]);
-      t.fade = Math.min(1, t.fade + dt / 0.6);
+      t.fade = Math.min(1, t.fade + dt / FADE_S);
+      t.treeFade = Math.min(t.fade, t.treeFade + dt / FADE_S);
       for (const m of t.mats) m.uniforms.uFade.value = t.fade * show;
+      for (const m of t.treeMats) m.uniforms.uFade.value = t.treeFade * show;
     }
     // New tiles first (nearest first), then rebuilds: trees now wanted, or a
     // different mesh drawing the ground (the window's tile came in or moved,
@@ -512,7 +536,10 @@ export class Detail {
         const t = this.tiles.get(k);
         if (!t || this.pending.has(k)) continue;
         const [x, y] = k.split('/').map(Number);
-        if ((trees && !t.trees) || this.groundSig(x, y) !== t.sig) this.load(k, true, trees);
+        // With the ground map, buildings and trees follow the drawn ground
+        // on the GPU: no rebuild when it changes.
+        const followsGround = !!this.scene.groundMap?.on;
+        if ((trees && !t.trees) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees);
       }
     if (this.tiles.size > MAX_TILES) {
       const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - MAX_TILES);
@@ -529,7 +556,11 @@ export class Detail {
       const old = this.tiles.get(k);
       if (old) {
         t.fade = replace ? 1 : old.fade;
-        if (old.group.visible) stats.note('detail-rebuild', Math.max(...t.probe.map((h, i) => Math.abs(h - old.probe[i]))) * this.scene.exag);
+        // Trees already showing stay shown; newly added ones dissolve in.
+        t.treeFade = old.trees ? old.treeFade : 0;
+        // How far things moved: nothing when they follow the ground map.
+        const moved = this.scene.groundMap?.on ? 0 : Math.max(...t.probe.map((h, i) => Math.abs(h - old.probe[i]))) * this.scene.exag;
+        if (old.group.visible) stats.note('detail-rebuild', moved);
         this.drop(k);
       } else stats.note('detail-new');
       this.tiles.set(k, t);

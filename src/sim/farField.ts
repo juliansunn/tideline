@@ -11,6 +11,7 @@ import * as THREE from 'three';
 import { COMMON } from './shaders';
 import { gridMeshHeight } from './meshHeight';
 import { stats } from './stats';
+import { GDRAW_GLSL } from './groundMap';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const IMAGERY = (z: number, x: number, y: number) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
@@ -35,22 +36,67 @@ const tileY = (lat: number, z: number) => {
 };
 
 // Terrarium has open sea near shore as ~0 m with a little noise.
+// A ring that just loaded (or came into range) blends in from what drew
+// there before: its own previous tiles where they overlap, else the next
+// ring out. uMorph runs 0 → 1 over MORPH_S.
 const SAMPLE = /* glsl */ `
 const float SEA = 1.5;
-float ringElev(vec2 uv) {
-  vec2 f = clamp(uv, 0.0, 1.0) * vec2(uRingSize - 1);
+uniform sampler2D uPrevElev;
+uniform sampler2D uPrevImg;
+uniform ivec2 uPrevSize;
+uniform vec4 uPrevMerc;
+uniform float uHasPrev;
+uniform sampler2D uParElev;
+uniform sampler2D uParImg;
+uniform ivec2 uParSize;
+uniform vec4 uParMerc;
+uniform float uHasPar;
+uniform float uMorph;
+uniform float uPrevGrid;
+uniform float uParGrid;
+// uv → texel centres (as texture() maps them), so a point samples the same
+// value whatever box the tiles sit in.
+float texElev(sampler2D t, ivec2 size, vec2 uv) {
+  vec2 f = clamp(uv * vec2(size) - 0.5, vec2(0.0), vec2(size - 1));
   ivec2 i = ivec2(floor(f));
-  vec2 t = fract(f);
-  ivec2 m = uRingSize - 1;
-  float a = texelFetch(uRingElev, min(i, m), 0).r;
-  float b = texelFetch(uRingElev, min(i + ivec2(1, 0), m), 0).r;
-  float c = texelFetch(uRingElev, min(i + ivec2(0, 1), m), 0).r;
-  float d = texelFetch(uRingElev, min(i + ivec2(1, 1), m), 0).r;
-  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+  vec2 k = fract(f);
+  ivec2 m = size - 1;
+  float a = texelFetch(t, min(i, m), 0).r;
+  float b = texelFetch(t, min(i + ivec2(1, 0), m), 0).r;
+  float c = texelFetch(t, min(i + ivec2(0, 1), m), 0).r;
+  float d = texelFetch(t, min(i + ivec2(1, 1), m), 0).r;
+  return mix(mix(a, b, k.x), mix(c, d, k.x), k.y);
+}
+float ringElev(vec2 uv) { return texElev(uRingElev, uRingSize, uv); }
+// Height as a grid mesh of that texture draws it (vertices at sea level
+// below SEA, cells split along the b–c diagonal): meshHeight.ts in GLSL.
+float vtx(sampler2D t, ivec2 size, vec2 uv) { float e = texElev(t, size, uv); return e > SEA ? e : uLevel; }
+float meshElev(sampler2D t, ivec2 size, float grid, vec2 uv) {
+  vec2 g = clamp(uv, 0.0, 1.0) * (grid - 1.0);
+  vec2 c = min(floor(g), vec2(grid - 2.0));
+  vec2 f = g - c;
+  float s = 1.0 / (grid - 1.0);
+  float hb = vtx(t, size, (c + vec2(1.0, 0.0)) * s), hc = vtx(t, size, (c + vec2(0.0, 1.0)) * s);
+  if (f.x + f.y <= 1.0) { float ha = vtx(t, size, c * s); return ha + f.x * (hb - ha) + f.y * (hc - ha); }
+  float hd = vtx(t, size, (c + 1.0) * s);
+  return hd + (1.0 - f.x) * (hc - hd) + (1.0 - f.y) * (hb - hd);
+}
+bool inBox(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
+vec2 boxUV(vec2 merc, vec4 box) { return (merc - box.xy) / (box.zw - box.xy); }
+float morphK() { return smoothstep(0.0, 1.0, uMorph); }
+float fromElev(vec2 merc, float own) {
+  if (uHasPrev > 0.5) { vec2 uv = boxUV(merc, uPrevMerc); if (inBox(uv)) return meshElev(uPrevElev, uPrevSize, uPrevGrid, uv); }
+  if (uHasPar > 0.5) { vec2 uv = boxUV(merc, uParMerc); if (inBox(uv)) return meshElev(uParElev, uParSize, uParGrid, uv); }
+  return own;
+}
+vec4 fromImg(vec2 merc) {
+  if (uHasPrev > 0.5) { vec2 uv = boxUV(merc, uPrevMerc); if (inBox(uv)) return vec4(texture(uPrevImg, uv).rgb, 1.0); }
+  if (uHasPar > 0.5) { vec2 uv = boxUV(merc, uParMerc); if (inBox(uv)) return vec4(texture(uParImg, uv).rgb, 1.0); }
+  return vec4(0.0);
 }
 `;
 
-const VS = /* glsl */ `${COMMON}
+const ringVS = (height: boolean) => /* glsl */ `${COMMON}${GDRAW_GLSL}
 in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
@@ -64,12 +110,18 @@ out vec2 vUV;
 out vec3 vPos;
 out vec2 vLonLat;
 out float vElev;
+out vec2 vMerc;
+out float vH;
 ${SAMPLE}void main() {
   vec2 merc = mix(uMerc.xy, uMerc.zw, aUV);
   float lon = merc.x * 360.0 - 180.0;
   float lat = degrees(atan(sinh(3.14159265 * (1.0 - 2.0 * merc.y))));
   float e = ringElev(aUV);
+  float k = morphK();
+  if (k < 1.0) e = mix(fromElev(merc, e), e, k);
   float y = e > SEA ? e : uLevel;
+  vH = y;
+  vMerc = merc;
   vec3 pos = vec3(uOrigin.z + (lon - uOrigin.x) * uScale.x, y * uExag, uOrigin.w + (uOrigin.y - lat) * uScale.y);
   vec2 d = pos.xz - uEye.xz;
   pos.y -= dot(d, d) / (2.0 * 6371000.0); // the Earth's curvature
@@ -77,7 +129,22 @@ ${SAMPLE}void main() {
   vPos = pos;
   vLonLat = vec2(lon, lat);
   vElev = e;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  ${height ? 'gl_Position = mapClip(pos.xz);' : 'gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);'}
+}`;
+const VS = ringVS(false);
+
+// Height pass: the ring's drawn height (m, sea at the sea level), except
+// where the next ring in draws (the window draws over its own part later).
+const HEIGHT_FS = /* glsl */ `
+precision highp float;
+in vec2 vLonLat;
+in float vH;
+uniform vec4 uHole;
+uniform float uHoleIsWin;
+out highp vec4 fragColor;
+void main() {
+  if (uHoleIsWin < 0.5 && vLonLat.x > uHole.x && vLonLat.x < uHole.z && vLonLat.y > uHole.y && vLonLat.y < uHole.w) discard;
+  fragColor = vec4(vH, 0.0, 0.0, 1.0);
 }`;
 
 const FS = /* glsl */ `${COMMON}
@@ -85,6 +152,7 @@ in vec2 vUV;
 in vec3 vPos;
 in vec2 vLonLat;
 in float vElev;
+in vec2 vMerc;
 uniform sampler2D uRingElev;
 uniform sampler2D uRingImg;
 uniform ivec2 uRingSize;
@@ -112,7 +180,10 @@ void main() {
   vec3 V = view / dist;
   vec3 col;
   vec2 px = 1.0 / vec2(uRingSize);
-  float e = re(vUV);
+  float k = morphK();
+  float eOwn = re(vUV);
+  float eFrom = k < 1.0 ? fromElev(vMerc, eOwn) : eOwn;
+  float e = mix(eFrom, eOwn, k);
   if (e <= SEA) {
     // Distant sea: sky reflection, a sun glint and slow ripples; no waves.
     vec2 q = vPos.xz * 0.004 + uTime * vec2(0.01, 0.006);
@@ -131,6 +202,11 @@ void main() {
     if (uHasImg > 0.5) {
       vec3 img = texture(uRingImg, vUV).rgb;
       albedo = mix(albedo, img, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
+    }
+    if (k < 1.0) {
+      vec4 fi = fromImg(vMerc);
+      vec3 from = mix(ramp(e), fi.rgb, fi.a * smoothstep(0.015, 0.05, max(fi.r, max(fi.g, fi.b))));
+      albedo = mix(from, albedo, k);
     }
     float slope = 1.0 - n.y;
     albedo = mix(albedo, vec3(0.50, 0.46, 0.40), smoothstep(0.45, 0.8, slope) * 0.4);
@@ -168,6 +244,21 @@ async function bitmap(url: string): Promise<ImageBitmap | null> {
   }
 }
 
+/** Bilinear at (u, v) of a size × size grid, as the shader's texElev. */
+function bilinear(e: Float32Array, size: number, u: number, v: number) {
+  const fx = Math.min(size - 1, Math.max(0, u * size - 0.5)), fy = Math.min(size - 1, Math.max(0, v * size - 0.5));
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(size - 1, x0 + 1), y1 = Math.min(size - 1, y0 + 1);
+  const tx = fx - x0, ty = fy - y0;
+  return (e[y0 * size + x0] * (1 - tx) + e[y0 * size + x1] * tx) * (1 - ty) + (e[y1 * size + x0] * (1 - tx) + e[y1 * size + x1] * tx) * ty;
+}
+/** Height as a grid × grid mesh of that texture draws it, at a Web Mercator
+ *  point inside its box (x0, y0, x1, y1); null outside. */
+function sampleBox(e: Float32Array, size: number, grid: number, merc: readonly [number, number, number, number], mx: number, my: number) {
+  const u = (mx - merc[0]) / (merc[2] - merc[0]), v = (my - merc[1]) / (merc[3] - merc[1]);
+  if (u < 0 || v < 0 || u > 1 || v > 1) return null;
+  return gridMeshHeight(u, v, grid, grid, (i, j) => { const h = bilinear(e, size, i / (grid - 1), j / (grid - 1)); return h > SEA_M ? h : 0; });
+}
+
 type Ring = {
   z: number; n: number; maxD: number;
   grid: number; // mesh vertices per side
@@ -182,13 +273,38 @@ type Ring = {
   elev: Float32Array | null; // CPU copy, for heightAt
   merc: readonly [number, number, number, number];
   abort: AbortController | null;
+  /** drawn (fading in, steady, or fading out) */
+  shown: boolean;
+  /** 0..1: blend from what drew here before (see SAMPLE) */
+  morph: number;
+  /** the tiles before the last load, kept while blending from them */
+  prev: { elev: Float32Array; elevTex: THREE.DataTexture; imgTex: THREE.CanvasTexture; merc: readonly [number, number, number, number]; size: number } | null;
+  /** the coarser ring blended from, fixed when a blend starts (switching mid-blend would jump) */
+  par: Ring | null;
+  /** the same mesh with the height-pass material (see groundMap.ts) */
+  hMesh: THREE.Mesh;
+  hMat: THREE.RawShaderMaterial;
 };
 
 type CachedTile = { elev: Float32Array | null; img: ImageBitmap | null };
 const MAX_CACHE = 400;
+/** Seconds a ring takes to blend in (or out). */
+const MORPH_S = 0.8;
+const ease = (t: number) => t * t * (3 - 2 * t);
+const blank = () => {
+  const t = new THREE.DataTexture(new Float32Array(4), 2, 2, THREE.RedFormat, THREE.FloatType);
+  t.minFilter = t.magFilter = THREE.NearestFilter;
+  t.needsUpdate = true;
+  return t;
+};
 
 export class FarField {
   readonly group = new THREE.Group();
+  /** The rings with the height-pass material, coarse first (see groundMap.ts). */
+  readonly heightGroup = new THREE.Group();
+  private lastUpdate = 0;
+  private blankElev = blank();
+  private blankImg = new THREE.CanvasTexture(document.createElement('canvas'));
   private rings: Ring[] = [];
   /** Local frame: lon, lat of the origin and its x, z; metres per degree of lon, lat. */
   readonly origin = new THREE.Vector4();
@@ -212,6 +328,10 @@ export class FarField {
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 2;
       const imgTex = new THREE.CanvasTexture(canvas);
+      // Vertices on whole-tile steps: when the ring re-centres by a tile they
+      // land where vertices were before, so the same ground draws the same.
+      const g0 = small ? Math.round(r.grid * 0.6) : r.grid;
+      const grid = Math.round((g0 - 1) / r.n) * r.n + 1;
       const mat = new THREE.RawShaderMaterial({
         glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS,
         uniforms: {
@@ -226,19 +346,59 @@ export class FarField {
           uHole: { value: new THREE.Vector4(0, 0, 0, 0) },
           uHoleIsWin: { value: 0 },
           uHasImg: { value: 0 },
+          uPrevElev: { value: this.blankElev },
+          uPrevImg: { value: this.blankImg },
+          uPrevSize: { value: new THREE.Vector2(2, 2) },
+          uPrevMerc: { value: new THREE.Vector4(0, 0, 1, 1) },
+          uHasPrev: { value: 0 },
+          uParElev: { value: this.blankElev },
+          uParImg: { value: this.blankImg },
+          uParSize: { value: new THREE.Vector2(2, 2) },
+          uParMerc: { value: new THREE.Vector4(0, 0, 1, 1) },
+          uHasPar: { value: 0 },
+          uMorph: { value: 1 },
+          uPrevGrid: { value: grid },
+          uParGrid: { value: 2 },
         },
       });
       // Outer rings sit a hair behind the ones inside them where they overlap.
       mat.polygonOffset = true;
       mat.polygonOffsetFactor = 1 + this.rings.length;
       mat.polygonOffsetUnits = 4 * (1 + this.rings.length);
-      const grid = small ? Math.round(r.grid * 0.6) : r.grid;
       const mesh = new THREE.Mesh(gridGeometry(grid), mat);
       mesh.frustumCulled = false;
       mesh.visible = false;
       this.group.add(mesh);
-      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', loadedKey: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1] });
+      // Same geometry and uniforms, drawing heights into the ground map.
+      const hMat = new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3, vertexShader: ringVS(true), fragmentShader: HEIGHT_FS,
+        uniforms: mat.uniforms, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+      });
+      const hMesh = new THREE.Mesh(mesh.geometry, hMat);
+      hMesh.frustumCulled = false;
+      hMesh.visible = false;
+      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', loadedKey: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1], shown: false, morph: 0, prev: null, par: null, hMesh, hMat });
     }
+    // Coarse first, so finer rings overwrite them in the ground map.
+    [...this.rings].reverse().forEach((r, i) => { r.hMesh.renderOrder = i; this.heightGroup.add(r.hMesh); });
+  }
+
+  /** Changes whenever what the rings draw changes (for the ground map). */
+  signature() {
+    return this.rings.map((r) => (r.shown ? `${r.loadedKey}:${r.morph.toFixed(3)}` : '-')).join('|') + `|${this.origin.x},${this.origin.y}`;
+  }
+
+  /** Whether the sharpest ring is drawn and not still appearing: window
+   *  tiles grow out of it, so they wait for it (else they'd start from the
+   *  coarse rings and lurch when it arrives). */
+  get underReady() {
+    const r = this.rings[0];
+    return r.shown && (r.morph >= 1 || !!r.prev);
+  }
+
+  /** Whether any ring is still blending. */
+  get morphing() {
+    return this.rings.some((r) => r.shown && r.morph < 1);
   }
 
   /** The detailed window's lon/lat box and its size in local metres: the
@@ -260,12 +420,45 @@ export class FarField {
    *  inside it (the next ring in, or the detailed window when it is on). */
   update(x: number, z: number, distance: number, nearOn: boolean) {
     const [lon, lat] = this.lonLat(x, z);
-    for (const r of this.rings) {
+    const now = performance.now() / 1000;
+    const dt = this.lastUpdate ? Math.min(1 / 30, now - this.lastUpdate) : 0; // a stall pauses blends (see Scene.render)
+    this.lastUpdate = now;
+    this.rings.forEach((r, i) => {
       const cx = Math.floor(tileX(lon, r.z)), cy = Math.floor(tileY(Math.max(-84, Math.min(84, lat)), r.z));
       const key = `${r.z}/${cx}/${cy}`;
       if (key !== r.key) { r.key = key; void this.load(r, cx, cy); }
-      r.mesh.visible = r.loaded && distance < r.maxD;
-    }
+      // Coming into range: blend in from the ring outside. Leaving: blend
+      // back out to it, then stop drawing.
+      const want = r.loaded && distance < r.maxD;
+      const coarser = () => this.rings.slice(i + 1).find((q) => q.loaded && q.shown) ?? null;
+      // Appear only once the ring outside is settled: blending from a ring
+      // that is itself still blending would start from the wrong surface.
+      const outer = this.rings.slice(i + 1).find((q) => q.loaded);
+      const outerSettled = !outer || (outer.shown && (outer.morph >= 1 || !!outer.prev));
+      if (want && !r.shown && outerSettled) { r.shown = true; r.morph = 0; r.par = coarser(); this.dropPrev(r); }
+      if (want && r.shown) r.morph = Math.min(1, r.morph + dt / MORPH_S);
+      else if (r.shown) {
+        if (r.morph >= 1 || r.prev) r.par = coarser();
+        this.dropPrev(r);
+        r.morph = Math.max(0, r.morph - dt / MORPH_S);
+        if (r.morph <= 0) r.shown = false;
+      }
+      if (r.prev && r.morph >= 1) this.dropPrev(r);
+      r.mesh.visible = r.hMesh.visible = r.shown;
+      const u = r.mat.uniforms;
+      u.uMorph.value = r.morph;
+      u.uHasPrev.value = r.prev ? 1 : 0;
+      const par = r.par && r.par.loaded ? r.par : null;
+      const hasPar = !!par;
+      u.uHasPar.value = hasPar ? 1 : 0;
+      if (hasPar) {
+        u.uParElev.value = par.elevTex;
+        u.uParImg.value = par.imgTex;
+        (u.uParSize.value as THREE.Vector2).copy(par.mat.uniforms.uRingSize.value as THREE.Vector2);
+        (u.uParMerc.value as THREE.Vector4).set(...par.merc);
+        u.uParGrid.value = par.grid;
+      }
+    });
     // Holes are a little smaller than what fills them: the overlap hides
     // cracks where the two meshes' edges don't share vertices.
     let inner = nearOn ? this.window : NONE;
@@ -273,7 +466,7 @@ export class FarField {
     for (const r of this.rings) {
       (r.mat.uniforms.uHole.value as THREE.Vector4).set(...inner);
       r.mat.uniforms.uHoleIsWin.value = isWin ? 1 : 0;
-      if (r.mesh.visible) {
+      if (r.shown) {
         isWin = false;
         const [w, s, e, n] = r.box;
         const mx = (e - w) * 0.004, my = (n - s) * 0.004;
@@ -318,6 +511,12 @@ export class FarField {
     for (let ty = 0; ty < r.n; ty++) for (let tx = 0; tx < r.n; tx++) tiles.push(this.tile(r.z, x0 + tx, y0 + ty));
     const got = await Promise.all(tiles);
     if (ac.signal.aborted || this.disposed) return;
+    // Mid-blend, what's drawn is neither the old tiles nor the new: let the
+    // blend finish first, then blend again from what's drawn now.
+    while (r.shown && r.morph < 1) {
+      await new Promise((res) => setTimeout(res, 50));
+      if (ac.signal.aborted || this.disposed) return;
+    }
     const size = r.n * T;
     const elev = new Float32Array(size * size);
     const can = document.createElement('canvas');
@@ -336,11 +535,25 @@ export class FarField {
     const lonOf = (mx: number) => mx * 360 - 180;
     const latOf = (my: number) => (Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) * 180) / Math.PI;
     r.box = [lonOf(merc[0]), latOf(merc[3]), lonOf(merc[2]), latOf(merc[1])];
-    r.elevTex.dispose();
+    // Drawn already: blend from the old tiles. Not drawn: nothing to blend from.
+    this.dropPrev(r);
+    if (r.shown && r.elev) {
+      r.prev = { elev: r.elev, elevTex: r.elevTex, imgTex: r.imgTex, merc: r.merc, size: (r.mat.uniforms.uRingSize.value as THREE.Vector2).x };
+      const u0 = r.mat.uniforms;
+      u0.uPrevElev.value = r.elevTex;
+      u0.uPrevImg.value = r.imgTex;
+      (u0.uPrevSize.value as THREE.Vector2).set(r.prev.size, r.prev.size);
+      (u0.uPrevMerc.value as THREE.Vector4).set(...r.merc);
+      r.morph = 0;
+      const i = this.rings.indexOf(r);
+      r.par = this.rings.slice(i + 1).find((q) => q.loaded && q.shown) ?? null;
+    } else {
+      r.elevTex.dispose();
+      r.imgTex.dispose();
+    }
     r.elevTex = new THREE.DataTexture(elev, size, size, THREE.RedFormat, THREE.FloatType);
     r.elevTex.minFilter = r.elevTex.magFilter = THREE.NearestFilter;
     r.elevTex.needsUpdate = true;
-    r.imgTex.dispose();
     r.imgTex = new THREE.CanvasTexture(can);
     r.imgTex.colorSpace = THREE.NoColorSpace;
     r.imgTex.flipY = false; // row 0 is the north edge, as in the elevation texture
@@ -356,7 +569,7 @@ export class FarField {
     u.uHasImg.value = imgs > 0 ? 1 : 0;
     r.elev = elev;
     r.merc = merc;
-    if (r.mesh.visible) stats.note('ring' + r.z);
+    if (r.shown) stats.note('ring' + r.z);
     r.loaded = true;
     r.loadedKey = `${r.z}/${cx}/${cy}`;
   }
@@ -375,15 +588,21 @@ export class FarField {
    *  not the finer texture under them), and that ring's zoom. */
   ground(lon: number, lat: number): { h: number; z: number } | null {
     const mx = tileX(lon, 0), my = tileY(lat, 0);
-    for (const r of this.rings) {
-      if (!r.elev || lon < r.box[0] || lon > r.box[2] || lat < r.box[1] || lat > r.box[3]) continue;
+    for (let ri = 0; ri < this.rings.length; ri++) {
+      const r = this.rings[ri];
+      if (!r.shown || !r.elev || lon < r.box[0] || lon > r.box[2] || lat < r.box[1] || lat > r.box[3]) continue;
       const size = r.n * T, e = r.elev;
-      // The vertex shader's ringElev: bilinear at uv * (size - 1); sea vertices sit at sea level.
+      const k = ease(r.morph), par = r.par && r.par.loaded ? r.par : null;
+      // The vertex shader: bilinear at uv * (size - 1), blended from the
+      // previous tiles / outer ring while morphing; sea vertices at sea level.
       const vert = (i: number, j: number) => {
-        const fx = (i / (r.grid - 1)) * (size - 1), fy = (j / (r.grid - 1)) * (size - 1);
-        const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(size - 1, x0 + 1), y1 = Math.min(size - 1, y0 + 1);
-        const tx = fx - x0, ty = fy - y0;
-        const h = (e[y0 * size + x0] * (1 - tx) + e[y0 * size + x1] * tx) * (1 - ty) + (e[y1 * size + x0] * (1 - tx) + e[y1 * size + x1] * tx) * ty;
+        const u = i / (r.grid - 1), v = j / (r.grid - 1);
+        let h = bilinear(e, size, u, v);
+        if (k < 1) {
+          const m0 = r.merc[0] + u * (r.merc[2] - r.merc[0]), m1 = r.merc[1] + v * (r.merc[3] - r.merc[1]);
+          const from = (r.prev && sampleBox(r.prev.elev, r.prev.size, r.grid, r.prev.merc, m0, m1)) ?? (par?.loaded && par.elev ? sampleBox(par.elev, par.n * T, par.grid, par.merc, m0, m1) : null) ?? h;
+          h = from + (h - from) * k;
+        }
         return h > SEA_M ? h : 0;
       };
       const u = (mx - r.merc[0]) / (r.merc[2] - r.merc[0]), v = (my - r.merc[1]) / (r.merc[3] - r.merc[1]);
@@ -392,9 +611,22 @@ export class FarField {
     return null;
   }
 
+  private dropPrev(r: Ring) {
+    if (!r.prev) return;
+    r.prev.elevTex.dispose();
+    r.prev.imgTex.dispose();
+    r.prev = null;
+    r.mat.uniforms.uPrevElev.value = this.blankElev;
+    r.mat.uniforms.uPrevImg.value = this.blankImg;
+  }
+
   dispose() {
     this.disposed = true;
+    this.blankElev.dispose();
+    this.blankImg.dispose();
     for (const r of this.rings) {
+      this.dropPrev(r);
+      r.hMat.dispose();
       r.abort?.abort();
       r.mesh.geometry.dispose();
       r.mat.dispose();
