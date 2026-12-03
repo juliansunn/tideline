@@ -161,6 +161,8 @@ uniform mat4 modelMatrix;
 uniform float uPixelAngle;
 uniform float uThinD;
 uniform vec2 uFadeR;
+uniform float uLevel;
+uniform float uRise;
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
@@ -168,6 +170,8 @@ out float vKeep;
 void main() {
   vec4 base = modelMatrix * vec4(aInst.x, 0.0, aInst.z, 1.0);
   float g = mapGround(base.xz, aInst.y);
+  // Raised sea (what-if): trees it covers are gone.
+  if (uRise > 0.0 && g < uLevel) { vKeep = 0.0; gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   float dist = max(1.0, length(vec3(base.x, g * uExag, base.z) - uEye));
   float share = clamp(uThinD / dist, ${THIN_MIN.toFixed(2)}, 1.0);
   float grow = min(1.6, inversesqrt(share));

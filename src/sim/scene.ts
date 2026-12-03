@@ -117,6 +117,8 @@ export class Scene {
   level = 0;
   runup = 0;
   mhhw = 1.6;
+  /** Sea level what-if (m): the horizon rings flood ground up to it (the window floods via the mask). */
+  rise = 0;
   showIntertidal = true;
   showSwash = true;
   useImagery = false;
@@ -375,6 +377,7 @@ export class Scene {
       uExtent: { value: new THREE.Vector2(extent[0], extent[1]) },
       uExag: { value: this.exag },
       uLevel: { value: 0 },
+      uRise: { value: 0 },
       uTime: { value: 0 },
       uEye: { value: new THREE.Vector3() },
       uSun: { value: new THREE.Vector3() },
@@ -657,7 +660,7 @@ export class Scene {
     // Blocks: skip those outside the window, under the finer level's kept
     // area, or out of view (the ground map draws whole levels).
     const W = this.width - 1, H = this.height - 1, ex = this.extent[0] / W, ez = this.extent[1] / H;
-    const y0 = (Math.min(this.minElev, this.level) - 10) * this.exag, y1 = (this.maxElev + 250) * this.exag;
+    const y0 = (Math.min(this.minElev, this.level) - 10) * this.exag, y1 = (Math.max(this.maxElev, this.level) + 250) * this.exag;
     this.clipBlocks.forEach((blocks, l) => {
       const shown = this.nearOn && levelShown(c, l);
       this.heightWindow!.children[l].visible = shown;
@@ -872,6 +875,7 @@ export class Scene {
     const u = this.uniforms;
     u.uExag.value = this.exag;
     u.uLevel.value = this.level;
+    u.uRise.value = this.rise;
     u.uTime.value = time;
     (u.uEye.value as THREE.Vector3).set(...eye);
     const sk = this.sky;
@@ -970,6 +974,7 @@ export class Scene {
       const [tx, , tz] = this.camera.target;
       // The rings draw under window tiles that aren't in yet (see FarField).
       this.far.exag = this.exag;
+      this.far.rise = this.rise;
       this.far.update(tx, tz, this.viewRange, this.nearOn, (...b) => this.inView(...b));
     }
     this.updateClip(eye);

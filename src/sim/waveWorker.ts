@@ -5,6 +5,7 @@
 //   out {kind:'waves', id, fields: (Float32Array | null)[], gpu, ms}   gpu: baked with WebGPU
 //   in  {type:'terrain', ver, elev, width, height, mhhw, cell, waveFactor}   keeps a copy of the heights;
 //                                                   after the first, also re-derives the wave grid
+//   in  {type:'rise', seaBelow, mhhw}                re-derives seeds and the high-tide reach (sea level what-if)
 //   in  {type:'flood', id, ver, level, runup, maxSwash}
 //   out {kind:'flood', id, ver, level, runup, mask}
 //   in  {type:'focus', id, level, swells: ({h, period} | null)[]}   uses the last baked fields
@@ -89,8 +90,12 @@ ctx.onmessage = (e: MessageEvent) => {
       fieldsGrid = null;
       runup = null;
     }
-    const seeds = findOceanSeeds(elev, width, height);
+    const seeds = findOceanSeeds(elev, width, height, msg.seaBelow);
     terrain = { ver: msg.ver, elev, width, height, seeds, reach: reachMask(elev, width, height, seeds, msg.mhhw) };
+  } else if (msg.type === 'rise' && terrain) {
+    const { elev, width, height } = terrain;
+    terrain.seeds = findOceanSeeds(elev, width, height, msg.seaBelow);
+    terrain.reach = reachMask(elev, width, height, terrain.seeds, msg.mhhw);
   } else if (msg.type === 'flood' && terrain) {
     const { elev, width, height, seeds, reach, ver } = terrain;
     const mask = flood(elev, width, height, seeds, msg.level, msg.runup, msg.maxSwash, undefined, scratch, runup).mask;

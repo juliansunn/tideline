@@ -28,6 +28,14 @@ describe('flood', () => {
     expect(wet).toBe(9);
   });
 
+  test('a raised sea seeds from low edge land too and floods over the wall', () => {
+    const rise = 6;
+    const seeds = findOceanSeeds(grid, W, H, -0.5 + rise);
+    expect(seeds.length).toBe(18); // every edge cell is now below the raised sea
+    const { wet } = flood(grid, W, H, seeds, 0.7 + rise, 0, 0);
+    expect(wet).toBe(W * H); // the pond behind the 5 m wall floods at +6 m
+  });
+
   test('runup reaches up to level + runup, limited in distance', () => {
     const seeds = findOceanSeeds(grid, W, H);
     const swashAt = (m: Uint8Array, x: number, y: number) => m[(y * W + x) * 2 + 1] > 0;
