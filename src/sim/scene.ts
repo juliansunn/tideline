@@ -273,6 +273,11 @@ export class Scene {
   static readonly TILE_FADE_S = 1.5;
   /** 0..1: how much of the waves to draw at the current height. */
   waveFade = 1;
+  /** Set by the quality governor: distance (m) trees start thinning at, and
+   *  whether close-up imagery may load. */
+  get thinD() { return this.uniforms.uThinD.value as number; }
+  set thinD(v: number) { this.uniforms.uThinD.value = v; }
+  closeupAllowed = true;
   /** The water's projected grid at the quality's density, and a coarse one for a flat sea. */
   private waterGeom!: THREE.BufferGeometry;
   private flatWater = gpuOnly(gridGeometry(FLAT_WATER, FLAT_WATER));
@@ -362,6 +367,7 @@ export class Scene {
     // One set of uniform objects shared by every material: one update feeds all.
     this.uniforms = {
       uElev: { value: this.elevTex },
+      uThinD: { value: 900 },
       uMask: { value: this.maskTex },
       uLight: { value: this.lightTex },
       uImagery: { value: this.imageTex },

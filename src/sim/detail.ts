@@ -24,8 +24,7 @@ const Z = 14;
 const MAX_TILES = budget.detailTiles;
 /** Tiles out to this many from the centre one (7×7 at most). */
 const MAX_RING = budget.detailRing;
-/** Trees thin out past this distance (m) to at most THIN_MIN of them. */
-const THIN_D = 900;
+/** Trees thin out past scene.thinD (m, set by the quality governor) to at most THIN_MIN of them. */
 const THIN_MIN = 0.2;
 /** Seconds a new tile takes to dissolve in. */
 const FADE_S = 1.0;
@@ -139,7 +138,7 @@ void main() {
 
 // Trees: a y-up model per instance. aInst = (x, ground, z, height),
 // aShape = (cos, sin of the turn, crown width factor).
-// Thinning with distance: past THIN_D only a share of the trees (the first by
+// Thinning with distance: past uThinD only a share of the trees (the first by
 // aRank, a random order) is kept, each a little larger so woods still read as
 // woods; and anything under ~1.5 px across dissolves (vKeep → dither).
 const TREE_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
@@ -154,6 +153,7 @@ uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
 uniform float uPixelAngle;
+uniform float uThinD;
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
@@ -162,7 +162,7 @@ void main() {
   vec4 base = modelMatrix * vec4(aInst.x, 0.0, aInst.z, 1.0);
   float g = mapGround(base.xz, aInst.y);
   float dist = max(1.0, length(vec3(base.x, g * uExag, base.z) - uEye));
-  float share = clamp(${THIN_D.toFixed(1)} / dist, ${THIN_MIN.toFixed(2)}, 1.0);
+  float share = clamp(uThinD / dist, ${THIN_MIN.toFixed(2)}, 1.0);
   float grow = min(1.6, inversesqrt(share));
   float keep = clamp((share - aRank) / 0.06, 0.0, 1.0);
   keep *= smoothstep(1.0, 2.0, aInst.w * aShape.z * 0.7 * grow / (uPixelAngle * dist));
@@ -450,7 +450,7 @@ export class Detail {
         const e = s.eyePos();
         const dx = Math.max(Math.min(px, qx) - e.x, 0, e.x - Math.max(px, qx)), dz = Math.max(Math.min(pz, qz) - e.z, 0, e.z - Math.max(pz, qz));
         const dy = Math.max(0, e.y - Math.max(...t.probe) * s.exag);
-        const share = Math.min(1, Math.max(THIN_MIN, THIN_D / Math.max(1, Math.hypot(dx, dz, dy))) + 0.06);
+        const share = Math.min(1, Math.max(THIN_MIN, s.thinD / Math.max(1, Math.hypot(dx, dz, dy))) + 0.06);
         t.group.traverse((o) => {
           const g = (o as THREE.Mesh).geometry as THREE.InstancedBufferGeometry | undefined;
           if (g?.isInstancedBufferGeometry && g.userData.full) g.instanceCount = Math.min(g.userData.full, Math.ceil(g.userData.full * share));
