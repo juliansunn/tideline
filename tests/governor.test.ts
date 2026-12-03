@@ -22,11 +22,10 @@ describe('Governor', () => {
   it('steps down further the slower frames are', () => {
     const a = new Governor(8, 0), b = new Governor(8, 0), c1 = { t: 0 }, c2 = { t: 0 };
     run(a, c1, 16.7, 2000); run(b, c2, 16.7, 2000); // learn the refresh rate
-    a.frame(22, c1.t += 22); b.frame(40, c2.t += 40);
-    run(a, c1, 22, 1400); run(b, c2, 40, 2500);
-    expect(a.level).toBeGreaterThanOrEqual(1);
-    expect(a.level).toBeLessThanOrEqual(2);
-    expect(b.level).toBeGreaterThan(a.level);
+    // One decision each (the next waits for frames at the new level).
+    run(a, c1, 19.5, 1300); run(b, c2, 40, 2500);
+    expect(a.level).toBe(1);
+    expect(b.level).toBe(2);
   });
 
   it('ignores the odd long frame', () => {
