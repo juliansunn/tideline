@@ -1,0 +1,114 @@
+{
+  "base": "http://localhost:3000",
+  "cpu": 1,
+  "date": "2026-12-03T19:08:32.669Z",
+  "runs": [
+    {
+      "run": "cold-beach",
+      "firstViewS": 1.4,
+      "fps": 60,
+      "p95ms": 20,
+      "maxms": 39,
+      "long50": 0,
+      "settleS": 8.2,
+      "pops": {},
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 25
+      },
+      "groundStepMaxPx": 0.02,
+      "gpu": {
+        "geometries": 102,
+        "textures": 25,
+        "tris": 2
+      },
+      "heapMB": 284,
+      "reqs": 488,
+      "MB": 17.2,
+      "errors": []
+    },
+    {
+      "run": "zoom-in",
+      "firstViewS": 1.6,
+      "fps": 60,
+      "p95ms": 17.4,
+      "maxms": 32,
+      "long50": 0,
+      "settleS": 0,
+      "pops": {},
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 9
+      },
+      "groundStepMaxPx": 0.04,
+      "gpu": {
+        "geometries": 119,
+        "textures": 26,
+        "tris": 2
+      },
+      "heapMB": 287,
+      "reqs": 548,
+      "MB": 20.8,
+      "errors": []
+    },
+    {
+      "run": "low-pass",
+      "firstViewS": 1,
+      "fps": 60,
+      "p95ms": 17.9,
+      "maxms": 53,
+      "long50": 1,
+      "settleS": 0,
+      "pops": {},
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 21
+      },
+      "groundStepMaxPx": 0.37,
+      "gpu": {
+        "geometries": 120,
+        "textures": 25,
+        "tris": 2
+      },
+      "heapMB": 302,
+      "reqs": 757,
+      "MB": 20.8,
+      "errors": []
+    },
+    {
+      "run": "cruise",
+      "firstViewS": 1.5,
+      "fps": 60,
+      "p95ms": 19.9,
+      "maxms": 60,
+      "long50": 1,
+      "settleS": 0,
+      "pops": {
+        "detail-rebuild": {
+          "n": 12,
+          "max": 0
+        },
+        "ring11": {
+          "n": 1,
+          "max": 0
+        }
+      },
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 55,
+        "detail-rebuild": 12,
+        "ring11": 1
+      },
+      "groundStepMaxPx": 0.09,
+      "gpu": {
+        "geometries": 157,
+        "textures": 25,
+        "tris": 2
+      },
+      "heapMB": 314,
+      "reqs": 843,
+      "MB": 26.8,
+      "errors": []
+    }
+  ]
+}
