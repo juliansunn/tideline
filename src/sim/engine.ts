@@ -14,6 +14,8 @@ import { Scene, type Quality } from './scene';
 import { moonPhase } from './astro';
 import { CLEAR, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
+import { Governor } from './governor';
+import { stats } from './stats';
 import {
   bakeWaveField, combinedHs, downsample, peakPeriod, swellsAt, travelVector,
   type MarineHourLike, type Swell, type WaveGrid,
@@ -37,12 +39,29 @@ export type Layers = { imagery: boolean; intertidal: boolean; swash: boolean; fo
 /** Sandbox overrides. null = use live data. */
 export type Sim = { tide: number | null; surge: number; waves: Swell | null; weather: Partial<Weather> | null };
 export type QualityMode = 'auto' | 0 | 1 | 2;
-const QUALITY: Quality[] = [
-  { dpr: 2, waterGrid: 420, terrainStep: 1 },
-  { dpr: 1, waterGrid: 300, terrainStep: 1 },
-  { dpr: 0.75, waterGrid: 200, terrainStep: 2 },
+/** Quality levels, best first, each a little cheaper than the last (see
+ *  governor.ts): pixel ratio (a share of the device's, capped at 2), water
+ *  grid, distance trees start thinning at (m), close-up imagery. */
+const LADDER: Array<{ dpr: number; waterGrid: number; thinD: number; closeup: boolean }> = [
+  { dpr: 1.0, waterGrid: 420, thinD: 900, closeup: true },
+  { dpr: 0.88, waterGrid: 380, thinD: 850, closeup: true },
+  { dpr: 0.77, waterGrid: 340, thinD: 800, closeup: true },
+  { dpr: 0.68, waterGrid: 300, thinD: 700, closeup: true },
+  { dpr: 0.6, waterGrid: 260, thinD: 600, closeup: true },
+  { dpr: 0.52, waterGrid: 220, thinD: 500, closeup: false },
+  { dpr: 0.45, waterGrid: 200, thinD: 420, closeup: false },
+  { dpr: 0.4, waterGrid: 180, thinD: 350, closeup: false },
+  { dpr: 0.35, waterGrid: 160, thinD: 300, closeup: false },
+  { dpr: 0.3, waterGrid: 160, thinD: 300, closeup: false },
 ];
-const QUALITY_NAMES = ['High', 'Medium', 'Low'];
+/** The panel's fixed choices (High, Medium, Low) as ladder levels. */
+const MODE_LEVEL = [0, 3, 6];
+const levelName = (l: number) => (l <= 1 ? 'High' : l <= 4 ? 'Medium' : l <= 7 ? 'Low' : 'Lowest');
+const ladderQuality = (l: number, terrainStep: number): Quality => {
+  const q = LADDER[l];
+  const device = Math.min(window.devicePixelRatio || 1, 2);
+  return { dpr: Math.max(0.6, device * q.dpr), waterGrid: q.waterGrid, terrainStep: l >= 6 ? 2 : terrainStep };
+};
 type WeatherRow = { t: number; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null; airC?: number | null; code?: number | null };
 
 export type Snapshot = {
@@ -157,8 +176,11 @@ export class Engine {
   private frames = 0;
   private fpsWindowStart = 0;
   private fps = 60;
-  private lastQualityChange = 0;
-  private goodSince = 0;
+  private lastFrameMs = 0;
+  /** When the governor starts judging: once the first load settles (frames
+   *  are slow then for reasons quality can't fix), or after 12 s at most. */
+  private governFrom = 0;
+  private governor!: Governor;
   private fmt: { clock: Intl.DateTimeFormat; hm: Intl.DateTimeFormat; dayHm: Intl.DateTimeFormat };
 
   t = Date.now() / 1000;
@@ -199,18 +221,19 @@ export class Engine {
     const tier = pickTier();
     this.lat = (region.bbox[1] + region.bbox[3]) / 2;
     this.lon = (region.bbox[0] + region.bbox[2]) / 2;
-    this.qualityLevel = tier === 'high' ? 0 : 1;
+    this.qualityLevel = tier === 'high' ? 0 : 2;
+    this.governor = new Governor(LADDER.length, this.qualityLevel);
     this.waveFactor = data.explore?.waveFactor ?? (tier === 'high' ? (data.fineWaves ? 1 : 2) : data.fineWaves ? 2 : 3);
     this.waveGrid = downsample(elev, width, height, terrain.cell_m, this.waveFactor);
     const scene = new Scene(canvas, {
       elev, width, height, extent,
       waveGrid: [this.waveGrid.width, this.waveGrid.height],
-      waterGrid: QUALITY[this.qualityLevel].waterGrid,
+      waterGrid: LADDER[this.qualityLevel].waterGrid,
       terrainStep: tier === 'high' && width * height <= 1_100_000 ? 1 : 2,
     });
     this.baseTerrainStep = scene.quality.terrainStep;
-    scene.setQuality({ ...QUALITY[this.qualityLevel], dpr: Math.min(window.devicePixelRatio || 1, QUALITY[this.qualityLevel].dpr), terrainStep: this.baseTerrainStep });
     this.scene = scene;
+    this.applyQuality(this.qualityLevel);
     scene.mhhw = region.datums.mhhw;
     const [tx, tz_] = Scene.lonLatToWorld(region.bbox, extent, ...region.camera.target);
     Object.assign(scene.camera, {
@@ -406,7 +429,9 @@ export class Engine {
   }
   setQualityMode(mode: QualityMode) {
     this.qualityMode = mode;
-    if (mode !== 'auto') this.applyQuality(mode);
+    if (mode !== 'auto') this.applyQuality(MODE_LEVEL[mode]);
+    this.governor.level = this.qualityLevel;
+    this.governor.reset(performance.now());
     this.emit(true);
   }
   resetSim() {
@@ -633,32 +658,35 @@ export class Engine {
 
   private applyQuality(level: number) {
     this.qualityLevel = level;
-    const q = QUALITY[level];
-    this.scene.setQuality({ dpr: Math.min(window.devicePixelRatio || 1, q.dpr), waterGrid: q.waterGrid, terrainStep: level === 2 ? 2 : this.baseTerrainStep });
-    this.lastQualityChange = performance.now();
+    this.scene.setQuality(ladderQuality(level, this.baseTerrainStep));
+    this.scene.thinD = LADDER[level].thinD;
+    this.scene.closeupAllowed = LADDER[level].closeup;
   }
 
-  /** Frame-time governor: step quality down below ~40 fps, back up after a steady 57+. */
+  /** Frame rate for the panel, and the quality governor (governor.ts). */
   private govern(nowMs: number) {
     this.frames++;
     if (!this.fpsWindowStart) this.fpsWindowStart = nowMs;
     const span = nowMs - this.fpsWindowStart;
-    if (span < 1500) return;
-    this.fps = (this.frames * 1000) / span;
-    this.frames = 0;
-    this.fpsWindowStart = nowMs;
-    if (this.qualityMode !== 'auto' || document.hidden) return;
-    if (nowMs - this.lastQualityChange < 3000) return;
-    if (this.fps < 40 && this.qualityLevel < 2) {
-      this.applyQuality(this.qualityLevel + 1);
-      this.goodSince = 0;
-    } else if (this.fps > 57 && this.qualityLevel > 0) {
-      if (!this.goodSince) this.goodSince = nowMs;
-      else if (nowMs - this.goodSince > 8000) {
-        this.applyQuality(this.qualityLevel - 1);
-        this.goodSince = 0;
-      }
-    } else this.goodSince = 0;
+    if (span >= 1500) {
+      this.fps = (this.frames * 1000) / span;
+      this.frames = 0;
+      this.fpsWindowStart = nowMs;
+    }
+    const dt = this.lastFrameMs ? nowMs - this.lastFrameMs : 0;
+    this.lastFrameMs = nowMs;
+    if (this.qualityMode !== 'auto' || document.hidden || !dt) return;
+    if (!this.governFrom) this.governFrom = nowMs + 12000;
+    if (nowMs < this.governFrom) {
+      if (!stats.settled()) return;
+      this.governFrom = nowMs;
+      this.governor.reset(nowMs);
+    }
+    const level = this.governor.frame(dt, nowMs);
+    if (level !== null && level !== this.qualityLevel) {
+      this.applyQuality(level);
+      this.emit(true);
+    }
   }
 
   private sunText(): string {
@@ -840,7 +868,7 @@ export class Engine {
       weather,
       sunText: `${this.sunText()} · ${moonPhaseName(moonPhase(this.t))}`,
       wx: { ...wx, cloud: Math.round(wx.cloud * 100) / 100, rainMm: Math.round(wx.rainMm * 10) / 10, windMs: Math.round(wx.windMs * 10) / 10, windFrom: Math.round(wx.windFrom), visKm: Math.round(wx.visKm * 10) / 10 },
-      quality: { mode: this.qualityMode, level: QUALITY_NAMES[this.qualityLevel], fps: this.shownFps() },
+      quality: { mode: this.qualityMode, level: levelName(this.qualityLevel), fps: this.shownFps() },
       exag: this.scene.exag,
       waveExag: this.scene.waveExag,
       waveSpeed: this.waveSpeed,

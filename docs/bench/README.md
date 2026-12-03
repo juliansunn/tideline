@@ -121,3 +121,19 @@ height above the ground or sea, gone by 1.6 km (was 2.5 → 4 km over the
 target). With no waves the sea draws on a 48² grid instead of 420²
 (176k → 2.3k vertices). Spot/region pages keep the old gate. Frame times as
 B5 (p95 17–20 ms, 0–1 frames over 50 ms); the gain is GPU headroom when high.
+
+## B8: frame-rate governor (2026-12-03): b8-desktop.json
+
+governor.ts replaces the 3-level, fps-threshold governor. Before, on a
+GPU-heavy screen (2560×1440 at 2×) it dropped 2× → 1× pixel ratio at once,
+sat at 44–47 fps (between its thresholds) for 15 s, then pumped between
+1× and 0.75× every ~10 s.
+
+Now: 10 levels (pixel ratio as a share of the device's, water grid, tree
+thinning distance, close-up imagery off at the low end), judged by the 75th
+percentile frame time against the display's refresh (60/120 Hz learned),
+steps down 1–2 levels by how slow, up one level after 5 s of easy frames; a
+level that fails soon after a step up is blocked for 30 s, doubling. Waits
+for the first load to settle before judging. Same 2560×1440@2× run: settles
+at 1.04× (from 2×) at 51–60 fps, one failed try up in 60 s. Bench window
+(1200×750@1×) stays at the top level; 4× CPU stays at the top level.
