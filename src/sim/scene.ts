@@ -104,6 +104,8 @@ function wallGeometry(samplesX: number, samplesZ: number): THREE.BufferGeometry 
 }
 
 const FADE_S = 1.0; // cross-fade between refraction bakes
+/** Rows/columns of the water grid when the sea is flat (no waves). */
+const FLAT_WATER = 48;
 
 export class Scene {
   readonly canvas: HTMLCanvasElement;
@@ -259,13 +261,21 @@ export class Scene {
    *  draw it only below NEAR_MAX (between the two it stays where it is). */
   static readonly STREAM_MAX = 25000;
   static readonly NEAR_MAX = 45000;
-  /** Waves (displacement, breakers, bakes) only below this height above the
-   *  ground; they fade out over the last 1.5 km. */
+  /** Waves (displacement, breakers, bakes) only below this height of the eye
+   *  above the ground or sea; they fade out over the last 1.5 km. */
   static readonly WAVES_MAX = 4000;
+  /** Explore: waves are for when you're near the water. Full below
+   *  WAVES_NEAR (m above ground or sea), gone by WAVES_FAR; flying higher,
+   *  the sea is a calm, cheap surface (a coarse grid, no bakes). */
+  static readonly WAVES_NEAR = 700;
+  static readonly WAVES_FAR = 1600;
   /** Seconds a window tile takes to blend in (and the window as a whole). */
   static readonly TILE_FADE_S = 1.5;
   /** 0..1: how much of the waves to draw at the current height. */
   waveFade = 1;
+  /** The water's projected grid at the quality's density, and a coarse one for a flat sea. */
+  private waterGeom!: THREE.BufferGeometry;
+  private flatWater = gpuOnly(gridGeometry(FLAT_WATER, FLAT_WATER));
   /** Explore mode: every window tile is loaded (no bakes until then). */
   get tilesComplete() {
     return this.tileTarget.every((v) => v >= 1);
@@ -461,6 +471,7 @@ export class Scene {
     const step = Math.max(1, opts.terrainStep);
     const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step));
     const waterGeom = gpuOnly(gridGeometry(opts.waterGrid, opts.waterGrid));
+    this.waterGeom = waterGeom;
     const skyGeom = gridGeometry(2, 2);
     const wallGeom = gpuOnly(wallGeometry(Math.ceil(width / 2), Math.ceil(height / 2)));
     const sky = new THREE.Mesh(skyGeom, this.skyMat);
@@ -479,7 +490,7 @@ export class Scene {
     this.rainScene.add(rain);
     this.meshes = { sky, terrain, earth, water, seaWall, rain };
     this.quality = { dpr: this.renderer.getPixelRatio(), waterGrid: opts.waterGrid, terrainStep: step };
-    this.disposables.push(rainGeom, this.rainMat);
+    this.disposables.push(rainGeom, this.rainMat, this.flatWater);
     this.disposables.push(terrainGeom, waterGeom, skyGeom, wallGeom, this.skyMat, this.terrainMat, this.earthMat,
       this.waterMat, this.seaWallMat, this.elevTex, this.maskTex, this.lightTex, this.imageTex, ...this.waveTex, ...this.prevTex);
   }
@@ -491,9 +502,10 @@ export class Scene {
     if (q.dpr !== prev.dpr) this.renderer.setPixelRatio(q.dpr);
     if (q.waterGrid !== prev.waterGrid) {
       const g = gpuOnly(gridGeometry(q.waterGrid, q.waterGrid));
-      this.meshes.water.geometry.dispose();
-      this.meshes.water.geometry = g;
-      this.gridRows = q.waterGrid;
+      this.waterGeom.dispose();
+      this.disposables = this.disposables.filter((d) => d !== this.waterGeom);
+      this.waterGeom = g;
+      if (this.meshes.water.geometry !== this.flatWater) { this.meshes.water.geometry = g; this.gridRows = q.waterGrid; }
       this.disposables.push(g);
     }
     if (q.terrainStep !== prev.terrainStep && !this.clip) {
@@ -901,9 +913,23 @@ export class Scene {
       }));
     const sw = u.uSwell.value as THREE.Vector4[];
     const sd = u.uSwellDir.value as THREE.Vector2[];
-    const under = this.groundAt(this.camera.target[0], this.camera.target[2]);
-    const agl = eye[1] - Math.max(under ?? 0, this.level) * this.exag;
-    this.waveFade = 1 - THREE.MathUtils.smoothstep(agl, Scene.WAVES_MAX - 1500, Scene.WAVES_MAX);
+    if (this.far) {
+      // Explore: the eye's own height above what's under it.
+      const below = this.groundAt(eye[0], eye[2]);
+      const agl = eye[1] - Math.max(below ?? 0, this.level) * this.exag;
+      this.waveFade = 1 - THREE.MathUtils.smoothstep(agl, Scene.WAVES_NEAR, Scene.WAVES_FAR);
+    } else {
+      const under = this.groundAt(this.camera.target[0], this.camera.target[2]);
+      const agl = eye[1] - Math.max(under ?? 0, this.level) * this.exag;
+      this.waveFade = 1 - THREE.MathUtils.smoothstep(agl, Scene.WAVES_MAX - 1500, Scene.WAVES_MAX);
+    }
+    // No waves: a flat sea needs only a coarse grid.
+    const flat = this.waveFade <= 0;
+    const wantGeom = flat ? this.flatWater : this.waterGeom;
+    if (this.meshes.water.geometry !== wantGeom) {
+      this.meshes.water.geometry = wantGeom;
+      this.gridRows = flat ? FLAT_WATER : this.quality.waterGrid;
+    }
     for (let i = 0; i < 3; i++) {
       const s = this.swells[i];
       if (s && this.waveFade > 0) {

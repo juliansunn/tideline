@@ -113,3 +113,11 @@ layout per label, the tide chart redrawn every frame, wave-grid downsampling.
 4× CPU: worst frame 54–62 ms (was up to ~1.2 s), 1–2 frames over 50 ms per run
 (was dozens), p95 20–23 ms. JS heap 750–860 → 250–330 MB. Left: a ~0.5 s stall
 at startup (scene setup + first flood), before the first frame.
+
+## B7: waves only near the water (2026-12-03): b7-desktop.json
+
+Explore: waves (swell, breakers, refraction bakes) full below 700 m of eye
+height above the ground or sea, gone by 1.6 km (was 2.5 → 4 km over the
+target). With no waves the sea draws on a 48² grid instead of 420²
+(176k → 2.3k vertices). Spot/region pages keep the old gate. Frame times as
+B5 (p95 17–20 ms, 0–1 frames over 50 ms); the gain is GPU headroom when high.
