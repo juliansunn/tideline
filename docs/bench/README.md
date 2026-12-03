@@ -137,3 +137,21 @@ level that fails soon after a step up is blocked for 30 s, doubling. Waits
 for the first load to settle before judging. Same 2560×1440@2× run: settles
 at 1.04× (from 2×) at 51–60 fps, one failed try up in 60 s. Bench window
 (1200×750@1×) stays at the top level; 4× CPU stays at the top level.
+
+## B9: distant detail while flying (2026-12-03): b9-desktop.json
+
+Flight captures (scripts/fly-capture.mjs) showed two chunky effects:
+- Trees were only on the 3×3 z14 tiles (~6 km) around the camera and appeared
+  a whole ~2 km tile at a time; buildings likewise at the block's edge.
+  Now trees go out to 5×5 tiles, and buildings and trees fade out by distance
+  from the eye just inside the loaded block (eased when the block grows), so
+  tiles arrive beyond the fade and come in as you approach. Tiles past the
+  fade aren't drawn. Looking across (pitch < 0.5) loads the full block.
+- On prod a never-visited window tile takes ~3 s (terrain) / ~6 s (imagery)
+  to arrive; until then the z11 ring (~60 m imagery) showed, then a 6×4 km
+  block sharpened ~20× at once. A z13 ring (7×7, ~15 m) now sits between, so
+  the wait looks reasonable and the arrival is a ~4× step. (Those responses
+  are CDN-cached and brotli-compressed after the first visit.)
+
+Bench: p95 18–21 ms, 0–3 frames over 50 ms, JS heap +40 MB (the extra ring and
+trees), ~150 more tile requests per run (AWS terrain / USGS imagery, not Vercel).

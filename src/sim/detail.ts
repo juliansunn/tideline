@@ -24,6 +24,8 @@ const Z = 14;
 const MAX_TILES = budget.detailTiles;
 /** Tiles out to this many from the centre one (7×7 at most). */
 const MAX_RING = budget.detailRing;
+/** Trees out to this many tiles from the centre one (fewer than buildings: there are many more of them). */
+const TREE_RING = Math.min(2, MAX_RING);
 /** Trees thin out past scene.thinD (m, set by the quality governor) to at most THIN_MIN of them. */
 const THIN_MIN = 0.2;
 /** Seconds a new tile takes to dissolve in. */
@@ -74,6 +76,7 @@ uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
 uniform float uPixelAngle;
+uniform vec2 uFadeR;
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
@@ -85,6 +88,9 @@ void main() {
   // A building under ~1.5 px across dissolves (the imagery shows its roof).
   float dist = max(1.0, length(vec3(a.x, g * uExag, a.z) - uEye));
   vKeep = smoothstep(1.0, 2.0, aSize / (uPixelAngle * dist));
+  // Out towards the edge of what's loaded, buildings thin out by distance
+  // (not tile by tile), so the block's edge never shows.
+  vKeep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, length(a.xz - uEye.xz));
   if (vKeep <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   vec4 w = modelMatrix * vec4(position.x, g * uExag + position.y, position.z, 1.0);
   vec2 d = w.xz - uEye.xz;
@@ -154,6 +160,7 @@ uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
 uniform float uPixelAngle;
 uniform float uThinD;
+uniform vec2 uFadeR;
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
@@ -166,6 +173,7 @@ void main() {
   float grow = min(1.6, inversesqrt(share));
   float keep = clamp((share - aRank) / 0.06, 0.0, 1.0);
   keep *= smoothstep(1.0, 2.0, aInst.w * aShape.z * 0.7 * grow / (uPixelAngle * dist));
+  keep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, length(base.xz - uEye.xz));
   vKeep = keep;
   if (keep <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   mat2 rot = mat2(aShape.x, aShape.y, -aShape.y, aShape.x);
@@ -291,11 +299,22 @@ export class Detail {
     return p;
   }
 
-  private material(vs: string, fs: string, side: THREE.Side) {
+  private material(vs: string, fs: string, side: THREE.Side, fadeR: THREE.IUniform) {
     return new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, side,
-      uniforms: { ...this.scene.shared, ...(this.scene.groundMap?.uniforms ?? NO_MAP), uFade: { value: 0 } },
+      uniforms: { ...this.scene.shared, ...(this.scene.groundMap?.uniforms ?? NO_MAP), uFade: { value: 0 }, uFadeR: fadeR },
     });
+  }
+
+  /** Distances from the eye (m) over which buildings and trees fade out
+   *  towards the edge of the loaded block; shared by every tile's material,
+   *  eased towards their targets so a bigger or smaller block is no jump. */
+  private buildR = { value: new THREE.Vector2(1500, 2000) };
+  private treeR = { value: new THREE.Vector2(1000, 1500) };
+  private easeR(u: { value: THREE.Vector2 }, end: number, width: number, dt: number) {
+    const v = u.value, step = 1500 * dt;
+    const e = v.y + Math.max(-step, Math.min(step, end - v.y));
+    v.set(Math.max(0, e - width), e);
   }
 
   /** Which mesh draws the ground at the tile's corners and centre. */
@@ -364,7 +383,7 @@ export class Detail {
       g.setAttribute('aAnchor', new THREE.BufferAttribute(b.aAnchor, 2));
       g.setAttribute('aSize', new THREE.BufferAttribute(b.aSize, 1));
       gpuOnly(g, tileSphere);
-      const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide);
+      const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide, this.buildR);
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
@@ -383,7 +402,7 @@ export class Detail {
       gpuOnly(g, tileSphere);
       g.instanceCount = n;
       g.userData.full = n;
-      const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide);
+      const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide, this.treeR);
       treeMats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
@@ -420,13 +439,19 @@ export class Detail {
       const [lon, lat] = far.lonLat(lx, lz);
       const cx = tileX(lon), cy = tileY(lat);
       const tileM = (40_075_016 * Math.cos(lat * D)) / 2 ** Z;
-      const r = Math.max(1, Math.min(MAX_RING, Math.ceil((d * 1.3) / tileM)));
+      // Looking across (not down), the ground shows far: the whole block.
+      const r = s.camera.pitch < 0.5 ? MAX_RING : Math.max(1, Math.min(MAX_RING, Math.ceil((d * 1.3) / tileM)));
+      const tr = Math.min(TREE_RING, r);
+      // The block is centred on the tile ahead of the eye, so everything
+      // within about r tiles of the eye is in it: fade out just inside that.
+      this.easeR(this.buildR, r * tileM - 200, 0.5 * tileM, dt);
+      this.easeR(this.treeR, tr * tileM - 200, 0.6 * tileM, dt);
       const offs: Array<[number, number]> = [];
       for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) offs.push([dx, dy]);
       offs.sort((a, b) => Math.max(Math.abs(a[0]), Math.abs(a[1])) - Math.max(Math.abs(b[0]), Math.abs(b[1])) || Math.hypot(...a) - Math.hypot(...b));
       this.wantRing.clear();
       for (const [dx, dy] of offs) {
-        want.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)) <= 1);
+        want.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)) <= tr);
         this.wantRing.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)));
       }
       // The ground map covers every tile in the block.
@@ -444,7 +469,11 @@ export class Detail {
       // Off screen: not drawn (still kept, and fading in as if it were).
       const [qx, qz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
       const top = (Math.max(...t.probe) + 250) * s.exag;
-      t.group.visible = s.inView(px - 20, -50, pz - 20, qx + 20, top, qz + 20);
+      // Wholly past the fade: nothing of it would show.
+      const ey = s.eyePos();
+      const near = Math.hypot(Math.max(Math.min(px, qx) - ey.x, 0, ey.x - Math.max(px, qx)), Math.max(Math.min(pz, qz) - ey.z, 0, ey.z - Math.max(pz, qz)));
+      t.group.visible = near < this.buildR.value.y && s.inView(px - 20, -50, pz - 20, qx + 20, top, qz + 20);
+      for (const c of t.group.children) if ((c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry) c.visible = near < this.treeR.value.y;
       // Draw only the share of trees the nearest point of the tile keeps (TREE_VS).
       if (t.group.visible && t.trees) {
         const e = s.eyePos();
