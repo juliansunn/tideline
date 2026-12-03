@@ -382,6 +382,29 @@ const SPEEDS = [
 
 const ftLabel = (m: number) => `${(m / FT).toFixed(1)} ft`;
 
+/** Sea level what-if: raise the sea by any height (the slider covers 0–200 ft;
+ *  type a number for more). Raise only: offshore depths aren't known well
+ *  enough everywhere to lower it. */
+const RISE_SLIDER_FT = 200;
+const RISE_MAX_FT = 10_000;
+function SeaLevel({ rise, onChange }: { rise: number; onChange: (m: number) => void }) {
+  const ftNow = Math.round(rise / FT);
+  const [text, setText] = useState(String(ftNow));
+  useEffect(() => setText(String(ftNow)), [ftNow]);
+  const set = (f: number) => { if (Number.isFinite(f)) onChange(Math.min(RISE_MAX_FT, Math.max(0, f)) * FT); };
+  return (
+    <>
+      <label className="range" htmlFor="sim-rise">Sea level rise <span>+{ftNow} ft ({rise.toFixed(1)} m)</span></label>
+      <div className="rise-row">
+        <input type="range" id="sim-rise" min={0} max={RISE_SLIDER_FT} step={1} value={Math.min(RISE_SLIDER_FT, ftNow)}
+          onChange={(e) => set(Number(e.target.value))} />
+        <input type="number" aria-label="Sea level rise in feet" min={0} max={RISE_MAX_FT} step={1} value={text}
+          onChange={(e) => { setText(e.target.value); if (e.target.value !== '') set(Number(e.target.value)); }} /> ft
+      </div>
+    </>
+  );
+}
+
 export default function Viewer(props: Source) {
   const sceneRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<HTMLCanvasElement>(null);
@@ -586,14 +609,15 @@ export default function Viewer(props: Source) {
             </div>
             <label className="check">
               <input type="checkbox" checked={s?.sim.tide != null}
-                onChange={(e) => engine()?.setSim({ tide: e.target.checked ? s!.level : null })} /> Set the tide myself
+                onChange={(e) => engine()?.setSim({ tide: e.target.checked ? s!.level - s!.sim.rise : null })} /> Set the tide myself
             </label>
-            <label className="range" htmlFor="sim-tide">Tide level <span>{s ? ftLabel(s.level) : ''}</span></label>
+            <label className="range" htmlFor="sim-tide">Tide level <span>{s ? ftLabel(s.level - s.sim.rise) : ''}</span></label>
             <input type="range" id="sim-tide" min={-0.8} max={s ? s.datums.mhhw + 2.5 : 4} step={0.02}
-              value={s?.level ?? 0} onChange={(e) => engine()?.setSim({ tide: Number(e.target.value) })} />
+              value={s ? s.level - s.sim.rise : 0} onChange={(e) => engine()?.setSim({ tide: Number(e.target.value) })} />
             <label className="range" htmlFor="sim-surge">Storm surge <span>{s ? `+${ftLabel(s.sim.surge)}` : ''}</span></label>
             <input type="range" id="sim-surge" min={0} max={3} step={0.05} value={s?.sim.surge ?? 0}
               disabled={s?.sim.tide != null} onChange={(e) => engine()?.setSim({ surge: Number(e.target.value) })} />
+            <SeaLevel rise={s?.sim.rise ?? 0} onChange={(m) => engine()?.setSim({ rise: m })} />
             <label className="range" htmlFor="sim-h">Wave height <span>{wave ? `${wave.h.toFixed(1)} m · ${(wave.h / FT).toFixed(0)} ft` : ''}</span></label>
             <input type="range" id="sim-h" min={0} max={10} step={0.1} value={wave?.h ?? 2}
               onChange={(e) => engine()?.setSimWave({ h: Number(e.target.value) })} />

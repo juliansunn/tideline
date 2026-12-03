@@ -79,6 +79,8 @@ button:disabled { opacity: 0.45; cursor: default; }
 .range { display: flex; justify-content: space-between; margin-top: 6px; font-size: 13px; }
 .range span { font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 input[type="range"] { width: 100%; accent-color: var(--sea); }
+.rise-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+.rise-row input[type="number"] { width: 64px; font: 12px var(--font-mono); background: transparent; color: var(--ink); border: 1px solid var(--line, #3335); border-radius: 4px; padding: 2px 4px; }
 input[type="checkbox"] { accent-color: var(--sea); }
 .fine { margin: 6px 0 0; font-size: 11px; color: var(--ink-2); }
 

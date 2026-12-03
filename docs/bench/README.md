@@ -155,3 +155,17 @@ Flight captures (scripts/fly-capture.mjs) showed two chunky effects:
 
 Bench: p95 18–21 ms, 0–3 frames over 50 ms, JS heap +40 MB (the extra ring and
 trees), ~150 more tile requests per run (AWS terrain / USGS imagery, not Vercel).
+
+## Sea level what-if (2026-12-03)
+
+"What if…" panel: sea level rise slider (0–200 ft) plus a number box for any
+height (capped at 10,000 ft). The rise adds to the tide (and surge), so the
+flood, the wave refraction bake, runup, surf peaks and the intertidal band
+(MHHW + rise) all follow it. Flood seeds widen to edge cells below the raised
+sea; the horizon rings flood ground up to 1.5 m + rise (bathtub: no
+connectivity outside the window); trees under the raised sea are hidden.
+Raise only: the window DEM (CUDEM) is topobathy, but the rings' Terrarium sea is
+~0 m near shore, so a lowered sea would show no seafloor there.
+
+Bench (rise 0, desktop / --cpu 4): p95 19–22 / 21–24 ms, 0 / 0–2 frames over
+50 ms, heap 336–401 MB: as B9.

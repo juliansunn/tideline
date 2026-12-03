@@ -37,7 +37,8 @@ const HAVE_FIELD = new Float32Array(0);
 export type Mode = 'live' | 'paused' | 'playing';
 export type Layers = { imagery: boolean; intertidal: boolean; swash: boolean; focus: boolean };
 /** Sandbox overrides. null = use live data. */
-export type Sim = { tide: number | null; surge: number; waves: Swell | null; weather: Partial<Weather> | null };
+/** rise: sea level rise (m) on top of the tide (and surge), for what-ifs. */
+export type Sim = { tide: number | null; surge: number; rise: number; waves: Swell | null; weather: Partial<Weather> | null };
 export type QualityMode = 'auto' | 0 | 1 | 2;
 /** Quality levels, best first, each a little cheaper than the last (see
  *  governor.ts): pixel ratio (a share of the device's, capped at 2), water
@@ -188,8 +189,9 @@ export class Engine {
   speed = 3600;
   waveSpeed = 1;
   shelter: number;
-  sim: Sim = { tide: null, surge: 0, waves: null, weather: null };
+  sim: Sim = { tide: null, surge: 0, rise: 0, waves: null, weather: null };
   level = 0;
+  private appliedRise = 0;
   runup = 0;
   private floodedLevel = NaN;
   private floodedRunup = NaN;
@@ -313,13 +315,13 @@ export class Engine {
       this.postTerrain();
       this.updateFlood(true);
     } else {
-      this.seeds = findOceanSeeds(this.elev, width, height);
+      this.seeds = findOceanSeeds(this.elev, width, height, this.seaBelow);
       this.updateFlood(true);
       // The high-tide reach (for the intertidal band) is a second full flood:
       // do it a frame later so one shift doesn't cost two floods at once.
       clearTimeout(this.reachTimer);
       this.reachTimer = window.setTimeout(() => {
-        this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.info.region.datums.mhhw);
+        this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.mhhw);
         this.updateFlood(true);
       }, 60);
     }
@@ -408,6 +410,7 @@ export class Engine {
   /** Sandbox: set the tide, a storm surge, or the waves yourself. */
   setSim(sim: Partial<Sim>) {
     Object.assign(this.sim, sim);
+    if (this.sim.rise !== this.appliedRise) this.riseChanged();
     this.level = this.computeLevel();
     this.updateSwells();
     this.recomputeRunup();
@@ -435,7 +438,7 @@ export class Engine {
     this.emit(true);
   }
   resetSim() {
-    this.sim = { tide: null, surge: 0, waves: null, weather: null };
+    this.sim = { tide: null, surge: 0, rise: 0, waves: null, weather: null };
     this.setSim({});
   }
   /** Open-Meteo hourly partitions for the region; calibrated to the buoy when it is live. */
@@ -471,8 +474,32 @@ export class Engine {
   }
 
   private computeLevel() {
-    if (this.sim.tide !== null) return this.sim.tide;
-    return (tideAt(this.tides.curve, this.t) ?? 0) + this.sim.surge;
+    const tide = this.sim.tide ?? (tideAt(this.tides.curve, this.t) ?? 0) + this.sim.surge;
+    return tide + this.sim.rise;
+  }
+
+  /** Mean higher high water, raised with the sea (the intertidal band moves up with it). */
+  private get mhhw() {
+    return this.info.region.datums.mhhw + this.sim.rise;
+  }
+  /** Edge cells below this are open sea (flood seeds); raised with the sea so
+   *  water that only reaches the window from outside it still floods in. */
+  private get seaBelow() {
+    return -0.5 + this.sim.rise;
+  }
+
+  /** The sea level moved: new flood seeds and high-tide reach, then re-flood. */
+  private riseChanged() {
+    this.appliedRise = this.sim.rise;
+    this.scene.mhhw = this.mhhw;
+    this.scene.rise = this.sim.rise;
+    const { width, height } = this.info.terrain;
+    if (this.worker && this.workerHasTerrain) this.worker.postMessage({ type: 'rise', seaBelow: this.seaBelow, mhhw: this.mhhw });
+    else {
+      this.seeds = findOceanSeeds(this.elev, width, height, this.seaBelow);
+      this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.mhhw);
+    }
+    this.focusKey = '';
   }
 
   /** Live offshore partitions in fixed slots: swell, secondary swell, wind sea. */
@@ -711,7 +738,7 @@ export class Engine {
     const { width, height } = this.info.terrain;
     const elev = this.elev.slice();
     this.terrainVer++;
-    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, width, height, mhhw: this.info.region.datums.mhhw, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, [elev.buffer]);
+    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, [elev.buffer]);
     this.workerHasTerrain = true;
   }
 
@@ -780,11 +807,13 @@ export class Engine {
     else if (e < this.level) state = 'Below sea level but cut off from the sea';
     else state = `Dry, ${ft(e - this.level)} above the water`;
     const day = this.tides.curve.filter((p) => p.t >= this.t && p.t <= this.t + 24 * 3600);
-    const spans = wetSpans(day, e);
-    const reach = wetSpans(day, e, this.runup);
+    // Raised sea: the tide runs on top of it, so it's the ground that's lower.
+    const er = e - this.sim.rise;
+    const spans = wetSpans(day, er);
+    const reach = wetSpans(day, er, this.runup);
     const fmtSpan = ([a, b]: [number, number]) => `${dayHm.format(new Date(a * 1000))}–${hm.format(new Date(b * 1000))}`;
     let text: string;
-    if (e < -0.5) text = 'Always under water.';
+    if (er < -0.5) text = 'Always under water.';
     else if (spans.length) text = `Next 24 h, tide covers it: ${spans.slice(0, 2).map(fmtSpan).join(', ')}.`;
     else if (reach.length && this.runup > 0) text = `Tide stays below it, but waves reach it: ${reach.slice(0, 2).map(fmtSpan).join(', ')}.`;
     else text = 'Stays dry for the next 24 h at these waves.';
@@ -822,7 +851,9 @@ export class Engine {
     const trend = tideTrend(this.tides.turns, t);
     const live = this.slots.filter((s): s is Swell => !!s);
     const hs = combinedHs(live);
-    const simulated = this.sim.tide !== null || this.sim.surge !== 0 || this.sim.waves !== null || this.sim.weather !== null;
+    const rise = this.sim.rise;
+    const simulated = this.sim.tide !== null || this.sim.surge !== 0 || rise !== 0 || this.sim.waves !== null || this.sim.weather !== null;
+    const mhhw = datums.mhhw + rise;
     const wx = this.weatherNow();
     const sky = wx.rainMm > 2 ? 'Rain' : wx.rainMm > 0.2 ? 'Showers' : wx.cloud > 0.85 ? 'Overcast' : wx.cloud > 0.5 ? 'Mostly cloudy' : wx.cloud > 0.2 ? 'Partly cloudy' : this.scene.sky.night > 0.5 ? 'Clear night' : 'Clear';
     const weather = `${sky} · wind ${Math.round(wx.windMs * 1.944)} kt ${compass(wx.windFrom)}${wx.visKm < 5 ? ` · fog, ${wx.visKm.toFixed(1)} km` : ''}`;
@@ -837,9 +868,10 @@ export class Engine {
     } else buoy = 'No buoy nearby';
     const swells = live.map((s) => `${s.h.toFixed(1)} m ${Math.round(s.period)} s ${compass(s.from)}`).join(' · ');
     let status: Snapshot['status'];
-    if (this.level < 0) status = { tone: 'low', text: 'Minus tide: reefs and tidepools below the low-water line are exposed.' };
-    else if (this.level + this.runup > datums.mhhw + 0.6) status = { tone: 'high', text: 'Waves are running well above the usual high-tide line. Watch the cliff bases.' };
-    else if (this.level > datums.mhhw) status = { tone: 'high', text: 'Above the average higher high tide.' };
+    if (rise > 0) status = { tone: 'high', text: `Sea level raised ${ft(rise)} (${rise.toFixed(1)} m): the coast floods where the sea can reach.` };
+    else if (this.level < 0) status = { tone: 'low', text: 'Minus tide: reefs and tidepools below the low-water line are exposed.' };
+    else if (this.level + this.runup > mhhw + 0.6) status = { tone: 'high', text: 'Waves are running well above the usual high-tide line. Watch the cliff bases.' };
+    else if (this.level > mhhw) status = { tone: 'high', text: 'Above the average higher high tide.' };
     else status = { tone: '', text: trend?.rising ? 'Tide coming in.' : 'Tide going out.' };
     if (simulated) status = { ...status, text: `What-if: ${status.text}` };
 
@@ -847,11 +879,11 @@ export class Engine {
       when: clock.format(new Date(t * 1000)),
       rel,
       mode: this.mode,
-      tide: ft(this.level),
-      trend: this.sim.tide !== null ? 'Set by you'
+      tide: ft(this.level - rise),
+      trend: (this.sim.tide !== null ? 'Set by you'
         : trend
           ? `${trend.rising ? 'Rising' : 'Falling'} · ${trend.next.kind === 'H' ? 'high' : 'low'} ${ft(trend.next.h)} at ${hm.format(new Date(trend.next.t * 1000))}${this.sim.surge ? ` · surge +${ft(this.sim.surge)}` : ''}`
-          : '',
+          : '') + (rise ? ` · sea +${ft(rise)}` : ''),
       waves: `${hs.toFixed(1)} m`,
       swells,
       buoy,
