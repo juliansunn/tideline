@@ -25,6 +25,9 @@ const M_PER_DEG = 111_132;
 // ±35 km); z8 is ~490 m (5×5 tiles, about ±300 km);
 // z5 is ~4 km (7×7 tiles: the continent, for zoomed-out views).
 const RINGS = [
+  // Between the detailed window (~4 m imagery) and z11 (~60 m): a window tile
+  // that hasn't arrived shows ~15 m ground, and its arrival is a small step.
+  { z: 13, n: 7, grid: 512, maxD: 60_000 },
   { z: 11, n: 5, grid: 512, maxD: 150_000 }, // its sharper imagery shows as a square from higher up
   { z: 8, n: 5, grid: 384, maxD: Infinity },
   { z: 5, n: 7, grid: 384, maxD: Infinity },
@@ -547,7 +550,7 @@ export class FarField {
     const h = (r.n - 1) / 2;
     const x0 = cx - h, y0 = Math.max(0, Math.min(2 ** r.z - r.n, cy - h));
     if (x < x0 || x >= x0 + r.n || y < y0 || y >= y0 + r.n) return null;
-    const base = { 11: 300, 8: 220, 5: 160 }[z] ?? 100;
+    const base = { 13: 330, 11: 300, 8: 220, 5: 160 }[z] ?? 100;
     const inRange = this.lastDistance < r.maxD ? 0 : -150;
     const Z = 2 ** z;
     const [ax, az] = this.toLocal((x / Z) * 360 - 180, latOfMerc(y / Z)), [bx, bz] = this.toLocal(((x + 1) / Z) * 360 - 180, latOfMerc((y + 1) / Z));

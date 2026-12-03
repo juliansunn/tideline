@@ -265,7 +265,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
         aInst.set([spots[k * 3], spots[k * 3 + 1], spots[k * 3 + 2], h], j * 4);
         const a = hash(k) * Math.PI * 2;
         aShape.set([Math.cos(a), Math.sin(a), (0.8 + 0.4 * hash(k * 3.1)) * crown], j * 3);
-        aTint.set(hsl(0.25 + 0.08 * hash(k * 9.7), 0.28 + 0.18 * hash(k * 2.9), 0.08 + 0.08 * hash(k * 4.1)), j * 3);
+        aTint.set(hsl(0.25 + 0.08 * hash(k * 9.7), 0.28 + 0.18 * hash(k * 2.9), 0.1 + 0.09 * hash(k * 4.1)), j * 3);
       });
       out.trees.push({ aInst, aShape, aTint, aRank });
     }
