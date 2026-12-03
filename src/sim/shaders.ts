@@ -1,0 +1,895 @@
+// GLSL ES 3.0 for the sky, terrain, water and the cut-away walls. Three.js
+// adds the #version line (RawShaderMaterial + GLSL3).
+
+import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
+import { CLIP_GLSL } from './clipmap';
+import { CLOSEUP_GLSL } from './closeup';
+//
+// World space: x east (m), y up (m, vertically exaggerated), z south (m).
+// Grid row 0 is the north edge, so z = v * extentY.
+
+export const COMMON = /* glsl */ `
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform sampler2D uElev;
+uniform ivec2 uSize;
+uniform vec2 uExtent;
+uniform float uExag;
+uniform vec3 uEye;
+uniform vec3 uSun;       // key light direction (sun by day, moon by night)
+uniform vec3 uSunColor;  // key light colour and strength
+uniform vec3 uSunDisc;   // true sun direction, for the disc
+uniform vec3 uMoonDir;
+uniform float uMoonLit;
+uniform vec3 uMoonNorth;  // celestial north, to orient the moon's face
+uniform float uMoonSize;  // angular radius, radians (stylised ~3.5x true size)
+uniform sampler2D uMoonTex; // near side, equirectangular lon/lat -90..90 (NASA LROC WAC)
+uniform float uMoonTexOn;
+uniform vec3 uZenith;
+uniform vec3 uHorizon;
+uniform vec3 uAmbient;
+uniform float uNight;
+uniform float uCloud;
+uniform float uRain;
+uniform vec2 uWind;      // m/s, toward
+uniform float uFogNear;
+uniform float uFogFar;
+uniform float uTime;
+uniform vec3 uFogColor;
+uniform float uEdgeFade; // explore mode: haze over the last metres of the loaded world
+uniform float uTileFade[9]; // explore mode: per window tile (row-major from the north-west), dissolves in once loaded
+float elevAt(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
+float elevSmooth(vec2 uv) {
+  vec2 f = clamp(uv, 0.0, 1.0) * vec2(uSize - 1);
+  ivec2 i = ivec2(floor(f));
+  vec2 t = fract(f);
+  return mix(mix(elevAt(i), elevAt(i + ivec2(1, 0)), t.x),
+             mix(elevAt(i + ivec2(0, 1)), elevAt(i + ivec2(1, 1)), t.x), t.y);
+}
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// Screen-door dissolve: true where this pixel of a tile isn't shown yet.
+bool tileHidden(vec2 uv, vec2 frag) {
+  ivec2 t = clamp(ivec2(floor(uv * 3.0)), ivec2(0), ivec2(2));
+  float f = uTileFade[t.y * 3 + t.x];
+  return f < 0.999 && f <= hash(floor(frag)) * 0.998 + 0.001;
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+}
+float fbm(vec2 p) {
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; }
+  return s;
+}
+// Cloud cover over the sky dome: fbm on a plane overhead, drifting with the wind.
+float cloudAt(vec3 r) {
+  if (r.y <= 0.01 || uCloud < 0.02) return 0.0;
+  vec2 p = r.xz / (r.y + 0.08) * 1.6 + uWind * uTime * 0.004;
+  float n = fbm(p) * 0.75 + fbm(p * 3.1 + 7.0) * 0.25;
+  float cover = mix(0.72, 0.28, uCloud);
+  return smoothstep(cover, cover + 0.18, n) * smoothstep(0.01, 0.15, r.y);
+}
+// Lunar maria as dark patches in selenographic lat/lon (degrees) and radius.
+float maria(vec3 q) {
+  // q: unit vector on the moon, x east (right as seen), y north, z toward us
+  float lat = degrees(asin(clamp(q.y, -1.0, 1.0)));
+  float lon = degrees(atan(q.x, q.z));
+  float d = 0.0;
+  // (lat, lon, radius)
+  vec3 M[12] = vec3[12](
+    vec3(33.0, -17.0, 10.0), vec3(28.0, 17.5, 6.5), vec3(8.5, 31.0, 7.5), vec3(17.0, 59.0, 4.8),
+    vec3(-8.0, 51.0, 6.5), vec3(-21.0, -17.0, 6.5), vec3(15.0, -55.0, 14.0), vec3(-2.0, -38.0, 9.0),
+    vec3(-24.0, -39.0, 3.8), vec3(-15.0, 35.0, 3.5), vec3(13.0, 4.0, 3.2), vec3(56.0, 0.0, 5.0));
+  // Irregular shores: wobble the distance with noise in lunar coordinates.
+  vec2 w = vec2(vnoise(q.xy * 7.0 + 3.0), vnoise(q.xy * 7.0 + 11.0)) - 0.5;
+  for (int i = 0; i < 12; i++) {
+    vec2 o = vec2((lon - M[i].y) * cos(radians(lat)), lat - M[i].x) + w * M[i].z * 0.9;
+    if (i == 11) o.x *= 0.25; // Mare Frigoris is long and thin
+    float r = M[i].z * 1.35;
+    d = max(d, (1.0 - smoothstep(r * 0.45, r * 1.25, length(o))) * (0.75 + 0.25 * vnoise(q.xy * 13.0 + float(i))));
+  }
+  return d;
+}
+
+// The moon as a lit sphere: phase and the tilt of the crescent come from the
+// real sun direction; earthshine faintly lights the dark side.
+vec4 moonDisc(vec3 r) {
+  vec3 f = uMoonDir;
+  vec3 up = normalize(uMoonNorth - dot(uMoonNorth, f) * f);
+  vec3 right = normalize(cross(f, up));
+  float sr = sin(uMoonSize);
+  vec2 p = vec2(dot(r, right), dot(r, up)) / sr;
+  float rr = dot(p, p);
+  if (dot(r, f) < 0.0 || rr > 1.08) return vec4(0.0);
+  float z = sqrt(max(0.0, 1.0 - rr));
+  vec3 n = p.x * right + p.y * up - z * f; // surface normal, facing us
+  float lit = max(dot(n, uSunDisc), 0.0);
+  float terminator = smoothstep(-0.03, 0.08, dot(n, uSunDisc));
+  vec3 q = vec3(p.x, p.y, z);
+  vec3 albedo;
+  if (uMoonTexOn > 0.5) {
+    vec2 ll = vec2(atan(q.x, q.z), asin(clamp(q.y, -1.0, 1.0))); // selenographic lon, lat
+    float a = texture(uMoonTex, vec2(0.5 + ll.x / 3.14159265, 0.5 - ll.y / 3.14159265)).r;
+    albedo = vec3(0.98, 0.96, 0.92) * pow(a, 1.15) * 2.3;
+  } else {
+    float dark = maria(q);
+    float grain = 0.88 + 0.12 * vnoise(p * 9.0) + 0.06 * vnoise(p * 31.0);
+    float tycho = smoothstep(0.06, 0.0, length(p - vec2(-0.13, -0.68)));
+    albedo = mix(vec3(0.88, 0.87, 0.84), vec3(0.50, 0.50, 0.53), dark) * grain + tycho * 0.18;
+  }
+  albedo *= 0.8 + 0.2 * z; // limb darkening
+  vec3 col = albedo * (terminator * (0.35 + 0.65 * lit)) * 1.6 + albedo * 0.035; // earthshine
+  float edge = 1.0 - smoothstep(0.97, 1.03, sqrt(rr));
+  return vec4(col, edge);
+}
+
+vec3 skyColor(vec3 r) {
+  float y = max(r.y, 0.0);
+  vec3 c = mix(uHorizon, uZenith, pow(y, 0.5));
+  float s = max(dot(r, uSunDisc), 0.0);
+  float sunUp = smoothstep(-0.05, 0.02, uSunDisc.y);
+  vec3 warm = uSunColor + vec3(0.12, 0.06, 0.0) * sunUp;
+  c += warm * (pow(s, 6.0) * 0.3 + pow(s, 64.0) * 0.45) * (1.0 - 0.7 * uCloud);
+  c += warm * smoothstep(0.9993, 0.9997, s) * 6.0 * (1.0 - uCloud) * sunUp; // the disc
+  // Stars and the moon at night.
+  if (uNight > 0.01 && r.y > 0.0) {
+    vec2 sp = vec2(atan(r.z, r.x), asin(r.y)) * 180.0;
+    float st = step(0.9975, hash(floor(sp))) * (0.5 + 0.5 * hash(floor(sp) + 3.1))
+      * smoothstep(0.16, 0.04, length(fract(sp) - 0.5)); // a point, not the whole cell
+    c += vec3(0.9, 0.95, 1.0) * st * uNight * (1.0 - uCloud) * smoothstep(0.0, 0.2, r.y);
+    float m = max(dot(r, uMoonDir), 0.0);
+    c += vec3(0.75, 0.8, 0.9) * pow(m, 60.0) * 0.1 * uMoonLit * uNight * (1.0 - 0.8 * uCloud); // glow
+  }
+  // The moon itself, by night and (paler) by day; low near the horizon it warms.
+  if (uMoonDir.y > -0.03) {
+    vec4 md = moonDisc(r);
+    if (md.a > 0.0) {
+      vec3 tint = mix(vec3(1.0, 0.72, 0.5), vec3(1.0), smoothstep(0.0, 0.25, uMoonDir.y));
+      float vis = mix(0.45, 1.0, uNight) * (1.0 - 0.85 * uCloud) * smoothstep(-0.03, 0.02, r.y);
+      c = mix(c, c * (1.0 - 0.6 * uNight) + md.rgb * tint * mix(0.55, 1.0, uNight), md.a * vis);
+    }
+  }
+  float cl = cloudAt(r);
+  if (cl > 0.0) {
+    vec3 lit = mix(uHorizon * 0.9, uSunColor * 0.9 + uAmbient * 0.6, 0.55) * (1.0 - 0.45 * uRain);
+    vec3 shade = uAmbient * 0.75;
+    float edge = pow(max(dot(r, uSunDisc), 0.0), 4.0);
+    c = mix(c, mix(shade, lit, 0.55 + 0.45 * edge) * 0.88 * (1.0 - 0.7 * uNight), cl * 0.92);
+  }
+  return c;
+}
+// Haze between the eye and a point, scaled to visibility. The haze sits in
+// the lowest few km of air: the path's length is weighted by the mean haze
+// density along it, so looking down from high up stays clear while the
+// horizon still fades. Beyond 12 km of hazy path it thins (stylised: distant
+// ridges should still read against the sky).
+float hazeAt(vec3 pos) {
+  float d = length(pos - uEye);
+  float dn = max(d - uFogNear, 0.0);
+  const float H = 4000.0; // haze scale height (scene units)
+  float y0 = max(uEye.y, 0.0), y1 = max(pos.y, 0.0);
+  float w = abs(y1 - y0) < 1.0 ? exp(-y0 / H) : H * (exp(-y0 / H) - exp(-y1 / H)) / (y1 - y0);
+  float de = dn * w;
+  return (1.0 - exp(-(1.1 * min(de, 12000.0) + 0.3 * max(de - 12000.0, 0.0)) / uFogFar)) * 0.9;
+}
+vec3 applyFog(vec3 col, vec3 pos) {
+  float f = hazeAt(pos);
+  if (uEdgeFade > 0.0) {
+    float e = min(min(pos.x, uExtent.x - pos.x), min(pos.z, uExtent.y - pos.z));
+    f = max(f, 1.0 - smoothstep(0.0, uEdgeFade, e));
+  }
+  return mix(col, uFogColor, f);
+}
+`;
+
+// --- sky -----------------------------------------------------------------
+export const SKY_VS = /* glsl */ `
+precision highp float;
+in vec2 aUV;
+out vec2 vNdc;
+void main() {
+  vNdc = aUV * 2.0 - 1.0;
+  gl_Position = vec4(vNdc, 0.9999, 1.0);
+}`;
+
+export const SKY_FS = /* glsl */ `${COMMON}
+in vec2 vNdc;
+uniform mat4 uInvViewProj;
+out highp vec4 fragColor;
+void main() {
+  vec4 a = uInvViewProj * vec4(vNdc, -1.0, 1.0);
+  vec4 b = uInvViewProj * vec4(vNdc, 1.0, 1.0);
+  vec3 dir = normalize(b.xyz / b.w - a.xyz / a.w);
+  vec3 c = skyColor(dir);
+  // Below the horizon: deep haze, so the cut-away block floats in air.
+  if (dir.y < 0.0) c = mix(uFogColor, uFogColor * 0.62, smoothstep(0.0, -0.6, dir.y));
+  // Zoomed far out: the sky above the Earth's limb turns to space, with a
+  // thin bright band of air along the horizon.
+  float space = smoothstep(30000.0, 400000.0, uEye.y);
+  if (space > 0.0) {
+    float dip = -sqrt(max(2.0 * uEye.y / 6371000.0, 0.0)); // horizon below level, radians-ish
+    float above = dir.y - dip;
+    vec3 night = vec3(0.004, 0.008, 0.02);
+    vec2 sp = vec2(atan(dir.z, dir.x), asin(clamp(dir.y, -1.0, 1.0))) * 180.0;
+    night += vec3(0.8) * step(0.997, hash(floor(sp))) * smoothstep(0.16, 0.04, length(fract(sp) - 0.5)) * 0.6;
+    vec3 limb = mix(night, uHorizon * 1.1, exp(-max(above, 0.0) * 40.0));
+    c = mix(c, limb, space);
+  }
+  fragColor = vec4(c, 1.0);
+}`;
+
+// --- waves ---------------------------------------------------------------
+// Each swell partition has a baked field (phase, Kr, travel direction) and is
+// drawn as two components with slightly different wavenumbers and directions,
+// so waves arrive in sets. Shoaling and depth-limited breaking are evaluated
+// live against the current tide using real heights; only the drawn amplitude
+// is exaggerated. Breaking waves lean forward until the crest overturns (a
+// Gerstner loop: the plunging lip), then turn into a bore: a steep white front
+// with a long sloping back that runs up the beach as swash.
+
+const WAVES = /* glsl */ `
+uniform float uLevel;
+uniform sampler2D uWave0;
+uniform sampler2D uWave1;
+uniform sampler2D uWave2;
+uniform sampler2D uWaveP0;
+uniform sampler2D uWaveP1;
+uniform sampler2D uWaveP2;
+uniform float uFade;      // 0: previous bake, 1: current bake
+uniform vec2 uWaveOff[3];  // uv offset per slot: fields baked before an explore window shift
+uniform vec2 uWavePOff[3];
+uniform ivec2 uWaveSize;
+uniform vec4 uSwell[3];    // H0 at the region edge (m, real), period (s), omega, on (0/1)
+uniform vec2 uSwellDir[3]; // offshore travel direction
+uniform float uPhase[6];   // integrated omega_j * t mod 2pi, per component
+uniform float uWaveExag;
+const float GAMMA = 0.78;
+const float SPREAD_K = 0.07;
+const float SPREAD_DIR = 0.08;
+// Second component's amplitude relative to the first. Equal amplitudes cancel
+// fully along straight nodal lines where crests jump half a wavelength (seen
+// as diagonal seams across the swell); unequal ones keep sets but the crest
+// phase only wobbles.
+const float SET_RATIO = 0.6;
+const float SET_A1 = 1.0 / sqrt(0.5 * (1.0 + SET_RATIO * SET_RATIO));
+const float TAU = 6.2831853;
+
+vec4 waveTexel(sampler2D s, vec2 uv, vec2 off) {
+  uv += off;
+  // Outside an old (shifted) field: no waves until the new bake lands.
+  if (any(lessThan(uv, vec2(-1e-4))) || any(greaterThan(uv, vec2(1.0001)))) return vec4(0.0);
+  vec2 f = clamp(uv, 0.0, 1.0) * vec2(uWaveSize - 1);
+  ivec2 i = ivec2(floor(f));
+  vec2 t = fract(f);
+  ivec2 m = uWaveSize - 1;
+  vec4 a = texelFetch(s, min(i, m), 0);
+  vec4 b = texelFetch(s, min(i + ivec2(1, 0), m), 0);
+  vec4 c = texelFetch(s, min(i + ivec2(0, 1), m), 0);
+  vec4 d = texelFetch(s, min(i + ivec2(1, 1), m), 0);
+  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+float waveK(float w, float d) {
+  float k0 = w * w / 9.81;
+  float x = k0 * d;
+  return x / pow(tanh(pow(x, 0.75)), 2.0 / 3.0) / d;
+}
+
+float shoal(float w, float k, float d) {
+  float kd = min(k * d, 10.0);
+  float n = 0.5 * (1.0 + 2.0 * kd / sinh(2.0 * kd));
+  return sqrt((9.81 / (2.0 * w)) / (n * w / k));
+}
+
+// Bore profile over one cycle; f = fract(theta / 2pi), front at f = 0.
+// Steep rise just ahead of the front, long decaying back. Mean ~ 0.
+float bore(float f) {
+  const float TR = -0.55;
+  if (f < 0.07) return mix(1.0, TR, smoothstep(0.0, 0.07, f));
+  return TR + (1.0 - TR) * pow((f - 0.07) / 0.93, 1.8);
+}
+
+struct Surf {
+  vec3 disp;
+  vec3 tx;
+  vec3 tz;
+  float crest;
+  float foam;
+  float surf;
+  float steep;
+  float lip;
+};
+
+void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz, float depth, vec4 grid, float wt) {
+  vec4 sw = uSwell[i];
+  if (sw.w < 0.5 || wt <= 0.0) return;
+  vec4 f = waveTexel(tex, uv, texOff);
+  float kr = f.y;
+  if (kr <= 0.0) return;
+  vec2 u = normalize(f.zw);
+  float w = sw.z;
+  float d = max(depth, 0.05);
+  float k = waveK(w, d);
+  // Fade waves too short for the mesh (no shimmer, no fold-over). The water
+  // grid is projected from the screen, so its cells stretch away from the
+  // eye at grazing angles: use the spacing along this wave's travel
+  // direction, or crests alias into streaks along the grid's columns.
+  float along = dot(u, grid.xy);
+  float spacing = sqrt(along * along * grid.w * grid.w + (1.0 - along * along) * grid.z * grid.z);
+  float L = TAU / k;
+  float lod = smoothstep(2.5, 6.0, L / max(spacing, 0.01));
+  // Shading (crest light, whitewater) holds on to smaller waves than the
+  // geometry does, so breakers still read where the mesh can't draw them.
+  float shade = smoothstep(1.0, 2.5, L / max(spacing, 0.01));
+  if (shade <= 0.0) return;
+  float hReal = sw.x * shoal(w, k, d) * kr;
+  vec2 off = uSwellDir[i];
+  float side = dot(xz, vec2(-off.y, off.x)) * k;
+  float th1 = f.x * (1.0 - SPREAD_K) - side * SPREAD_DIR - uPhase[i * 2];
+  float th2 = f.x * (1.0 + SPREAD_K) + side * SPREAD_DIR - uPhase[i * 2 + 1];
+  float a = hReal * 0.35355 * SET_A1; // same energy as two equal components
+  vec2 z = a * (vec2(cos(th1), sin(th1)) + SET_RATIO * vec2(cos(th2), sin(th2)));
+  float envAbs = length(z);
+  float carrier = atan(z.y, z.x);
+  // Breaking height: Miche's limit (too steep offshore, ~0.89 d in shallow
+  // water), capped by the depth limit. An onshore wind tops waves off a
+  // little earlier; an offshore wind holds them up.
+  float onshore = clamp(dot(u, uWind) / 15.0, -0.7, 1.0);
+  float hb = min(0.142 * L * tanh(k * d), GAMMA * d) * (1.0 - 0.12 * onshore);
+  float ratio = 2.0 * envAbs / hb;                // this wave, now
+  float capped = min(envAbs, 0.5 * hb);
+  float br = smoothstep(0.62, 0.95, ratio);       // breaking now
+  float sb = smoothstep(0.9, 1.5, hReal / hb);    // inside the surf zone: bore
+  float plunge = br * (1.0 - sb);
+  float wx = uWaveExag * lod * wt;
+  float av = capped * wx * uExag;
+  // Horizontal motion: Gerstner bunching. Near q*k*A = 1 the crest becomes a
+  // cusp and, leaning forward, reads as a pitching lip; past 1 it would fold
+  // into spikes, so stay just under.
+  float qk = mix(0.5, 0.92, plunge);
+  float ah = min(capped * wx, qk / k);
+  float lean = 1.1 * plunge;
+  float c = carrier;
+  float fr = fract(c / TAU);
+  // Vertical profile: sinusoid/Gerstner offshore, bore in the surf zone.
+  float yG = cos(c);
+  float yB = bore(fr);
+  float y = mix(yG, yB, sb);
+  float e1 = 0.004;
+  float dyB = (bore(fract(fr + e1)) - bore(fract(fr - e1 + 1.0))) / (2.0 * e1) / TAU;
+  float dy = mix(-sin(c), dyB, sb);
+  float h = mix(-sin(c - lean), -0.25 * sin(c), sb);
+  float dh = mix(-cos(c - lean), -0.25 * cos(c), sb);
+  vec2 kv = u * k;
+  s.disp += vec3(u.x * ah * h, av * y, u.y * ah * h);
+  s.tx += vec3(u.x * ah * dh * kv.x, av * dy * kv.x, u.y * ah * dh * kv.x);
+  s.tz += vec3(u.x * ah * dh * kv.y, av * dy * kv.y, u.y * ah * dh * kv.y);
+  float e = hReal * hReal * wt * shade;
+  s.crest += y * e;
+  // Whitewater: the plunging lip, the broken crest's face and the foam
+  // trailing behind it. Bands widen with distance so a line of breakers
+  // stays visible from afar.
+  float widen = clamp(spacing / L, 0.0, 0.25);
+  float face = 1.0 - smoothstep(0.02, 0.14 + widen, fr);
+  float trail = smoothstep(0.5 - widen, 0.995, fr);
+  float lip = plunge * smoothstep(0.7, 1.0, cos(c + 0.25));
+  s.lip = max(s.lip, lip * wt * lod);
+  float white = max(br * max(face, trail * trail * 0.5), sb * max(face, trail * trail * 0.8));
+  s.foam = max(s.foam, wt * shade * max(white, lip));
+  s.surf = max(s.surf, wt * shade * smoothstep(0.7, 1.2, hReal / hb));
+  s.steep = max(s.steep, wt * shade * hReal * k / TAU * yG);
+}
+
+// grid: (direction away from the eye, spacing across it, spacing along it), metres.
+Surf waves(vec2 uv, vec2 xz, float depth, vec4 grid) {
+  Surf s = Surf(vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0);
+  float cur = uFade;
+  addSwell(s, uWave0, uWaveOff[0], 0, uv, xz, depth, grid, cur);
+  addSwell(s, uWave1, uWaveOff[1], 1, uv, xz, depth, grid, cur);
+  addSwell(s, uWave2, uWaveOff[2], 2, uv, xz, depth, grid, cur);
+  if (cur < 1.0) {
+    addSwell(s, uWaveP0, uWavePOff[0], 0, uv, xz, depth, grid, 1.0 - cur);
+    addSwell(s, uWaveP1, uWavePOff[1], 1, uv, xz, depth, grid, 1.0 - cur);
+    addSwell(s, uWaveP2, uWavePOff[2], 2, uv, xz, depth, grid, 1.0 - cur);
+  }
+  float etot = 1e-4;
+  for (int i = 0; i < 3; i++) etot += uSwell[i].x * uSwell[i].x * uSwell[i].w;
+  s.crest /= etot;
+  return s;
+}
+
+// Projected water grid footprint at a point (see waves()).
+uniform float uGridAngle;  // vertical angle between grid rows (rad)
+uniform float uGridAspect; // columns are this much wider
+vec4 gridAt(vec3 pos) {
+  vec3 v = pos - uEye;
+  float dist = max(length(v), 1.0);
+  float graze = max(abs(v.y) / dist, 0.03);
+  vec2 away = length(v.xz) > 1e-3 ? normalize(v.xz) : vec2(0.0, 1.0);
+  float s = dist * uGridAngle;
+  return vec4(away, s * uGridAspect, s / graze);
+}
+
+// For swash on the beach: the dominant partition's bore timing and set size.
+// Phase is extended a little inland by the bake, so it is the shoreline's phase.
+vec2 swashPhase(vec2 uv) {
+  vec4 sw = uSwell[0];
+  if (sw.w < 0.5) return vec2(0.5, 0.0);
+  vec4 f = waveTexel(uWave0, uv, uWaveOff[0]);
+  vec2 off = uSwellDir[0];
+  vec2 xz = uv * uExtent;
+  float side = dot(xz, vec2(-off.y, off.x)) * waveK(sw.z, 0.5);
+  float th1 = f.x * (1.0 - SPREAD_K) - side * SPREAD_DIR - uPhase[0];
+  float th2 = f.x * (1.0 + SPREAD_K) + side * SPREAD_DIR - uPhase[1];
+  vec2 z = vec2(cos(th1), sin(th1)) + SET_RATIO * vec2(cos(th2), sin(th2));
+  float envN = length(z) / (1.0 + SET_RATIO);
+  float carrier = atan(z.y, z.x);
+  return vec2(fract(carrier / TAU), envN);
+}
+`;
+
+// --- terrain -------------------------------------------------------------
+// Explore mode: a window tile that just loaded grows out of the horizon rings
+// under it (as drawn, from the rings-only ground map) as it dissolves in,
+// rather than jumping to its sharper heights.
+const TERRAIN_MORPH = /* glsl */ `${GDRAW_GLSL}${RING_MAP_GLSL}
+// What the rings draw here (the rings-only ground map), else no morph.
+float underElev(vec2 xz, float own) { return mapRings(xz, own); }
+float tileFadeAt(vec2 uv) {
+  ivec2 t = clamp(ivec2(floor(uv * 3.0)), ivec2(0), ivec2(2));
+  return uTileFade[t.y * 3 + t.x];
+}
+`;
+
+// clip: one level of the explore-mode LOD (see clipmap.ts) instead of the full grid.
+const terrainVS = (height: boolean, clip = false) => /* glsl */ `${COMMON}${TERRAIN_MORPH}${clip ? CLIP_GLSL : ''}
+in vec2 aUV;
+uniform mat4 projectionMatrix;
+uniform mat4 modelViewMatrix;
+out vec2 vUV;
+out vec3 vPos;
+out float vH;
+void main() {
+  ${clip
+    ? 'vec2 t = lodPoint(aUV); float e = lodVertexHeight(uLod, t); vec2 uvT = t / vec2(uSize - 1);'
+    : 'float e = elevAt(ivec2(round(aUV * vec2(uSize - 1)))); vec2 uvT = aUV;'}
+  vec2 xz = uvT * uExtent;
+  float k = smoothstep(0.0, 1.0, tileFadeAt(clamp(uvT, 0.0, 1.0)));
+  if (k < 1.0) e = mix(underElev(xz, e), e, k);
+  vec3 pos = vec3(xz.x, e * uExag, xz.y);
+  vUV = uvT;
+  vPos = pos;
+  vH = e;
+  ${height ? 'gl_Position = mapClip(xz);' : 'gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);'}
+}`;
+export const TERRAIN_VS = terrainVS(false);
+/** Ground-map pass for the window: its drawn height where its tile is in at all. */
+export const TERRAIN_HEIGHT_VS = terrainVS(true);
+export const TERRAIN_HEIGHT_FS = /* glsl */ `${COMMON}${TERRAIN_MORPH}
+in vec2 vUV;
+in float vH;
+out highp vec4 fragColor;
+void main() {
+  if (tileFadeAt(vUV) <= 0.0) discard;
+  fragColor = vec4(vH, 0.0, 0.0, 1.0);
+}`;
+
+// Explore-mode LOD levels: outside the window, or where a finer level draws, nothing.
+const CLIP_SKIP = /* glsl */ `
+bool clipSkip(vec2 uv) {
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return true;
+  return lodSkip(uv * vec2(uSize - 1));
+}
+`;
+const withClip = (fs: string) => fs.replace(/void main\(\) \{\n/, () => `${CLIP_GLSL}${CLIP_SKIP}void main() {\n  if (clipSkip(vUV)) discard;\n`);
+export const TERRAIN_CLIP_VS = terrainVS(false, true);
+export const TERRAIN_CLIP_HEIGHT_VS = terrainVS(true, true);
+export const TERRAIN_CLIP_HEIGHT_FS = withClip(TERRAIN_HEIGHT_FS);
+
+export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}${CLOSEUP_GLSL}
+in vec2 vUV;
+in vec3 vPos;
+uniform sampler2D uMask;
+uniform sampler2D uImagery;
+uniform sampler2D uLight; // r: sun visibility (soft shadow), g: ambient occlusion
+uniform bool uUseImagery;
+uniform bool uShowIntertidal;
+uniform bool uShowSwash;
+uniform float uRunup;
+uniform float uMhhw;
+out highp vec4 fragColor;
+
+vec3 ramp(float e) {
+  if (e < 0.0) return mix(vec3(0.42, 0.40, 0.33), vec3(0.18, 0.22, 0.24), clamp(-e / 15.0, 0.0, 1.0));
+  if (e < 2.5) return vec3(0.80, 0.73, 0.57);
+  if (e < 8.0) return mix(vec3(0.62, 0.62, 0.46), vec3(0.42, 0.50, 0.34), (e - 2.5) / 5.5);
+  return mix(vec3(0.42, 0.50, 0.34), vec3(0.50, 0.47, 0.40), clamp((e - 8.0) / 60.0, 0.0, 1.0));
+}
+
+void main() {
+  if (tileHidden(vUV, gl_FragCoord.xy)) discard;
+  float e = elevSmooth(vUV);
+  vec2 cell = uExtent / vec2(uSize - 1);
+  vec2 g = vUV * vec2(uSize - 1);
+  float ex1 = elevSmooth((g + vec2(1.0, 0.0)) / vec2(uSize - 1));
+  float ex0 = elevSmooth((g - vec2(1.0, 0.0)) / vec2(uSize - 1));
+  float ez1 = elevSmooth((g + vec2(0.0, 1.0)) / vec2(uSize - 1));
+  float ez0 = elevSmooth((g - vec2(0.0, 1.0)) / vec2(uSize - 1));
+  float dx = (ex1 - ex0) * uExag / (2.0 * cell.x);
+  float dz = (ez1 - ez0) * uExag / (2.0 * cell.y);
+  vec3 n = normalize(vec3(-dx, 1.0, -dz));
+  vec2 lt = texture(uLight, vUV).rg;
+  float sunVis = lt.r;
+  float ao = lt.g;
+  float lambert = max(dot(n, uSun), 0.0) * sunVis;
+  float sky = 0.5 + 0.5 * n.y;
+  float slope = 1.0 - n.y;
+
+  vec3 albedo;
+  if (uUseImagery) {
+    vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
+    // Steep faces: imagery is smeared there, so blend toward rock.
+    albedo = mix(img, vec3(0.52, 0.47, 0.40) * (0.8 + 0.4 * vnoise(vPos.xz * 0.2 + vPos.y * 0.3)), smoothstep(0.35, 0.7, slope) * 0.6);
+    // Outside the aerial photo's coverage (offshore rocks) the image is black.
+    albedo = mix(ramp(e), albedo, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
+  } else {
+    albedo = ramp(e);
+  }
+  // Sky light (shadowed by valleys) plus the key light (shadowed by terrain).
+  vec3 light = uAmbient * (0.55 + 0.45 * ao) * (0.65 + 0.45 * sky) + uSunColor * lambert * 0.95;
+  vec3 col = albedo * light * 1.1;
+  // Rain darkens the ground.
+  col *= 1.0 - 0.22 * uRain * step(uLevel, e);
+  // Night: warm streetlights where the imagery looks built-up.
+  if (uNight > 0.05 && uUseImagery && e > 1.0) {
+    vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
+    float sat = max(img.r, max(img.g, img.b)) - min(img.r, min(img.g, img.b));
+    float built = smoothstep(0.12, 0.05, sat) * smoothstep(0.25, 0.5, dot(img, vec3(0.33)));
+    vec2 cellId = floor(vPos.xz / 9.0);
+    float lamp = step(0.955, hash(cellId)) * smoothstep(0.32, 0.0, length(fract(vPos.xz / 9.0) - 0.5));
+    float flat_ = smoothstep(0.25, 0.05, slope);
+    col += vec3(1.0, 0.7, 0.38) * (lamp * 1.6 + 0.035) * built * flat_ * uNight;
+  }
+
+  vec2 m = texture(uMask, vUV).rg;
+  // m.r: 1 sea now, ~0.38 intertidal (dry now, reached by the sea at MHHW), 0 never reached.
+  if (m.r < 0.2 && e < uLevel) col = mix(col, vec3(0.36, 0.42, 0.52), 0.45);
+  if (uShowIntertidal && m.r > 0.2 && m.r < 0.6 && e >= uLevel) {
+    float stripe = step(0.55, fract((vPos.x - vPos.z) / 14.0));
+    col = mix(col, vec3(0.96, 0.62, 0.30), 0.26 + 0.16 * stripe);
+  }
+  // Swash: each bore runs up the beach after it reaches the shore, then
+  // drains. m.g is the local runup multiplier / 1.8 (exposed shore > 1),
+  // so each stretch of beach gets its own reach.
+  if (uShowSwash && m.g > 0.02 && uRunup > 0.0 && m.r < 0.6) {
+    float runup = uRunup * max(m.g * 1.8, 0.3);
+    float pres = smoothstep(0.02, 0.12, m.g);
+    vec2 sp = swashPhase(vUV);
+    float t = sp.x; // cycles since this wave's bore reached the shoreline
+    // Fast uprush, slower backwash.
+    float r = t < 0.3 ? sin(t / 0.3 * 1.5708) : cos((t - 0.3) / 0.7 * 1.5708);
+    float reach = runup * r * (0.5 + 0.65 * sp.y);
+    float rel = e - uLevel;
+    float above = step(0.0, rel);
+    float sheet = smoothstep(reach + 0.03, reach - 0.04, rel) * above;
+    float fw = max(0.05, runup * 0.1);
+    float uprush = t < 0.32 ? 1.0 : 0.0;
+    // Leading edge: a bright, broken foam line on the way up; thin lace left
+    // behind as the water drains.
+    float front = exp(-pow((reach - rel) / fw, 2.0)) * mix(0.45, 1.0, uprush);
+    vec2 lp = vPos.xz * 0.15 + vec2(uTime * 0.2, -uTime * 0.13);
+    float lace = smoothstep(0.3, 0.75, 0.6 * vnoise(lp) + 0.4 * vnoise(lp * 2.7 - uTime * 0.3));
+    float streak = smoothstep(0.55, 0.8, vnoise(vPos.xz * vec2(0.5, 0.5) + vec2(0.0, uTime * 0.6)));
+    float bubbles = sheet * mix(lace * 0.5, streak * 0.35, 1.0 - uprush);
+    // Sand stays wet up to the highest recent reach.
+    float wet = smoothstep(runup * 0.95, runup * 0.55, rel) * above;
+    col = mix(col, col * 0.7, wet * pres * 0.65);
+    vec3 sheetCol = mix(col * 0.6 + vec3(0.04, 0.12, 0.13), skyColor(reflect(normalize(vPos - uEye), vec3(0.0, 1.0, 0.0))), 0.35);
+    col = mix(col, sheetCol, sheet * pres * 0.75);
+    col = mix(col, vec3(0.95, 0.97, 0.98), clamp(front * (0.55 + 0.45 * lace) + bubbles, 0.0, 1.0) * pres);
+  }
+  // Caustics on the seabed in shallow water.
+  if (m.r > 0.6 && e < uLevel) {
+    float d = uLevel - e;
+    vec2 q = vPos.xz * 0.11;
+    float n1 = vnoise(q + vec2(uTime * 0.31, uTime * 0.17));
+    float n2 = vnoise(q * 1.37 - vec2(uTime * 0.23, -uTime * 0.29));
+    float caustic = pow(1.0 - abs(n1 - n2), 10.0);
+    col += vec3(0.55, 0.85, 0.80) * uSunColor * caustic * exp(-d / 2.0) * 0.22 * smoothstep(0.0, 0.3, d) * sunVis;
+  }
+  fragColor = vec4(applyFog(col, vPos), 1.0);
+}`;
+
+// --- water ---------------------------------------------------------------
+// A projected grid: vertices are spread evenly over the screen and cast onto
+// the water plane, so detail goes where the camera looks (crests and lips up
+// close, cheap far away). Fragments outside the region are discarded.
+export const WATER_VS = /* glsl */ `${COMMON}${WAVES}
+in vec2 aUV;
+uniform mat4 projectionMatrix;
+uniform mat4 modelViewMatrix;
+uniform mat4 uInvViewProj;
+out vec2 vUV;
+out vec3 vPos;
+void main() {
+  vec2 ndc = (aUV * 2.0 - 1.0) * 1.12;
+  vec4 a = uInvViewProj * vec4(ndc, -1.0, 1.0);
+  vec4 b = uInvViewProj * vec4(ndc, 1.0, 1.0);
+  a.xyz /= a.w;
+  b.xyz /= b.w;
+  vec3 dir = b.xyz - a.xyz;
+  float H = uLevel * uExag;
+  vec3 pos;
+  float t = dir.y < -1e-6 ? (H - a.y) / dir.y : -1.0;
+  if (t > 0.0) pos = a.xyz + dir * t;
+  else pos = vec3(a.x, H, a.z) + normalize(vec3(dir.x, 0.0, dir.z)) * 60000.0;
+  vec2 d2 = pos.xz - uEye.xz;
+  if (length(d2) > 60000.0) pos.xz = uEye.xz + normalize(d2) * 60000.0;
+  pos.y = H;
+  vec2 uv = pos.xz / uExtent;
+  bool inside = all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+  if (inside) {
+    float depth = uLevel - elevSmooth(uv);
+    if (depth > 0.0) pos += waves(uv, pos.xz, depth, gridAt(pos)).disp;
+  }
+  vUV = uv;
+  vPos = pos;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+}`;
+
+export const WATER_FS = /* glsl */ `${COMMON}${WAVES}
+in vec2 vUV;
+in vec3 vPos;
+uniform sampler2D uMask;
+uniform float uChop;
+uniform float uPixelAngle;
+out highp vec4 fragColor;
+
+void main() {
+  if (any(lessThan(vUV, vec2(0.0))) || any(greaterThan(vUV, vec2(1.0)))) discard;
+  if (tileHidden(vUV, gl_FragCoord.xy)) discard;
+  float wet = texture(uMask, vUV).r;
+  if (wet < 0.6) discard;
+  vec2 xz = vUV * uExtent;
+  float depth = max(uLevel - elevSmooth(vUV), 0.0);
+  vec3 view = uEye - vPos;
+  float dist = length(view);
+  vec3 V = view / dist;
+  // Same spacing as the vertices, so shading matches the geometry.
+  Surf s = waves(vUV, xz, depth, gridAt(vec3(xz.x, uLevel * uExag, xz.y)));
+  vec3 n = normalize(cross(s.tz, s.tx));
+  if (!gl_FrontFacing) n = -n; // underside of an overturning lip
+
+  vec2 drift = uWind * 0.03 + vec2(0.12, 0.08);
+  vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
+  vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
+  float ep = 0.35;
+  vec2 g1 = vec2(vnoise(p1 + vec2(ep, 0)) - vnoise(p1 - vec2(ep, 0)), vnoise(p1 + vec2(0, ep)) - vnoise(p1 - vec2(0, ep)));
+  vec2 g2 = vec2(vnoise(p2 + vec2(ep, 0)) - vnoise(p2 - vec2(ep, 0)), vnoise(p2 + vec2(0, ep)) - vnoise(p2 - vec2(0, ep)));
+  // Fade chop once a pixel spans metres. At grazing angles a pixel's
+  // footprint is long in the view direction; noise finer than that aliases
+  // into streaks pointing at the eye.
+  float foot = dist * uPixelAngle / max(abs(V.y), 0.04);
+  float detailFade = 1.0 - smoothstep(0.6, 2.5, foot);
+  n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * detailFade);
+  // From far away a pixel averages many wave facets, which flattens the
+  // mean normal; without this the exaggerated swell reflects too much sky
+  // and the sea reads pale next to the horizon rings.
+  n = normalize(mix(n, vec3(0.0, 1.0, 0.0), smoothstep(6.0, 40.0, foot)));
+  // Raindrop rings.
+  if (uRain > 0.02 && detailFade > 0.0) {
+    vec2 rc = xz / 1.6;
+    vec2 id = floor(rc);
+    float ph = fract(uTime * 1.2 + hash(id));
+    vec2 rel = fract(rc) - 0.5 - (vec2(hash(id + 1.7), hash(id + 4.2)) - 0.5) * 0.4;
+    float rr = length(rel);
+    float ring = sin((rr - ph * 0.5) * 40.0) * smoothstep(0.08, 0.0, abs(rr - ph * 0.5)) * (1.0 - ph);
+    n = normalize(n + vec3(rel / max(rr, 1e-3), 0.0).xzy * ring * 0.5 * uRain * detailFade * step(hash(id + 9.0), uRain));
+  }
+
+  vec3 deep = vec3(0.01, 0.075, 0.14);
+  vec3 shallow = vec3(0.04, 0.42, 0.42);
+  vec3 body = mix(shallow, deep, smoothstep(0.5, 14.0, depth));
+  float ndl = max(dot(n, uSun), 0.0);
+  body *= uAmbient * 1.1 + uSunColor * (0.35 + 0.55 * ndl);
+  float crest = clamp(s.crest * 0.5 + 0.5, 0.0, 1.0);
+  body *= 0.6 + 0.8 * crest; // stylised: lit crests, dark troughs, so swell lines read from afar
+  body += vec3(0.03, 0.08, 0.12) * uNight * (0.4 + 1.2 * crest); // keep the swell readable at night
+  float through = pow(max(dot(-V, uSun) * 0.5 + 0.5, 0.0), 2.0);
+  // Light through thin water: crests and the curling lip glow green-blue.
+  body += vec3(0.05, 0.45, 0.38) * (uSunColor + uAmbient * 0.5) * (pow(crest, 3.0) * (0.25 + 0.75 * through) * (0.3 + s.surf) + s.lip * 0.6);
+
+  float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
+  vec3 R = reflect(-V, n);
+  vec3 col = mix(body, skyColor(R), fres * 0.65);
+  float rs = max(dot(R, uSun), 0.0);
+  col += uSunColor * (pow(rs, 700.0) * 6.0 + pow(rs, 90.0) * 0.25) * (1.0 - 0.85 * uCloud);
+
+  float nz = fbm(xz * 0.045 + vec2(uTime * 0.05, -uTime * 0.03));
+  float fine = fbm(xz * 0.17 - vec2(uTime * 0.11, uTime * 0.07));
+  float nzN = smoothstep(0.3, 0.64, nz);
+  float fineN = mix(0.5, smoothstep(0.3, 0.64, fine), 1.0 - smoothstep(1.5, 5.0, foot));
+  // Broken water: solid white on the bore and lip, torn into streaks as it
+  // trails off; between bores the surf zone keeps a lacework of old foam.
+  float tex = 0.6 * fineN + 0.4 * nzN;
+  float whitewater = smoothstep(0.25, 0.5, s.foam * (0.45 + 0.75 * tex));
+  float scum = s.surf * smoothstep(0.5, 0.8, 0.7 * fine + 0.4 * nz) * 0.55;
+  float windCaps = smoothstep(6.0, 15.0, length(uWind));
+  float whitecap = max(smoothstep(0.075, 0.11, s.steep), windCaps * smoothstep(0.3, 0.9, crest)) * smoothstep(0.7 - 0.12 * windCaps, 0.95, fineN) * 0.85;
+  float shore = 1.0 - smoothstep(0.0, 0.15 + 0.6 * s.surf, depth);
+  float lace = shore * smoothstep(0.35, 0.6, fine + 0.25 * sin(uTime * 1.3 + xz.x * 0.05));
+  col = mix(col, col * 0.8 + vec3(0.06, 0.14, 0.14), s.surf * 0.5); // aerated, churned water
+  float foam = clamp(max(max(whitewater, scum), max(whitecap, lace)), 0.0, 1.0);
+  vec3 foamCol = vec3(0.95, 0.97, 0.98) * (uAmbient * 0.95 + uSunColor * (0.5 + 0.45 * ndl)) + vec3(0.04, 0.06, 0.07) * crest;
+  col = mix(col, foamCol, foam);
+
+  float alpha = mix(0.45, 0.95, smoothstep(0.0, 4.0, depth));
+  alpha = max(alpha, max(foam, fres * 0.9));
+  fragColor = vec4(applyFog(col, vPos), alpha);
+}`;
+
+// --- cut-away walls --------------------------------------------------------
+// The region is drawn as a block: earth walls on all four sides, and a
+// see-through water wall wherever the sea meets the edge, showing the depth.
+const WALL_VS_HEAD = /* glsl */ `
+in vec2 aUV;      // position along the region boundary
+in float aBottom; // 0 top vertex, 1 bottom vertex
+in vec3 aNormal;  // outward
+uniform mat4 projectionMatrix;
+uniform mat4 modelViewMatrix;
+uniform float uBase;
+out vec3 vPos;
+out vec3 vNormal;
+out float vTop;
+out float vElev;
+`;
+
+export const EARTH_VS = /* glsl */ `${COMMON}${WALL_VS_HEAD}
+void main() {
+  float e = elevSmooth(aUV);
+  float top = e * uExag;
+  vec3 pos = vec3(aUV.x * uExtent.x, mix(top, uBase, aBottom), aUV.y * uExtent.y);
+  vPos = pos;
+  vNormal = aNormal;
+  vTop = top;
+  vElev = e;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+}`;
+
+export const EARTH_FS = /* glsl */ `${COMMON}
+in vec3 vPos;
+in vec3 vNormal;
+in float vTop;
+in float vElev;
+out highp vec4 fragColor;
+void main() {
+  float below = (vTop - vPos.y) / uExag; // metres below the surface
+  float n = vnoise(vec2(vPos.x + vPos.z, vPos.y * 3.0) * 0.08);
+  float band = 0.5 + 0.5 * sin(vPos.y / uExag * 0.9 + n * 2.5);
+  vec3 rock = mix(vec3(0.30, 0.25, 0.20), vec3(0.42, 0.36, 0.29), band);
+  vec3 sand = vec3(0.62, 0.55, 0.42);
+  vec3 col = mix(rock, sand, smoothstep(-1.0, 3.0, -abs(vElev) + 3.0) * smoothstep(6.0, 0.0, below) * 0.6);
+  col = mix(vec3(0.20, 0.17, 0.12), col, smoothstep(0.0, 1.2, below)); // topsoil lip
+  col *= mix(1.0, 0.55, smoothstep(0.0, 60.0, below));                 // darker with depth
+  vec3 l = uAmbient * 0.9 + uSunColor * 0.7 * max(dot(vNormal, uSun), 0.0);
+  fragColor = vec4(applyFog(col * l * 1.2, vPos), 1.0);
+}`;
+
+export const SEA_WALL_VS = /* glsl */ `${COMMON}${WAVES}${WALL_VS_HEAD}
+void main() {
+  float e = elevSmooth(aUV);
+  float floorY = e * uExag;
+  float surf = uLevel * uExag;
+  if (uLevel > e && aBottom < 0.5) surf += waves(aUV, aUV * uExtent, uLevel - e, vec4(0.0, 1.0, 4.0, 4.0)).disp.y;
+  float top = max(surf, floorY);
+  vec3 pos = vec3(aUV.x * uExtent.x, aBottom > 0.5 ? floorY : top, aUV.y * uExtent.y);
+  vPos = pos;
+  vNormal = aNormal;
+  vTop = top;
+  vElev = e;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+}`;
+
+export const SEA_WALL_FS = /* glsl */ `${COMMON}
+in vec3 vPos;
+in vec3 vNormal;
+in float vTop;
+in float vElev;
+uniform float uLevel;
+out highp vec4 fragColor;
+void main() {
+  if (vTop - vPos.y < 0.01 && vElev >= uLevel) discard;
+  float below = (vTop - vPos.y) / uExag;
+  vec3 col = mix(vec3(0.10, 0.46, 0.50), vec3(0.01, 0.06, 0.12), smoothstep(0.0, 18.0, below));
+  float rays = vnoise(vec2((vPos.x + vPos.z) * 0.02 + uTime * 0.05, 0.0)) * smoothstep(25.0, 0.0, below);
+  col += vec3(0.08, 0.20, 0.20) * rays * 0.6;
+  col = mix(col, vec3(0.85, 0.95, 0.97), smoothstep(0.6, 0.0, below) * 0.5); // bright surface line
+  col *= uAmbient * 1.2 + uSunColor * 0.5;
+  fragColor = vec4(applyFog(col, vPos), 0.82);
+}`;
+
+// --- rain -------------------------------------------------------------------
+// Screen-space streaks, slanted by the wind, over everything.
+export const RAIN_VS = /* glsl */ `
+precision highp float;
+in vec2 aUV;
+out vec2 vUV;
+void main() {
+  vUV = aUV;
+  gl_Position = vec4(aUV * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+export const RAIN_FS = /* glsl */ `
+precision highp float;
+in vec2 vUV;
+uniform float uRain;
+uniform float uTime;
+uniform vec2 uWindScreen; // slant
+uniform vec2 uResolution;
+uniform vec3 uAmbient;
+out highp vec4 fragColor;
+float h(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+void main() {
+  if (uRain < 0.01) discard;
+  vec2 px = vUV * uResolution;
+  float a = 0.0;
+  for (int layer = 0; layer < 3; layer++) {
+    float s = 1.0 + float(layer) * 0.7;
+    vec2 p = px / vec2(6.0 * s, 70.0 * s);
+    p.x += p.y * uWindScreen.x * 0.15;
+    p.y += uTime * (9.0 - float(layer) * 2.0);
+    vec2 id = floor(p);
+    float r = h(id + float(layer) * 13.0);
+    vec2 f = fract(p);
+    float streak = smoothstep(0.08, 0.0, abs(f.x - 0.5)) * smoothstep(0.0, 0.25, f.y) * smoothstep(1.0, 0.6, f.y);
+    a += streak * step(1.0 - uRain * 0.5, r) * (0.5 - float(layer) * 0.12);
+  }
+  fragColor = vec4(mix(vec3(0.75, 0.8, 0.85), uAmbient * 2.0, 0.4), clamp(a, 0.0, 0.5) * uRain);
+}`;
+
+// Wave focus: glowing dots along the waterline, coloured by breaking height
+// on the same scale as the national surf map.
+export const FOCUS_VS = /* glsl */ `${COMMON}
+in vec2 aUV;
+in float aH;
+uniform mat4 projectionMatrix;
+uniform mat4 modelViewMatrix;
+uniform float uLevel;
+uniform float uPixelAngle;
+out float vH;
+out vec3 vPos;
+void main() {
+  float e = elevSmooth(aUV);
+  vec3 pos = vec3(aUV.x * uExtent.x, (max(e, uLevel) + 0.8) * uExag, aUV.y * uExtent.y);
+  vPos = pos;
+  vH = aH;
+  vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+  gl_Position = projectionMatrix * mv;
+  gl_PointSize = clamp(12.0 / (-mv.z * uPixelAngle), 2.0, 10.0);
+}`;
+
+export const FOCUS_FS = /* glsl */ `${COMMON}
+in float vH;
+in vec3 vPos;
+out vec4 outColor;
+vec3 ramp(float ft) {
+  vec3 c = mix(vec3(0.18, 0.44, 0.56), vec3(0.18, 0.65, 0.63), smoothstep(1.0, 2.0, ft));
+  c = mix(c, vec3(0.48, 0.83, 0.54), smoothstep(2.0, 4.0, ft));
+  c = mix(c, vec3(0.95, 0.84, 0.29), smoothstep(4.0, 6.0, ft));
+  c = mix(c, vec3(0.95, 0.57, 0.22), smoothstep(6.0, 10.0, ft));
+  c = mix(c, vec3(0.89, 0.28, 0.25), smoothstep(10.0, 15.0, ft));
+  return mix(c, vec3(0.75, 0.25, 0.75), smoothstep(15.0, 25.0, ft));
+}
+void main() {
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float r = dot(p, p);
+  if (r > 1.0) discard;
+  vec3 col = ramp(vH / 0.3048) * (1.15 + 0.35 * uNight);
+  float a = smoothstep(1.0, 0.25, r) * 0.9;
+  outColor = vec4(applyFog(col, vPos), a);
+}`;
+
+export const TERRAIN_CLIP_FS = withClip(TERRAIN_FS);

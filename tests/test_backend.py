@@ -13,7 +13,6 @@ from PIL import Image
 from tideline import tides, waves
 from tideline.net import FetchError
 from tideline.regions import SANTA_CRUZ
-from tideline.server import App, serve
 from tideline.terrain import TerrainStore, decode_float_tiff, fill_gaps, grid_shape
 
 NDBC_SAMPLE = """#YY  MM DD hh mm WDIR WSPD GST  WVHT   DPD   APD MWD   PRES  ATMP  WTMP  DEWP  VIS PTDY  TIDE
@@ -72,9 +71,9 @@ class WaveTests(unittest.TestCase):
         r = waves.stockdon_r2(1.3, 10, 0.045)
         l0 = 9.81 * 100 / (2 * 3.141592653589793)
         hl = (1.3 * l0) ** 0.5
-        expected = 1.1 * (0.35 * 0.045 * hl + ((hl * (0.563 * 0.045 ** 2 + 0.004)) ** 0.5) / 2)
+        expected = 1.1 * (0.35 * 0.045 * hl + ((1.3 * l0 * (0.563 * 0.045 ** 2 + 0.004)) ** 0.5) / 2)
         self.assertAlmostEqual(r["r2"], expected, places=9)
-        self.assertTrue(0.3 < r["r2"] < 0.5)  # ~0.4 m for a 1.3 m, 10 s swell on a 1:22 beach
+        self.assertTrue(0.7 < r["r2"] < 0.9)  # ~0.8 m for a 1.3 m, 10 s swell on a 1:22 beach
         self.assertEqual(waves.stockdon_r2(0, 10, 0.05)["r2"], 0.0)
 
 
@@ -107,34 +106,16 @@ class TerrainTests(unittest.TestCase):
 
 
 class ServerTests(unittest.TestCase):
-    def test_demo_server_serves_every_route(self):
-        from tideline.demo import synthetic_elevation
+    def test_demo_build_writes_every_file_the_app_reads(self):
+        from tideline.build import build
         with tempfile.TemporaryDirectory() as tmp:
-            store = TerrainStore(SANTA_CRUZ, Path(tmp))
-            store.save_grid(synthetic_elevation(SANTA_CRUZ), {"sources": ["demo"]})
-            httpd = serve(App(SANTA_CRUZ, store, demo_mode=True), "127.0.0.1", 0)
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
-            base = f"http://127.0.0.1:{httpd.server_address[1]}"
-            try:
-                region = json.load(urllib.request.urlopen(base + "/api/region"))
-                self.assertTrue(region["demo"])
-                w, h = region["terrain"]["width"], region["terrain"]["height"]
-                body = urllib.request.urlopen(base + "/api/terrain.f32").read()
-                self.assertEqual(len(body), w * h * 4)
-                t = json.load(urllib.request.urlopen(base + "/api/tides"))
-                self.assertGreater(len(t["curve"]), 100)
-                wv = json.load(urllib.request.urlopen(base + "/api/waves"))
-                self.assertEqual(wv["shelter"], SANTA_CRUZ.shelter)
-                html = urllib.request.urlopen(base + "/").read()
-                self.assertIn(b"<canvas", html)
-                with self.assertRaises(urllib.error.HTTPError):
-                    urllib.request.urlopen(base + "/../tideline/server.py")
-                with self.assertRaises(urllib.error.HTTPError) as err:
-                    urllib.request.urlopen(base + "/api/imagery.jpg")
-                self.assertEqual(err.exception.code, 404)
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
+            target = build("santa-cruz", Path(tmp) / "out", Path(tmp) / "data", demo=True)
+            region = json.loads((target / "region.json").read_text())
+            self.assertTrue(region["demo"])
+            w, h = region["terrain"]["width"], region["terrain"]["height"]
+            self.assertEqual(len((target / "terrain.f32").read_bytes()), w * h * 4)
+            self.assertEqual(region["region"]["tide_station"], SANTA_CRUZ.tide_station)
+            self.assertFalse((target / "imagery.jpg").exists())
 
 
 if __name__ == "__main__":

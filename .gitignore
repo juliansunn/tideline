@@ -1,4 +1,11 @@
-data/
+/data/
 __pycache__/
 *.pyc
 .DS_Store
+.vercel
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+public/vendor/
+check-out/

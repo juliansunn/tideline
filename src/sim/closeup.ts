@@ -1,0 +1,178 @@
+// Close-up aerial imagery for the explore window: sharper tiles around what
+// the camera looks at, laid over the window's own imagery (~4 m/px).
+//   level 0: USGS imagery basemap z16 (~1.9 m/px), 8×8 tiles (~4 km)
+//   level 1: USGS NAIP z17 at 512 px (~0.5 m/px), 4×4 tiles (~1 km), via /api/closeup
+// Each level is a GPU atlas addressed toroidally (tile x mod N, y mod N), so
+// re-centring only loads the new tiles; a tile is copied in on the GPU when
+// it arrives and fades in over FADE_S. The terrain shader shows a level only
+// where it is magnified on screen, so it sharpens as you come closer.
+
+import * as THREE from 'three';
+import type { Scene } from './scene';
+import { Cancelled, hostOf, loads } from './loadQueue';
+
+const FADE_S = 0.8;
+const D = Math.PI / 180;
+type Level = {
+  z: number; n: number; px: number; maxRange: number; maxLoads: number;
+  url: (x: number, y: number) => string;
+  atlas: THREE.DataTexture; fadeTex: THREE.DataTexture; fade: Float32Array;
+  /** tile currently in each slot ('' = none) and whether it has arrived */
+  slot: string[]; ready: boolean[];
+  x0: number; y0: number; loads: number;
+  pending: Set<string>; failed: Set<string>;
+};
+
+const tileX = (lon: number, z: number) => ((lon + 180) / 360) * 2 ** z;
+const tileY = (lat: number, z: number) => ((1 - Math.log(Math.tan(lat * D) + 1 / Math.cos(lat * D)) / Math.PI) / 2) * 2 ** z;
+const lonOf = (x: number, z: number) => (x / 2 ** z) * 360 - 180;
+const latOf = (y: number, z: number) => Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / 2 ** z))) / D;
+
+/** GLSL for the terrain shader: the close-up colour at local x, z, mixed over base. */
+export const CLOSEUP_GLSL = /* glsl */ `
+uniform sampler2D uClose0;
+uniform sampler2D uClose1;
+uniform sampler2D uCloseFade0;
+uniform sampler2D uCloseFade1;
+uniform vec4 uCloseMap0;  // local x, z of the level's north-west tile corner; tiles per metre (x, z)
+uniform vec4 uCloseMap1;
+uniform vec4 uCloseSlot0; // slot of that tile (x0 mod n, y0 mod n), n, texels per tile
+uniform vec4 uCloseSlot1;
+vec3 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, vec2 xz, vec3 base) {
+  if (sl.z < 1.0) return base;
+  vec2 t = (xz - m.xy) * m.zw;               // tiles from the level's corner
+  if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, vec2(sl.z)))) return base;
+  vec2 cell = floor(t);
+  vec2 slot = mod(cell + sl.xy, sl.z);
+  float f = texelFetch(fadeTex, ivec2(slot), 0).r;
+  if (f <= 0.0) return base;
+  // Magnified only: texels per screen pixel under ~1.5, fading out by 3.
+  vec2 tex = t * sl.w;
+  float tpp = max(length(dFdx(tex)), length(dFdy(tex)));
+  float w = f * (1.0 - smoothstep(1.5, 3.0, tpp));
+  // Feather the level's outer tile so its edge doesn't show.
+  vec2 e = min(t, vec2(sl.z) - t);
+  w *= smoothstep(0.0, 0.6, min(e.x, e.y));
+  if (w <= 0.0) return base;
+  vec2 f2 = clamp(fract(t), 0.5 / sl.w, 1.0 - 0.5 / sl.w); // stay inside the slot
+  vec3 c = texture(atlas, (slot + f2) / sl.z).rgb;
+  // Missing (black) pixels: keep the base.
+  w *= smoothstep(0.015, 0.05, max(c.r, max(c.g, c.b)));
+  return mix(base, c, w);
+}
+vec3 closeUp(vec2 xz, vec3 base) {
+  base = closeLevel(uClose0, uCloseFade0, uCloseMap0, uCloseSlot0, xz, base);
+  return closeLevel(uClose1, uCloseFade1, uCloseMap1, uCloseSlot1, xz, base);
+}
+`;
+
+export class CloseUp {
+  private levels: Level[];
+  private last = 0;
+  enabled = true;
+
+  constructor(private scene: Scene, small: boolean) {
+    const mk = (z: number, n: number, px: number, maxRange: number, maxLoads: number, url: Level['url']): Level => {
+      const size = n * px;
+      const atlas = new THREE.DataTexture(new Uint8Array(size * size * 4), size, size, THREE.RGBAFormat);
+      atlas.minFilter = atlas.magFilter = THREE.LinearFilter;
+      atlas.generateMipmaps = false;
+      atlas.colorSpace = THREE.NoColorSpace;
+      atlas.needsUpdate = true;
+      const fade = new Float32Array(n * n);
+      const fadeTex = new THREE.DataTexture(fade, n, n, THREE.RedFormat, THREE.FloatType);
+      fadeTex.minFilter = fadeTex.magFilter = THREE.NearestFilter;
+      fadeTex.needsUpdate = true;
+      return { z, n, px, maxRange, maxLoads, url, atlas, fadeTex, fade, slot: new Array(n * n).fill(''), ready: new Array(n * n).fill(false), x0: 0, y0: 0, loads: 0, pending: new Set(), failed: new Set() };
+    };
+    this.levels = [
+      mk(16, small ? 6 : 8, 256, 6000, 6, (x, y) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/16/${y}/${x}`),
+      mk(17, 4, 512, 1500, 2, (x, y) => `/api/closeup?x=${x}&y=${y}`),
+    ];
+    const u = scene.shared;
+    this.levels.forEach((L, i) => {
+      u[`uClose${i}`].value = L.atlas;
+      u[`uCloseFade${i}`].value = L.fadeTex;
+    });
+  }
+
+  update() {
+    const s = this.scene, far = s.farField;
+    const now = performance.now() / 1000;
+    const dt = this.last ? Math.min(1 / 30, now - this.last) : 0;
+    this.last = now;
+    if (!far) return;
+    // Centred a little ahead when moving, so the tiles you're heading for come first.
+    const [lx, lz] = s.lead(0.8, 400);
+    const [lon, lat] = far.lonLat(lx, lz);
+    const range = s.viewRange;
+    this.levels.forEach((L, i) => {
+      const u = s.shared;
+      const on = this.enabled && s.nearOn && range < L.maxRange;
+      // Re-centre on the target (whole tiles), keeping slots that still apply.
+      const cx = Math.floor(tileX(lon, L.z)), cy = Math.floor(tileY(lat, L.z));
+      const x0 = cx - Math.floor(L.n / 2), y0 = cy - Math.floor(L.n / 2);
+      if (on) { L.x0 = x0; L.y0 = y0; }
+      const mod = (v: number) => ((v % L.n) + L.n) % L.n;
+      let changed = false;
+      const want: Array<[number, number, number]> = [];
+      for (let ty = L.y0; ty < L.y0 + L.n; ty++)
+        for (let tx = L.x0; tx < L.x0 + L.n; tx++) {
+          const k = `${tx}/${ty}`, si = mod(ty) * L.n + mod(tx);
+          if (L.slot[si] !== k) { L.slot[si] = k; L.ready[si] = false; if (L.fade[si] !== 0) { L.fade[si] = 0; changed = true; } }
+          // Fade in once arrived; fade out when the level is off (too high up).
+          if (L.ready[si]) { const f = on ? Math.min(1, L.fade[si] + dt / FADE_S) : Math.max(0, L.fade[si] - dt / FADE_S); if (f !== L.fade[si]) { L.fade[si] = f; changed = true; } }
+          if (!L.ready[si] && on && !L.pending.has(k) && !L.failed.has(k)) want.push([tx, ty, Math.hypot(tx + 0.5 - tileX(lon, L.z), ty + 0.5 - tileY(lat, L.z))]);
+        }
+      want.sort((a, b) => a[2] - b[2]);
+      for (const [tx, ty] of want) {
+        if (L.loads >= L.maxLoads) break;
+        this.load(L, tx, ty, mod(ty) * L.n + mod(tx));
+      }
+      if (changed) L.fadeTex.needsUpdate = true;
+      // Local placement of the level (exact corners; linear between them over a few km).
+      const [ax, az] = far.toLocal(lonOf(L.x0, L.z), latOf(L.y0, L.z));
+      const [bx, bz] = far.toLocal(lonOf(L.x0 + L.n, L.z), latOf(L.y0 + L.n, L.z));
+      (u[`uCloseMap${i}`].value as THREE.Vector4).set(ax, az, L.n / (bx - ax), L.n / (bz - az));
+      (u[`uCloseSlot${i}`].value as THREE.Vector4).set(mod(L.x0), mod(L.y0), on || L.fade.some((f) => f > 0) ? L.n : 0, L.px);
+    });
+  }
+
+  private load(L: Level, tx: number, ty: number, si: number) {
+    const k = `${tx}/${ty}`;
+    L.pending.add(k);
+    L.loads++;
+    const url = L.url(tx, ty);
+    // Through the shared queue: nearer tiles first; dropped if the level moved on.
+    const prio = () => {
+      if (L.slot[si] !== k) return null;
+      const s = this.scene, far = s.farField;
+      if (!far) return null;
+      const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
+      return (L.z === 16 ? 250 : 210) - 10 * Math.hypot(tx + 0.5 - tileX(lon, L.z), ty + 0.5 - tileY(lat, L.z));
+    };
+    loads.add(`close:${L.z}/${k}`, hostOf(url), prio, () => fetch(url)
+      .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+      .then((b) => createImageBitmap(b, { imageOrientation: 'none', colorSpaceConversion: 'none' })))
+      .then((bmp) => {
+        if (L.slot[si] !== k) { bmp.close(); return; } // moved on meanwhile
+        const src = new THREE.Texture(bmp);
+        src.flipY = false;
+        src.colorSpace = THREE.NoColorSpace;
+        src.generateMipmaps = false;
+        src.minFilter = src.magFilter = THREE.LinearFilter;
+        src.needsUpdate = true;
+        const sx = si % L.n, sy = Math.floor(si / L.n);
+        this.scene.renderer.copyTextureToTexture(src, L.atlas, null, new THREE.Vector2(sx * L.px, sy * L.px));
+        src.dispose();
+        bmp.close();
+        L.ready[si] = true;
+      })
+      .catch((e) => { if (!(e instanceof Cancelled)) L.failed.add(k); })
+      .finally(() => { L.pending.delete(k); L.loads--; });
+  }
+
+  dispose() {
+    for (const L of this.levels) { L.atlas.dispose(); L.fadeTex.dispose(); }
+  }
+}

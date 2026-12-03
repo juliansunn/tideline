@@ -1,0 +1,1023 @@
+// Three.js renderer: sky, terrain, projected-grid water and the cut-away
+// walls of the region block. The camera is an orbit around a target (see
+// orbit.ts); picking ray-marches the heightmap so it matches the shader.
+
+import * as THREE from 'three';
+import {
+  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
+  TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
+} from './shaders';
+import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
+import { GroundMap } from './groundMap';
+import { loads } from './loadQueue';
+import type { LightMap } from './lighting';
+import { shiftGrid } from './shift';
+import { stats } from './stats';
+import { CLEAR, skyState, type SkyState } from './sky';
+import type { Focus } from './focus';
+import { FarField } from './farField';
+import { gridMeshHeight } from './meshHeight';
+
+export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
+
+export type OrbitCamera = { target: [number, number, number]; yaw: number; pitch: number; distance: number };
+export type Pick = { x: number; z: number; u: number; v: number; cell: number };
+
+/** A grid of UVs in [0,1]², indexed as triangles. Uses a custom `aUV` attribute, no positions. */
+/** Cells [i0, i1) × [j0, j1) of a cols × cols vertex grid, with the grid's own aUV (0..1). */
+function gridBlock(cols: number, i0: number, i1: number, j0: number, j1: number): THREE.BufferGeometry {
+  const w = i1 - i0 + 1, h = j1 - j0 + 1;
+  const uv = new Float32Array(w * h * 2);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { uv[(y * w + x) * 2] = (i0 + x) / (cols - 1); uv[(y * w + x) * 2 + 1] = (j0 + y) / (cols - 1); }
+  const idx = new Uint32Array((w - 1) * (h - 1) * 6);
+  let k = 0;
+  for (let y = 0; y < h - 1; y++)
+    for (let x = 0; x < w - 1; x++) {
+      const a = y * w + x, b = a + 1, c = a + w, d = c + 1;
+      idx[k++] = a; idx[k++] = c; idx[k++] = b; idx[k++] = b; idx[k++] = c; idx[k++] = d;
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('aUV', new THREE.BufferAttribute(uv, 2));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
+  return g;
+}
+
+function gridGeometry(cols: number, rows: number): THREE.BufferGeometry {
+  const uv = new Float32Array(cols * rows * 2);
+  for (let y = 0; y < rows; y++)
+    for (let x = 0; x < cols; x++) {
+      uv[(y * cols + x) * 2] = x / (cols - 1);
+      uv[(y * cols + x) * 2 + 1] = y / (rows - 1);
+    }
+  const idx = new Uint32Array((cols - 1) * (rows - 1) * 6);
+  let k = 0;
+  for (let y = 0; y < rows - 1; y++)
+    for (let x = 0; x < cols - 1; x++) {
+      const a = y * cols + x;
+      const b = a + 1;
+      const c = a + cols;
+      const d = c + 1;
+      idx[k++] = a; idx[k++] = c; idx[k++] = b;
+      idx[k++] = b; idx[k++] = c; idx[k++] = d;
+    }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('aUV', new THREE.BufferAttribute(uv, 2));
+  geom.setIndex(new THREE.BufferAttribute(idx, 1));
+  geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+  return geom;
+}
+
+/** Four vertical strips around the region boundary (top and bottom vertex per sample). */
+function wallGeometry(samplesX: number, samplesZ: number): THREE.BufferGeometry {
+  const uv: number[] = [];
+  const bottom: number[] = [];
+  const normal: number[] = [];
+  const idx: number[] = [];
+  const edge = (n: number, at: (t: number) => [number, number], nrm: [number, number, number]) => {
+    const base = bottom.length;
+    for (let i = 0; i <= n; i++) {
+      const [u, v] = at(i / n);
+      for (const b of [0, 1]) {
+        uv.push(u, v);
+        bottom.push(b);
+        normal.push(...nrm);
+      }
+      if (i < n) {
+        const a = base + i * 2;
+        idx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3);
+      }
+    }
+  };
+  edge(samplesX, (t) => [t, 0], [0, 0, -1]);
+  edge(samplesX, (t) => [t, 1], [0, 0, 1]);
+  edge(samplesZ, (t) => [0, t], [-1, 0, 0]);
+  edge(samplesZ, (t) => [1, t], [1, 0, 0]);
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('aUV', new THREE.Float32BufferAttribute(uv, 2));
+  geom.setAttribute('aBottom', new THREE.Float32BufferAttribute(bottom, 1));
+  geom.setAttribute('aNormal', new THREE.Float32BufferAttribute(normal, 3));
+  geom.setIndex(idx);
+  geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+  return geom;
+}
+
+const FADE_S = 1.0; // cross-fade between refraction bakes
+
+export class Scene {
+  readonly canvas: HTMLCanvasElement;
+  readonly elev: Float32Array;
+  readonly width: number;
+  readonly height: number;
+  readonly extent: [number, number];
+  exag = 2;
+  level = 0;
+  runup = 0;
+  mhhw = 1.6;
+  showIntertidal = true;
+  showSwash = true;
+  useImagery = false;
+  hasImagery = false;
+  waveExag = 3;
+  chop = 0.1;
+  /** Swell slots as drawn: H0 (m, real, at the region edge), period, travel direction; null = off. */
+  swells: Array<{ h: number; period: number; dir: [number, number] } | null> = [null, null, null];
+  /** Integrated omega * t mod 2pi per component (two per slot). */
+  phases = new Float32Array(6);
+  sun: [number, number, number] = [-0.8, 0.36, 0.42];
+  /** Celestial north in world space (orients the moon's face). */
+  moonNorth: [number, number, number] = [0, 0.6, -0.8];
+  /** Moon angular radius: ~3.5x true by default, like the other exaggerations. */
+  moonSize = 0.0158;
+  sky: SkyState = skyState({ alt: 20, az: 250 }, { alt: -20, az: 0 }, 0, CLEAR);
+  camera: OrbitCamera;
+
+  readonly renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private view = new THREE.PerspectiveCamera(45, 1, 1, 80000);
+  private terrainMat: THREE.RawShaderMaterial;
+  private waterMat: THREE.RawShaderMaterial;
+  private skyMat: THREE.RawShaderMaterial;
+  private earthMat: THREE.RawShaderMaterial;
+  private seaWallMat: THREE.RawShaderMaterial;
+  private rainMat: THREE.RawShaderMaterial;
+  private rainScene = new THREE.Scene();
+  private rainCam = new THREE.Camera();
+  private uniforms: Record<string, THREE.IUniform>;
+  private elevTex: THREE.DataTexture;
+  private maskTex: THREE.DataTexture;
+  private lightTex: THREE.DataTexture;
+  private imageTex: THREE.Texture;
+  private waveTex: THREE.DataTexture[] = [];
+  private prevTex: THREE.DataTexture[] = [];
+  private fade = 1;
+  private lastRender = 0;
+  private gridRows: number;
+  private minElev: number;
+  private invViewProj = new THREE.Matrix4();
+  private disposables: Array<{ dispose(): void }> = [];
+  private meshes: Record<string, THREE.Mesh> = {};
+  quality: Quality;
+  private fog = new THREE.Color(0.36, 0.44, 0.51);
+  private focusMat!: THREE.RawShaderMaterial;
+  private focusPts: THREE.Points | null = null;
+  private labelBox: HTMLDivElement | null = null;
+  private labels: Array<{ el: HTMLDivElement; pos: THREE.Vector3; u: number; v: number }> = [];
+  private tmpV = new THREE.Vector3();
+  /** Surf-peak dots and labels along the shore: off by default (tap the shore for the numbers). */
+  showFocus = false;
+  private far: FarField | null = null;
+  get farField() {
+    return this.far;
+  }
+  /** Called after each frame's camera update (labels follow the camera). */
+  onRender: (() => void) | null = null;
+  private projV = new THREE.Vector3();
+  /** Local position → CSS pixels; null if behind the camera. Applies the
+   *  same curvature drop as the horizon rings. */
+  project(x: number, y: number, z: number): [number, number] | null {
+    const e = this.uniforms.uEye.value as THREE.Vector3;
+    const d2 = (x - e.x) ** 2 + (z - e.z) ** 2;
+    const v = this.projV.set(x, y - d2 / (2 * 6371000), z).project(this.view);
+    if (v.z > 1 || v.z < -1) return null;
+    return [((v.x + 1) / 2) * this.canvas.clientWidth, ((1 - v.y) / 2) * this.canvas.clientHeight];
+  }
+  /** Ground (or sea floor) height in metres at a local point: the detailed
+   *  window where its tile is in, else the horizon rings. */
+  groundAt(x: number, z: number): number | null {
+    return this.groundWithSource(x, z)?.h ?? null;
+  }
+  /** Ground as drawn (the meshes' own triangles) and what draws it there:
+   *  'w' for the detailed window, else the ring's zoom. */
+  groundWithSource(x: number, z: number): { h: number; src: string } | null {
+    const u = x / this.extent[0], v = z / this.extent[1];
+    if (u >= 0 && v >= 0 && u <= 1 && v <= 1) {
+      const i = Math.min(2, Math.floor(v * 3)) * 3 + Math.min(2, Math.floor(u * 3));
+      const f = this.far ? (this.uniforms.uTileFade.value as number[])[i] : 1;
+      if (f > 0) {
+        // The terrain mesh: one vertex per terrainStep texels, each at its nearest texel.
+        const step = this.quality.terrainStep, w = this.width, h = this.height;
+        const vert = (ci: number, cj: number) =>
+          this.elev[Math.round((cj / (rows - 1)) * (h - 1)) * w + Math.round((ci / (cols - 1)) * (w - 1))];
+        const cols = Math.ceil(w / step), rows = Math.ceil(h / step);
+        let gh = this.clip
+          ? clipHeight(this.clip, u * (w - 1), v * (h - 1), this.elevTexel)
+          : gridMeshHeight(u, v, cols, rows, vert);
+        // Still growing out of the ring under it (see TERRAIN_VS).
+        if (f < 1 && this.far) {
+          const [lon, lat] = this.far.lonLat(x, z);
+          const under = this.far.ground(lon, lat);
+          if (under) { const k = f * f * (3 - 2 * f); this.lastMorph = [f, gh, under.h, under.z]; gh = under.h + (gh - under.h) * k; }
+        }
+        return { h: gh, src: f < 1 ? 'm' : 'w' };
+      }
+    }
+    if (!this.far) return null;
+    const [lon, lat] = this.far.lonLat(x, z);
+    const g = this.far.ground(lon, lat);
+    return g && { h: g.h, src: String(g.z) };
+  }
+  /** Extra layers (clouds, currents, buildings): drawn with the scene. */
+  readonly layers = new THREE.Group();
+  /** The uniforms every shader shares (sun, sky, haze, eye, exaggeration). */
+  get shared() {
+    return this.uniforms;
+  }
+  /** Metres per CSS pixel at the camera target. */
+  metresPerPixel() {
+    return (this.camera.distance * 2 * Math.tan((this.view.fov * Math.PI) / 360)) / Math.max(1, this.canvas.clientHeight);
+  }
+  /** Whether the detailed window draws its own (loaded) ground at a local point. */
+  windowHas(x: number, z: number) {
+    const u = x / this.extent[0], v = z / this.extent[1];
+    if (u < 0 || v < 0 || u > 1 || v > 1) return false;
+    return this.tileTarget[Math.min(2, Math.floor(v * 3)) * 3 + Math.min(2, Math.floor(u * 3))] >= 1;
+  }
+  /** Camera position (local metres). */
+  eyePos() {
+    return this.uniforms.uEye.value as THREE.Vector3;
+  }
+  /** Flying: the camera target is the aircraft, not the ground. */
+  flying = false;
+  /** How far the view reaches: the camera distance, or the eye's height
+   *  above the ground when that's more (a chase camera high up). */
+  get viewRange() {
+    const e = this.eye();
+    const g = this.groundAt(e[0], e[2]);
+    return Math.max(this.camera.distance, e[1] - Math.max(g ?? 0, this.level) * this.exag);
+  }
+  /** Explore mode: the camera roams freely and can zoom out to the continent. */
+  explore = false;
+  /** Whether the detailed window is drawn this frame (explore mode: off when
+   *  far away or looking somewhere else; the horizon rings carry the view). */
+  nearOn = true;
+  get maxDistance() {
+    return this.explore ? 2_500_000 : 40000;
+  }
+  /** Explore mode: stream the detailed window only below this distance, and
+   *  draw it only below NEAR_MAX (between the two it stays where it is). */
+  static readonly STREAM_MAX = 25000;
+  static readonly NEAR_MAX = 45000;
+  /** Waves (displacement, breakers, bakes) only below this height above the
+   *  ground; they fade out over the last 1.5 km. */
+  static readonly WAVES_MAX = 4000;
+  /** Seconds a window tile takes to blend in (and the window as a whole). */
+  static readonly TILE_FADE_S = 1.5;
+  /** 0..1: how much of the waves to draw at the current height. */
+  waveFade = 1;
+  /** Explore mode: every window tile is loaded (no bakes until then). */
+  get tilesComplete() {
+    return this.tileTarget.every((v) => v >= 1);
+  }
+  private tileTarget = new Array(9).fill(1);
+  /** Per window tile: 0..1 dissolve/morph progress (the uniform is this × winFade). */
+  private tileProg = new Array(9).fill(1);
+  /** Explore mode: the whole window blends in (and out) as the camera comes near (goes far). */
+  private winFade = 1;
+  /** Ground as drawn, for buildings and trees (explore mode). */
+  groundMap: GroundMap | null = null;
+  /** Debug (bench): the last window-morph sample: fade, window height, ring height, ring zoom. */
+  lastMorph: [number, number, number, number] | null = null;
+  private ringMap: GroundMap | null = null;
+  /** Explore mode: the window terrain's LOD levels (see clipmap.ts), and the same for the ground map. */
+  private clip: ClipState | null = null;
+  /** Per level: its blocks (drawn when they can be seen and a finer level doesn't cover them). */
+  private clipBlocks: Array<Array<{ mesh: THREE.Mesh; i0: number; i1: number; j0: number; j1: number }>> = [];
+  private heightWindow: THREE.Group | null = null;
+  private readonly elevTexel = (x: number, y: number) =>
+    this.elev[Math.min(this.height - 1, Math.max(0, Math.round(y))) * this.width + Math.min(this.width - 1, Math.max(0, Math.round(x)))];
+  /** Explore mode: which window tiles are loaded (see World.tileReady). With
+   *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
+  setTileReady(ready: number[], snap = false) {
+    if (!snap) ready.forEach((v, i) => { if (v >= 1 && this.tileTarget[i] < 1 && this.nearOn) stats.note('window-tile'); });
+    this.tileTarget = ready.slice();
+    if (snap) this.tileProg.splice(0, 9, ...ready);
+  }
+
+  constructor(canvas: HTMLCanvasElement, opts: {
+    elev: Float32Array; width: number; height: number; extent: [number, number];
+    waveGrid: [number, number]; waterGrid: number; terrainStep: number;
+  }) {
+    const { elev, width, height, extent } = opts;
+    this.canvas = canvas;
+    this.elev = elev;
+    this.width = width;
+    this.height = height;
+    this.extent = extent;
+    this.gridRows = opts.waterGrid;
+    let mn = Infinity, mxe = -Infinity;
+    for (let i = 0; i < elev.length; i++) { mn = Math.min(mn, elev[i]); mxe = Math.max(mxe, elev[i]); }
+    this.minElev = mn;
+    this.maxElev = mxe;
+    this.camera = { target: [extent[0] / 2, 0, extent[1] / 2], yaw: 0, pitch: 0.55, distance: 4000 };
+    stats.busy.window = () => (this.nearOn ? this.tileTarget.filter((v) => v < 1).length : 0);
+    stats.busy.rings = () => this.far?.busy(this.viewRange) ?? 0;
+
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setClearColor(this.fog, 1);
+
+    this.elevTex = new THREE.DataTexture(elev, width, height, THREE.RedFormat, THREE.FloatType);
+    this.elevTex.minFilter = this.elevTex.magFilter = THREE.NearestFilter;
+    this.elevTex.unpackAlignment = 1;
+    this.elevTex.needsUpdate = true;
+
+    this.maskTex = new THREE.DataTexture(new Uint8Array(width * height * 2), width, height, THREE.RGFormat, THREE.UnsignedByteType);
+    this.maskTex.minFilter = this.maskTex.magFilter = THREE.LinearFilter;
+    this.maskTex.unpackAlignment = 1;
+    this.maskTex.needsUpdate = true;
+
+    this.lightTex = new THREE.DataTexture(new Uint8Array([255, 255]), 1, 1, THREE.RGFormat, THREE.UnsignedByteType);
+    this.lightTex.minFilter = this.lightTex.magFilter = THREE.LinearFilter;
+    this.lightTex.unpackAlignment = 1;
+    this.lightTex.needsUpdate = true;
+
+    this.imageTex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
+    this.imageTex.needsUpdate = true;
+
+    const [ww, wh] = opts.waveGrid;
+    const makeWaveTex = () => {
+      const tex = new THREE.DataTexture(new Float32Array(ww * wh * 4), ww, wh, THREE.RGBAFormat, THREE.FloatType);
+      tex.minFilter = tex.magFilter = THREE.NearestFilter;
+      tex.needsUpdate = true;
+      return tex;
+    };
+    for (let i = 0; i < 3; i++) {
+      this.waveTex.push(makeWaveTex());
+      this.prevTex.push(makeWaveTex());
+    }
+
+    // One set of uniform objects shared by every material: one update feeds all.
+    this.uniforms = {
+      uElev: { value: this.elevTex },
+      uMask: { value: this.maskTex },
+      uLight: { value: this.lightTex },
+      uImagery: { value: this.imageTex },
+      uSize: { value: new THREE.Vector2(width, height) },
+      uExtent: { value: new THREE.Vector2(extent[0], extent[1]) },
+      uExag: { value: this.exag },
+      uLevel: { value: 0 },
+      uTime: { value: 0 },
+      uEye: { value: new THREE.Vector3() },
+      uSun: { value: new THREE.Vector3() },
+      uFogColor: { value: new THREE.Vector3(this.fog.r, this.fog.g, this.fog.b) },
+      uInvViewProj: { value: this.invViewProj },
+      uUseImagery: { value: false },
+      uShowIntertidal: { value: true },
+      uShowSwash: { value: true },
+      uRunup: { value: 0 },
+      uMhhw: { value: this.mhhw },
+      uWave0: { value: this.waveTex[0] },
+      uWave1: { value: this.waveTex[1] },
+      uWave2: { value: this.waveTex[2] },
+      uWaveP0: { value: this.prevTex[0] },
+      uWaveP1: { value: this.prevTex[1] },
+      uWaveP2: { value: this.prevTex[2] },
+      uWaveOff: { value: [new THREE.Vector2(), new THREE.Vector2(), new THREE.Vector2()] },
+      uWavePOff: { value: [new THREE.Vector2(), new THREE.Vector2(), new THREE.Vector2()] },
+      uFade: { value: 1 },
+      uWaveSize: { value: new THREE.Vector2(ww, wh) },
+      uSwell: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+      uSwellDir: { value: [new THREE.Vector2(1, 0), new THREE.Vector2(1, 0), new THREE.Vector2(1, 0)] },
+      uPhase: { value: this.phases },
+      uWaveExag: { value: this.waveExag },
+      uChop: { value: 0.1 },
+      uGridAngle: { value: 0.01 },
+      uGridAspect: { value: 1 },
+      uPixelAngle: { value: 0.001 },
+      uBase: { value: 0 },
+      uSunColor: { value: new THREE.Vector3(1, 1, 1) },
+      uSunDisc: { value: new THREE.Vector3(0, 1, 0) },
+      uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
+      uMoonLit: { value: 0 },
+      uMoonNorth: { value: new THREE.Vector3(0, 0.6, -0.8) },
+      uMoonSize: { value: 0.0158 },
+      uMoonTex: { value: null },
+      uMoonTexOn: { value: 0 },
+      uZenith: { value: new THREE.Vector3() },
+      uHorizon: { value: new THREE.Vector3() },
+      uAmbient: { value: new THREE.Vector3(0.5, 0.55, 0.6) },
+      uNight: { value: 0 },
+      uCloud: { value: 0 },
+      uRain: { value: 0 },
+      uWind: { value: new THREE.Vector2() },
+      uFogNear: { value: 5000 },
+      uFogFar: { value: 32000 },
+      uEdgeFade: { value: 0 },
+      uTileFade: { value: new Array(9).fill(1) },
+      // Ground maps (explore mode, see groundMap.ts): the one being drawn,
+      // and the rings-only one the window's tiles grow out of.
+      uGDraw: { value: new THREE.Vector3(0, 0, 1) },
+      // Close-up imagery levels (closeup.ts); off until a CloseUp drives them.
+      uClose0: { value: null },
+      uClose1: { value: null },
+      uCloseFade0: { value: null },
+      uCloseFade1: { value: null },
+      uCloseMap0: { value: new THREE.Vector4(0, 0, 1, 1) },
+      uCloseMap1: { value: new THREE.Vector4(0, 0, 1, 1) },
+      uCloseSlot0: { value: new THREE.Vector4(0, 0, 0, 1) },
+      uCloseSlot1: { value: new THREE.Vector4(0, 0, 0, 1) },
+      uLodN: { value: 256 },
+      uLodS0: { value: 1 },
+      uLodEye: { value: new THREE.Vector3() },
+      uLodC: { value: Array.from({ length: MAX_LEVELS }, () => new THREE.Vector2()) },
+      uRingMap: { value: null },
+      uRMap: { value: new THREE.Vector3(0, 0, 1) },
+      uROn: { value: 0 },
+      uRSize: { value: 2 },
+      uWindScreen: { value: new THREE.Vector2() },
+      uResolution: { value: new THREE.Vector2(1, 1) },
+    };
+    const mat = (vs: string, fs: string, extra: Partial<THREE.ShaderMaterialParameters> = {}) =>
+      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, uniforms: this.uniforms, ...extra });
+    // Screen-space quads: their triangles wind clockwise in NDC, so draw both sides.
+    this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: false, side: THREE.DoubleSide });
+    this.terrainMat = mat(TERRAIN_VS, TERRAIN_FS);
+    this.earthMat = mat(EARTH_VS, EARTH_FS, { side: THREE.DoubleSide });
+    this.waterMat = mat(WATER_VS, WATER_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
+    this.seaWallMat = mat(SEA_WALL_VS, SEA_WALL_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
+    this.rainMat = mat(RAIN_VS, RAIN_FS, { transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide });
+    this.focusMat = mat(FOCUS_VS, FOCUS_FS, { transparent: true, depthWrite: false });
+    // The moon's near side (NASA LRO / LROC WAC mosaic); the sky draws a
+    // procedural face until it loads.
+    new THREE.TextureLoader().load('/sky/moon.jpg', (tex) => {
+      tex.flipY = false;
+      tex.colorSpace = THREE.NoColorSpace;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.needsUpdate = true;
+      this.uniforms.uMoonTex.value = tex;
+      this.uniforms.uMoonTexOn.value = 1;
+      this.disposables.push(tex);
+    });
+    this.disposables.push(this.focusMat);
+    if (canvas.parentElement) {
+      this.labelBox = document.createElement('div');
+      this.labelBox.className = 'peak-labels';
+      canvas.parentElement.appendChild(this.labelBox);
+    }
+
+    const step = Math.max(1, opts.terrainStep);
+    const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step));
+    const waterGeom = gridGeometry(opts.waterGrid, opts.waterGrid);
+    const skyGeom = gridGeometry(2, 2);
+    const wallGeom = wallGeometry(Math.ceil(width / 2), Math.ceil(height / 2));
+    const sky = new THREE.Mesh(skyGeom, this.skyMat);
+    const terrain = new THREE.Mesh(terrainGeom, this.terrainMat);
+    const earth = new THREE.Mesh(wallGeom, this.earthMat);
+    const water = new THREE.Mesh(waterGeom, this.waterMat);
+    const seaWall = new THREE.Mesh(wallGeom, this.seaWallMat);
+    for (const m of [sky, terrain, earth, water, seaWall]) m.frustumCulled = false;
+    sky.renderOrder = -1;
+    water.renderOrder = 1;
+    seaWall.renderOrder = 2;
+    this.scene.add(sky, terrain, earth, water, seaWall, this.layers);
+    const rainGeom = gridGeometry(2, 2);
+    const rain = new THREE.Mesh(rainGeom, this.rainMat);
+    rain.frustumCulled = false;
+    this.rainScene.add(rain);
+    this.meshes = { sky, terrain, earth, water, seaWall, rain };
+    this.quality = { dpr: this.renderer.getPixelRatio(), waterGrid: opts.waterGrid, terrainStep: step };
+    this.disposables.push(rainGeom, this.rainMat);
+    this.disposables.push(terrainGeom, waterGeom, skyGeom, wallGeom, this.skyMat, this.terrainMat, this.earthMat,
+      this.waterMat, this.seaWallMat, this.elevTex, this.maskTex, this.lightTex, this.imageTex, ...this.waveTex, ...this.prevTex);
+  }
+
+  /** Trade detail for speed: pixel ratio, water grid density, terrain mesh step. */
+  setQuality(q: Quality) {
+    const prev = this.quality;
+    this.quality = q;
+    if (q.dpr !== prev.dpr) this.renderer.setPixelRatio(q.dpr);
+    if (q.waterGrid !== prev.waterGrid) {
+      const g = gridGeometry(q.waterGrid, q.waterGrid);
+      this.meshes.water.geometry.dispose();
+      this.meshes.water.geometry = g;
+      this.gridRows = q.waterGrid;
+      this.disposables.push(g);
+    }
+    if (q.terrainStep !== prev.terrainStep) {
+      const g = gridGeometry(Math.ceil(this.width / q.terrainStep), Math.ceil(this.height / q.terrainStep));
+      this.meshes.terrain.geometry.dispose();
+      this.meshes.terrain.geometry = g;
+      this.disposables.push(g);
+    }
+  }
+
+  /** Upload new refraction fields (see waves.ts) for all three slots, cross-fading from the last ones. */
+  setWaveFields(fields: Array<Float32Array | null>, instant = false) {
+    // Each slot has two textures: the one on screen now becomes "previous"
+    // and the other takes the new field. Slots without a new field upload
+    // nothing and show the same texture as both (a no-op cross-fade).
+    const u = this.uniforms;
+    const cur = [u.uWave0, u.uWave1, u.uWave2];
+    const prev = [u.uWaveP0, u.uWaveP1, u.uWaveP2];
+    fields.forEach((f, i) => {
+      const showing = (this.fade >= 0.5 ? cur[i].value : prev[i].value) as THREE.DataTexture;
+      if (!f) {
+        cur[i].value = prev[i].value = showing;
+        return;
+      }
+      const spare = showing === this.waveTex[i] ? this.prevTex[i] : this.waveTex[i];
+      (spare.image.data as Float32Array).set(f);
+      spare.needsUpdate = true;
+      spare.userData.off = [0, 0];
+      cur[i].value = spare;
+      // A world shift: no cross-fade from the old (now misplaced) field.
+      prev[i].value = instant ? spare : showing;
+    });
+    this.fade = instant ? 1 : 0;
+  }
+
+  /** The explore window moved by (du, dv) of the region: keep showing the
+   *  current fields in place (a texture offset, no upload) until new bakes land. */
+  shiftWaves(du: number, dv: number) {
+    for (const t of [...this.waveTex, ...this.prevTex]) {
+      const o = (t.userData.off as [number, number] | undefined) ?? [0, 0];
+      t.userData.off = [o[0] + du, o[1] + dv];
+    }
+  }
+
+  setLight(map: LightMap) {
+    const tex = new THREE.DataTexture(map.data, map.width, map.height, THREE.RGFormat, THREE.UnsignedByteType);
+    tex.minFilter = tex.magFilter = THREE.LinearFilter;
+    tex.unpackAlignment = 1;
+    tex.needsUpdate = true;
+    this.lightTex.dispose();
+    this.lightTex = tex;
+    this.disposables.push(tex);
+    this.uniforms.uLight.value = tex;
+  }
+
+  /** Explore mode: no cut-away walls; the world's edge dissolves into haze. */
+  setExplore(on: boolean) {
+    this.explore = on;
+    this.meshes.earth.visible = !on;
+    this.meshes.seaWall.visible = !on;
+    this.uniforms.uEdgeFade.value = on ? Math.min(this.extent[0], this.extent[1]) * 0.22 : 0;
+  }
+
+  /** Explore mode: horizon rings around the window (lon/lat box w, s, e, n). */
+  setGeo(bbox: [number, number, number, number]) {
+    if (!this.far) {
+      const small = Math.min(window.innerWidth, window.innerHeight) < 700;
+      this.far = new FarField(this.uniforms, small);
+      this.far.priority = (x0, z0, x1, z1) => this.viewPriority(x0, z0, x1, z1);
+      this.scene.add(this.far.group);
+      const draw = this.uniforms.uGDraw as THREE.IUniform<THREE.Vector3>;
+      this.groundMap = new GroundMap(this.renderer, draw, small);
+      this.ringMap = new GroundMap(this.renderer, draw, small);
+      Object.assign(this.uniforms, this.ringMap.as({ tex: 'uRingMap', map: 'uRMap', on: 'uROn', size: 'uRSize' }));
+      this.disposables.push(this.groundMap, this.ringMap);
+      this.buildClip(small ? 160 : 256);
+      // The rings carry on where the window ends: no haze wall at its edge.
+      this.uniforms.uEdgeFade.value = 0;
+    }
+    this.far.setWindow(bbox, this.extent);
+  }
+
+  /** Explore mode: the window terrain as LOD levels around the eye (clipmap.ts),
+   *  replacing the full-resolution grid; each level also draws into the ground map. */
+  private buildClip(n: number) {
+    const s0 = 1;
+    let levels = 1;
+    while (levels < MAX_LEVELS && n * s0 * 2 ** (levels - 1) < 2 * Math.max(this.width, this.height)) levels++;
+    this.clip = { n, s0, levels, eye: [this.width / 2, this.height / 2], hEye: 0, centres: [] };
+    placeLevels(this.clip);
+    this.uniforms.uLodN.value = n;
+    this.uniforms.uLodS0.value = s0;
+    const geom = gridGeometry(n + 1, n + 1);
+    const B = 8, step = n / B;
+    const blocks: Array<{ g: THREE.BufferGeometry; i0: number; i1: number; j0: number; j1: number }> = [];
+    for (let bj = 0; bj < B; bj++) for (let bi = 0; bi < B; bi++) {
+      const i0 = bi * step, i1 = (bi + 1) * step, j0 = bj * step, j1 = (bj + 1) * step;
+      blocks.push({ g: gridBlock(n + 1, i0, i1, j0, j1), i0, i1, j0, j1 });
+    }
+    this.disposables.push(...blocks.map((b) => b.g));
+    this.heightWindow = new THREE.Group();
+    for (let l = 0; l < levels; l++) {
+      const u = { ...this.uniforms, uLod: { value: l } };
+      const mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: TERRAIN_CLIP_VS, fragmentShader: TERRAIN_CLIP_FS, uniforms: u });
+      this.clipBlocks.push(blocks.map((b) => {
+        const mesh = new THREE.Mesh(b.g, mat);
+        mesh.frustumCulled = false;
+        this.scene.add(mesh);
+        return { mesh, i0: b.i0, i1: b.i1, j0: b.j0, j1: b.j1 };
+      }));
+      const hMat = new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3, vertexShader: TERRAIN_CLIP_HEIGHT_VS, fragmentShader: TERRAIN_CLIP_HEIGHT_FS,
+        uniforms: u, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+      });
+      const hMesh = new THREE.Mesh(geom, hMat);
+      hMesh.frustumCulled = false;
+      hMesh.renderOrder = 100;
+      this.heightWindow.add(hMesh);
+      this.disposables.push(mat, hMat);
+    }
+    this.disposables.push(geom);
+    this.meshes.terrain.visible = false;
+  }
+
+  /** Per frame: put the LOD levels under the eye. */
+  private updateClip(eye: [number, number, number]) {
+    const c = this.clip;
+    if (!c) return;
+    const cellX = this.extent[0] / (this.width - 1);
+    c.eye = [(eye[0] / this.extent[0]) * (this.width - 1), (eye[2] / this.extent[1]) * (this.height - 1)];
+    const g = this.groundAt(eye[0], eye[2]);
+    c.hEye = Math.max(0, (eye[1] - Math.max(g ?? 0, this.level) * this.exag) / cellX);
+    placeLevels(c);
+    (this.uniforms.uLodEye.value as THREE.Vector3).set(c.eye[0], c.eye[1], c.hEye);
+    const cs = this.uniforms.uLodC.value as THREE.Vector2[];
+    c.centres.forEach((p, l) => cs[l].set(p[0], p[1]));
+    // Blocks: skip those outside the window, under the finer level's kept
+    // area, or out of view (the ground map draws whole levels).
+    const W = this.width - 1, H = this.height - 1, ex = this.extent[0] / W, ez = this.extent[1] / H;
+    const y0 = (Math.min(this.minElev, this.level) - 10) * this.exag, y1 = (this.maxElev + 250) * this.exag;
+    this.clipBlocks.forEach((blocks, l) => {
+      const shown = this.nearOn && levelShown(c, l);
+      this.heightWindow!.children[l].visible = shown;
+      const s = spacing(c, l), [cx, cy] = c.centres[l];
+      const keep = l > 0 && c.hEye < M1 * half(c, l - 1) ? M1 * half(c, l - 1) : 0;
+      for (const b of blocks) {
+        if (!shown) { b.mesh.visible = false; continue; }
+        const tx0 = cx + (b.i0 - c.n / 2) * s, tx1 = cx + (b.i1 - c.n / 2) * s, ty0 = cy + (b.j0 - c.n / 2) * s, ty1 = cy + (b.j1 - c.n / 2) * s;
+        const outside = tx1 < 0 || ty1 < 0 || tx0 > W || ty0 > H;
+        const covered = keep > 0 && tx0 > c.eye[0] - keep && tx1 < c.eye[0] + keep && ty0 > c.eye[1] - keep && ty1 < c.eye[1] + keep;
+        b.mesh.visible = !outside && !covered && this.inView(Math.max(0, tx0) * ex, y0, Math.max(0, ty0) * ez, Math.min(W, tx1) * ex, y1, Math.min(H, ty1) * ez);
+      }
+    });
+  }
+
+  /** The elevation array was edited in place (explore mode streaming). */
+  elevChanged() {
+    let mn = Infinity, mxe = -Infinity;
+    for (let i = 0; i < this.elev.length; i += 7) { mn = Math.min(mn, this.elev[i]); mxe = Math.max(mxe, this.elev[i]); }
+    this.maxElev = mxe;
+    this.minElev = mn;
+    this.elevTex.needsUpdate = true;
+  }
+
+  imageryChanged() {
+    this.imageTex.needsUpdate = true;
+  }
+
+  /** Shift the shadow map with the world (fractions of the extent), until it re-bakes. */
+  shiftLight(fx: number, fz: number) {
+    const img = this.lightTex.image as { data: Uint8Array; width: number; height: number };
+    if (img.width < 2) return;
+    const { data, width: w, height: h } = img;
+    shiftGrid(data, w, h, 2, Math.round(fx * w), Math.round(fz * h), 255);
+    this.lightTex.needsUpdate = true;
+  }
+
+  setImagery(image: HTMLImageElement | HTMLCanvasElement) {
+    const tex = new THREE.Texture(image);
+    tex.flipY = false; // row 0 is north, like the heightmap
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+    tex.needsUpdate = true;
+    this.imageTex.dispose();
+    this.imageTex = tex;
+    this.disposables.push(tex);
+    this.uniforms.uImagery.value = tex;
+    this.hasImagery = true;
+    this.useImagery = true;
+  }
+
+  /** Waterline dots coloured by breaking height, and labels on the peaks. */
+  setFocus(focus: Focus | null, label: (h: number) => string) {
+    if (this.focusPts) {
+      this.scene.remove(this.focusPts);
+      this.focusPts.geometry.dispose();
+      this.focusPts = null;
+    }
+    for (const l of this.labels) l.el.remove();
+    this.labels = [];
+    if (!focus || !focus.points.length) return;
+    const n = focus.points.length / 3;
+    const uv = new Float32Array(n * 2);
+    const h = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      uv[i * 2] = focus.points[i * 3];
+      uv[i * 2 + 1] = focus.points[i * 3 + 1];
+      h[i] = focus.points[i * 3 + 2];
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('aUV', new THREE.BufferAttribute(uv, 2));
+    g.setAttribute('aH', new THREE.BufferAttribute(h, 1));
+    // three needs a position attribute to know the vertex count
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+    this.focusPts = new THREE.Points(g, this.focusMat);
+    this.focusPts.frustumCulled = false;
+    this.focusPts.renderOrder = 3;
+    this.focusPts.visible = this.showFocus;
+    this.scene.add(this.focusPts);
+    if (!this.labelBox) return;
+    for (const p of focus.peaks) {
+      const el = document.createElement('div');
+      el.className = 'peak';
+      el.innerHTML = `<b>${label(p.h)}</b><span>peak</span>`;
+      this.labelBox.appendChild(el);
+      this.labels.push({ el, pos: new THREE.Vector3(), u: p.u, v: p.v });
+    }
+  }
+
+  private placeLabels() {
+    const on = this.showFocus && this.nearOn;
+    if (this.focusPts) this.focusPts.visible = on;
+    const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
+    for (const l of this.labels) {
+      const x = l.u * this.extent[0], z = l.v * this.extent[1];
+      const g = this.elevationAtWorld(x, z);
+      this.tmpV.set(x, (Math.max(g ?? 0, this.level) + 3) * this.exag, z).project(this.view);
+      const visible = on && this.tmpV.z < 1 && Math.abs(this.tmpV.x) < 1.05 && Math.abs(this.tmpV.y) < 1.05;
+      l.el.style.display = visible ? '' : 'none';
+      if (visible) l.el.style.transform = `translate(${((this.tmpV.x + 1) / 2) * w}px, ${((1 - this.tmpV.y) / 2) * h}px)`;
+    }
+  }
+
+  setMask(mask: Uint8Array) {
+    (this.maskTex.image.data as Uint8Array).set(mask);
+    this.maskTex.needsUpdate = true;
+  }
+
+  /** World x,z (m) for a lon/lat inside bbox. */
+  static lonLatToWorld(bbox: [number, number, number, number], extent: [number, number], lon: number, lat: number): [number, number] {
+    const [w, s, e, n] = bbox;
+    return [((lon - w) / (e - w)) * extent[0], ((n - lat) / (n - s)) * extent[1]];
+  }
+
+  eye(): [number, number, number] {
+    const c = this.camera;
+    const cp = Math.cos(c.pitch);
+    return [
+      c.target[0] + c.distance * cp * Math.sin(c.yaw),
+      c.target[1] + c.distance * Math.sin(c.pitch),
+      c.target[2] + c.distance * cp * Math.cos(c.yaw),
+    ];
+  }
+
+  private syncCamera() {
+    const w = this.canvas.clientWidth;
+    const h = this.canvas.clientHeight;
+    const size = this.renderer.getSize(new THREE.Vector2());
+    if (size.x !== w || size.y !== h) this.renderer.setSize(w, h, false);
+    const d = this.camera.distance;
+    const v = this.view;
+    v.aspect = w / Math.max(1, h);
+    v.near = Math.max(0.5, d / 800);
+    v.far = d * 12 + (this.far ? 450000 : 60000);
+    v.updateProjectionMatrix();
+    const eye = this.eye();
+    v.position.set(...eye);
+    v.lookAt(...this.camera.target);
+    v.updateMatrixWorld();
+    return eye;
+  }
+
+  /** The camera's view volume this frame (local coords; see inView). */
+  readonly frustum = new THREE.Frustum();
+  private frustumM = new THREE.Matrix4();
+  private boxTmp = new THREE.Box3();
+  /** Whether a local box (min x, y, z, max x, y, z; y as drawn before the
+   *  Earth's curvature) can be on screen, allowing for the curvature drop. */
+  inView(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) {
+    const e = this.uniforms.uEye.value as THREE.Vector3;
+    const dx = Math.max(x0 - e.x, 0, e.x - x1), dz = Math.max(z0 - e.z, 0, e.z - z1);
+    const fx = Math.max(Math.abs(x0 - e.x), Math.abs(x1 - e.x)), fz = Math.max(Math.abs(z0 - e.z), Math.abs(z1 - e.z));
+    const dropMin = (dx * dx + dz * dz) / 12742000, dropMax = (fx * fx + fz * fz) / 12742000;
+    this.boxTmp.min.set(x0, y0 - dropMax, z0);
+    this.boxTmp.max.set(x1, y1 - dropMin, z1);
+    return this.frustum.intersectsBox(this.boxTmp);
+  }
+  /** Download priority for a local box (see loadQueue.ts): on screen first,
+   *  then toward the middle of the view, then nearer. Higher is sooner. */
+  viewPriority(x0: number, z0: number, x1: number, z1: number, top = 3000) {
+    const e = this.uniforms.uEye.value as THREE.Vector3;
+    const cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
+    const dx = cx - e.x, dz = cz - e.z, dist = Math.max(1, Math.hypot(dx, dz));
+    const f = this.forwardXZ;
+    const centre = (dx * f[0] + dz * f[1]) / dist; // -1 behind .. 1 straight ahead
+    const near = Math.max(0, Math.max(Math.abs(x0 - e.x) - (x1 - x0) / 2, 0) + Math.max(Math.abs(z0 - e.z) - (z1 - z0) / 2, 0));
+    return (this.inView(x0, -100, z0, x1, top * this.exag, z1) ? 100 : 0) + 15 * centre - 12 * Math.log2(1 + near / 500);
+  }
+  /** Camera look direction on the ground (unit x, z). */
+  forwardXZ: [number, number] = [0, -1];
+  /** Camera target velocity (m/s, smoothed), for loading ahead. */
+  readonly velocity: [number, number] = [0, 0];
+  private lastTarget: [number, number] | null = null;
+  /** Where the target will be in t seconds at this speed (at most maxM away). */
+  lead(t: number, maxM: number): [number, number] {
+    let vx = this.velocity[0] * t, vz = this.velocity[1] * t;
+    const m = Math.hypot(vx, vz);
+    if (m > maxM) { vx *= maxM / m; vz *= maxM / m; }
+    return [this.camera.target[0] + vx, this.camera.target[2] + vz];
+  }
+  /** Highest point of the window's elevation (m), for view tests. */
+  maxElev = 1000;
+
+  render(time: number) {
+    const eye = this.syncCamera();
+    this.frustumM.multiplyMatrices(this.view.projectionMatrix, this.view.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.frustumM);
+    {
+      const fx = this.camera.target[0] - eye[0], fz = this.camera.target[2] - eye[2], fl = Math.hypot(fx, fz) || 1;
+      this.forwardXZ = [fx / fl, fz / fl];
+      const t = this.camera.target, nowS = performance.now() / 1000, dts = this.lastRender ? Math.min(0.1, nowS - this.lastRender) : 0;
+      if (this.lastTarget && dts > 0) {
+        const k = Math.min(1, dts / 0.5);
+        const vx = (t[0] - this.lastTarget[0]) / dts, vz = (t[2] - this.lastTarget[1]) / dts;
+        // A world shift jumps the target: ignore jumps faster than any flight.
+        if (Math.hypot(vx, vz) < 2000) { this.velocity[0] += (vx - this.velocity[0]) * k; this.velocity[1] += (vz - this.velocity[1]) * k; }
+      }
+      this.lastTarget = [t[0], t[2]];
+    }
+    loads.pump();
+    const now = performance.now() / 1000;
+    const dt = this.lastRender ? Math.min(0.1, now - this.lastRender) : 0;
+    this.lastRender = now;
+    this.fade = Math.min(1, this.fade + dt / FADE_S);
+    const u = this.uniforms;
+    u.uExag.value = this.exag;
+    u.uLevel.value = this.level;
+    u.uTime.value = time;
+    (u.uEye.value as THREE.Vector3).set(...eye);
+    const sk = this.sky;
+    (u.uSun.value as THREE.Vector3).set(...sk.key).normalize();
+    (u.uSunColor.value as THREE.Vector3).set(...sk.keyColor);
+    (u.uSunDisc.value as THREE.Vector3).set(...sk.sunDir);
+    (u.uMoonDir.value as THREE.Vector3).set(...sk.moonDir);
+    u.uMoonLit.value = sk.moonLit;
+    (u.uMoonNorth.value as THREE.Vector3).set(...this.moonNorth);
+    u.uMoonSize.value = this.moonSize;
+    (u.uZenith.value as THREE.Vector3).set(...sk.zenith);
+    (u.uHorizon.value as THREE.Vector3).set(...sk.horizon);
+    (u.uAmbient.value as THREE.Vector3).set(...sk.ambient);
+    (u.uFogColor.value as THREE.Vector3).set(...sk.horizon);
+    this.renderer.setClearColor(new THREE.Color(...sk.horizon), 1);
+    u.uNight.value = sk.night;
+    u.uCloud.value = sk.cloud;
+    u.uRain.value = sk.rain;
+    (u.uWind.value as THREE.Vector2).set(...sk.wind);
+    u.uFogNear.value = sk.fogNear;
+    u.uFogFar.value = sk.fogFar;
+    // Wind across the screen, for the rain's slant.
+    const right = new THREE.Vector3().setFromMatrixColumn(this.view.matrixWorld, 0);
+    (u.uWindScreen.value as THREE.Vector2).set(right.x * sk.wind[0] + right.z * sk.wind[1], 0);
+    (u.uResolution.value as THREE.Vector2).set(this.canvas.clientWidth, this.canvas.clientHeight);
+    u.uUseImagery.value = this.hasImagery && this.useImagery;
+    u.uShowIntertidal.value = this.showIntertidal;
+    u.uShowSwash.value = this.showSwash;
+    u.uRunup.value = this.runup;
+    u.uMhhw.value = this.mhhw;
+    u.uFade.value = this.fade;
+    u.uWaveExag.value = this.waveExag;
+    u.uChop.value = this.chop;
+    u.uBase.value = (this.minElev - 12) * this.exag;
+    this.invViewProj.multiplyMatrices(this.view.matrixWorld, this.view.projectionMatrixInverse);
+    const tanHalf = Math.tan((this.view.fov * Math.PI) / 360);
+    u.uGridAngle.value = (2 * tanHalf * 1.12) / this.gridRows;
+    u.uGridAspect.value = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight);
+    u.uPixelAngle.value = (2 * tanHalf) / Math.max(1, this.canvas.clientHeight);
+    const offs = [u.uWaveOff.value, u.uWavePOff.value] as THREE.Vector2[][];
+    [[u.uWave0, u.uWave1, u.uWave2], [u.uWaveP0, u.uWaveP1, u.uWaveP2]].forEach((slots, k) =>
+      slots.forEach((s, i) => {
+        const o = ((s.value as THREE.DataTexture).userData.off as [number, number] | undefined) ?? [0, 0];
+        offs[k][i].set(o[0], o[1]);
+      }));
+    const sw = u.uSwell.value as THREE.Vector4[];
+    const sd = u.uSwellDir.value as THREE.Vector2[];
+    const under = this.groundAt(this.camera.target[0], this.camera.target[2]);
+    const agl = eye[1] - Math.max(under ?? 0, this.level) * this.exag;
+    this.waveFade = 1 - THREE.MathUtils.smoothstep(agl, Scene.WAVES_MAX - 1500, Scene.WAVES_MAX);
+    for (let i = 0; i < 3; i++) {
+      const s = this.swells[i];
+      if (s && this.waveFade > 0) {
+        sw[i].set(s.h * this.waveFade, s.period, (2 * Math.PI) / s.period, 1);
+        sd[i].set(s.dir[0], s.dir[1]);
+      } else sw[i].set(0, 10, 0.6, 0);
+    }
+    // Window tiles dissolve in and grow out of the ring under them over
+    // TILE_FADE_S; the whole window blends in/out as the camera nears/leaves.
+    const fades = u.uTileFade.value as number[];
+    // Blends advance at most a 30 fps frame's worth per frame: a stall
+    // pauses them instead of landing a big step in one frame.
+    const bdt = Math.min(dt, 1 / 30);
+    // Tiles start growing once what they grow out of is drawn (rings + map).
+    const canGrow = !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
+    for (let i = 0; i < 9; i++) {
+      const g = this.tileTarget[i];
+      if (g > this.tileProg[i]) { if (canGrow || this.tileProg[i] > 0) this.tileProg[i] = Math.min(g, this.tileProg[i] + bdt / Scene.TILE_FADE_S); }
+      else this.tileProg[i] = g;
+    }
+    if (this.far) {
+      const [tx, , tz] = this.camera.target;
+      const inside = tx >= 0 && tz >= 0 && tx <= this.extent[0] && tz <= this.extent[1];
+      const want = this.camera.distance < Scene.NEAR_MAX && inside;
+      this.winFade = want ? Math.min(1, this.winFade + bdt / Scene.TILE_FADE_S) : Math.max(0, this.winFade - bdt / Scene.TILE_FADE_S);
+      this.nearOn = this.winFade > 0;
+      for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn && (k === 'water' || !this.clip);
+      if (this.labelBox) this.labelBox.style.display = this.nearOn ? '' : 'none';
+    }
+    for (let i = 0; i < 9; i++) fades[i] = this.tileProg[i] * (this.far ? this.winFade : 1);
+    if (this.far) {
+      const [tx, , tz] = this.camera.target;
+      // The rings draw under window tiles that aren't in yet (see FarField).
+      this.far.exag = this.exag;
+      this.far.update(tx, tz, this.viewRange, this.nearOn, (...b) => this.inView(...b));
+    }
+    this.updateClip(eye);
+    this.placeLabels();
+    this.onRender?.();
+    if (this.groundMap && this.ringMap && this.far && this.heightWindow) {
+      // Rings only, over the window: what its tiles grow out of. Then
+      // everything, over the buildings: what they stand on.
+      const ringSig = `${this.far.signature()}|${this.level.toFixed(2)}`;
+      this.ringMap.place(this.extent[0] / 2, this.extent[1] / 2, Math.max(this.extent[0], this.extent[1]) * 1.04);
+      this.ringMap.update(ringSig, [this.far.heightGroup]);
+      this.heightWindow.visible = this.nearOn;
+      // The LOD surface shifts a little as the eye moves: redraw in steps.
+      const c = this.clip;
+      const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
+      this.groundMap.update(`${ringSig}|${fades.map((f) => f.toFixed(3)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
+    }
+    this.renderer.render(this.scene, this.view);
+    if (sk.rain > 0.01) {
+      this.renderer.autoClear = false;
+      this.renderer.render(this.rainScene, this.rainCam);
+      this.renderer.autoClear = true;
+    }
+  }
+
+  elevationAtWorld(x: number, z: number): number | null {
+    const u = x / this.extent[0];
+    const v = z / this.extent[1];
+    if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+    const fx = u * (this.width - 1);
+    const fy = v * (this.height - 1);
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = Math.min(x0 + 1, this.width - 1);
+    const y1 = Math.min(y0 + 1, this.height - 1);
+    const tx = fx - x0;
+    const ty = fy - y0;
+    const e = this.elev;
+    const w = this.width;
+    const top = e[y0 * w + x0] * (1 - tx) + e[y0 * w + x1] * tx;
+    const bottom = e[y1 * w + x0] * (1 - tx) + e[y1 * w + x1] * tx;
+    return top * (1 - ty) + bottom * ty;
+  }
+
+  /** Ray-march from a screen point to the terrain or water surface. */
+  pick(clientX: number, clientY: number): Pick | null {
+    this.syncCamera();
+    const rect = this.canvas.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, 1 - ((clientY - rect.top) / rect.height) * 2);
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(ndc, this.view);
+    const p0 = ray.ray.origin;
+    const dir = ray.ray.direction;
+    const surface = (x: number, z: number) => {
+      const g = this.elevationAtWorld(x, z);
+      return g === null ? null : Math.max(g, this.level) * this.exag;
+    };
+    const step = Math.max(this.extent[0] / this.width, 2);
+    const maxDist = Math.min(this.view.far, 60000);
+    let prev: number | null = null;
+    for (let s = 0; s < maxDist; s += step) {
+      const y = p0.y + dir.y * s;
+      const top = surface(p0.x + dir.x * s, p0.z + dir.z * s);
+      if (top === null) continue;
+      if (y <= top) {
+        let lo = prev ?? s - step;
+        let hi = s;
+        for (let k = 0; k < 12; k++) {
+          const mid = (lo + hi) / 2;
+          const yy = p0.y + dir.y * mid;
+          const t = surface(p0.x + dir.x * mid, p0.z + dir.z * mid) ?? top;
+          if (yy <= t) hi = mid;
+          else lo = mid;
+        }
+        const hx = p0.x + dir.x * hi;
+        const hz = p0.z + dir.z * hi;
+        const u = hx / this.extent[0];
+        const v = hz / this.extent[1];
+        const cx = Math.round(u * (this.width - 1));
+        const cy = Math.round(v * (this.height - 1));
+        return { x: hx, z: hz, u, v, cell: cy * this.width + cx };
+      }
+      prev = s;
+    }
+    return null;
+  }
+
+  dispose() {
+    this.setFocus(null, String);
+    this.labelBox?.remove();
+    for (const d of this.disposables) d.dispose();
+    this.far?.dispose();
+    this.renderer.dispose();
+  }
+}

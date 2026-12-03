@@ -1,0 +1,87 @@
+# Streaming / LOD bench
+
+`node scripts/lod-bench.mjs [--cpu 4] [--out file.json]` against `next dev`.
+Runs (Santa Cruz): cold load at the beach; zoom 60 km → 300 m; low pass at
+450 m over town and hills (6 km in 40 s); cruise at 3 km (10 km in 40 s).
+"Pops" = visible swaps: `ground` (height under a fixed point jumps between
+frames, m incl. exaggeration), `detail-rebuild` (buildings/trees rebuilt in
+view; size = how far they moved, m), `ringNN` (horizon ring swapped in view).
+
+## Baseline 2026-12-02 (M-series laptop, headless Chrome/Metal)
+
+| run | first view s | settle s | p95 ms | frames >50 ms | worst pop |
+|---|---|---|---|---|---|
+| cold-beach | 1.3 | 3.1 | 18 | 2 | trees moved 9 m |
+| zoom-in | 2.1 | — | 19 | 2 | ground jump 33 m |
+| low-pass | 1.4 | — | 20 | 6 | ground jump 4 m |
+| cruise | 1.2 | 0.2 | 28 | 30 | 31 rebuilds, trees moved up to 85 m |
+
+4× CPU throttle (phone stand-in): p95 59–129 ms, 59–269 frames over 50 ms,
+stalls up to 0.75 s, cold settle 8.8 s, ground jump on zoom 60 m.
+
+Triangles per frame ≈ 5–8 M: window terrain + water ≈ 2.9 M (full resolution
+across all 9 tiles regardless of distance), horizon rings 1.1 M (drawn even
+under the holes), buildings 0.6 M, trees 0.5 M. JS heap ≈ 640 MB.
+
+Files: baseline-desktop.json, baseline-cpu4.json.
+
+## After B2/B3 smoothing (2026-12-02): b3-desktop.json, b3-cpu4.json
+
+Rings blend in from what drew before (0.8 s), window tiles grow out of the
+rings as drawn (1.5 s), the window fades in/out at the near/far switch, and
+buildings/trees read the drawn ground from a GPU height map (no rebuild
+jumps; new trees dissolve in over 1 s). Pops now counted in screen pixels.
+
+| run | first view s | settle s | p95 ms | worst ground step | detail moved |
+|---|---|---|---|---|---|
+| cold-beach | 1.3 | 5.1 | 19 | 0.02 px | 0 |
+| zoom-in | 1.4 | — | 23 | 0.3 px | 0 |
+| low-pass | 1.6 | — | 23 | 2.6 px (two 1.3 m window-data edits) | 0 |
+| cruise | 1.5 | 0.2 | 19 | 0.7 px | 0 (was 31 rebuilds, up to 85 m) |
+
+4× CPU: no jumps except a startup blend (coarsest ring → z8) right after
+first view on the low pass (smooth but fast, up to 18 px/frame). Triangles
+unchanged (5–8 M): cutting them is the clipmap step (B2 proper).
+
+## B2: detail where you look (2026-12-02): b2-desktop.json
+
+- Window terrain as LOD levels around the eye (clipmap.ts): 2.76 M → ~0.15–0.8 M
+  triangles, 6 m vertices near the camera (was 12 m everywhere), smooth morphs.
+- Off-screen culling: ring chunks (8×8 per ring), window LOD blocks (also
+  outside the window or under a finer level), building/tree tiles.
+- Close-up imagery (closeup.ts): USGS z16 (~1.9 m/px, ~4 km) and NAIP z17
+  (~0.5 m/px, ~1 km, via /api/closeup) blended in where magnified.
+
+Visible triangles (scene traversal): 450 m low over town ≈ 0.9 M; 3 km up ≈ 1.7 M
+(was 3.0 M / 3.3 M). renderer.info in the bench also counts ground-map passes.
+
+| run | first view s | settle s | p95 ms | worst ground step |
+|---|---|---|---|---|
+| cold-beach | 1.8 | 3.5 | 20 | 0.03 px |
+| zoom-in | 1.5 | — | 20 | 0.3 px |
+| low-pass | 1.7 | — | 22 | 11 px (startup coarse→z8 blend) |
+| cruise | 1.4 | 0.3 | 26 | 5.7 px (same) |
+
+Open: right after first view, before the sharp ring arrives, the coarsest ring
+(4 km pixels) shows near the camera and blends to z8 visibly (smooth, fast).
+
+## B4 + B6 (2026-12-02): b4-desktop.json, b6-desktop.json, b6-cpu4.json
+
+B4: one download queue (loadQueue.ts) for rings, buildings/trees data and
+close-up imagery: on screen / central / near first, sharper rings first,
+stale requests dropped, per-host limits; buildings and close-up imagery load
+around where the camera is heading; window tiles fetched the way it looks
+and moves. The sharp ring now arrives first, so the lumpy start is gone.
+B6: trees thin with distance (random subset per tile, kept ones larger;
+draw count per tile follows its nearest point); trees and buildings under
+~1.5 px dissolve.
+
+| run | p95 ms | frames >50 ms | worst ground step |
+|---|---|---|---|
+| cold-beach | 21 | 3 | 0.03 px |
+| zoom-in | 21 | 4 | 0.14 px |
+| low-pass | 20 | 5 | 1.3 px (window-data edit) |
+| cruise | 25 | 28 | 0.1 px |
+
+4× CPU: no jumps; stalls up to ~1.2 s remain (main-thread decode/mesh: B5).
+Visible triangles 3 km up ≈ 1.5 M (trees 0.54 → 0.40 M).

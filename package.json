@@ -1,0 +1,41 @@
+{
+  "name": "tideline",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "predev": "node scripts/copy-maplibre-worker.mjs",
+    "dev": "next dev",
+    "prebuild": "node scripts/copy-maplibre-worker.mjs",
+    "build": "next build",
+    "start": "next start",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "catalog": "node scripts/build-catalog.ts",
+    "check": "node scripts/check.mjs",
+    "coast": "node scripts/build-coast.ts"
+  },
+  "dependencies": {
+    "@mapbox/vector-tile": "^3.0.0",
+    "@neaps/tide-predictor": "^0.11.0",
+    "3d-tiles-renderer": "^0.5.4",
+    "maplibre-gl": "^6.19.0",
+    "next": "^16.4.6",
+    "pbf": "^5.2.0",
+    "pmtiles": "^4.5.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@neaps/tide-database": "^0.10.20260924",
+    "@types/geojson": "^7946.0.16",
+    "@types/node": "^26.6.10",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
+    "playwright-core": "^1.65.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

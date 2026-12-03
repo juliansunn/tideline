@@ -75,7 +75,7 @@ SANTA_CRUZ = Region(
     beach_slope=0.045,
     time_zone="America/Los_Angeles",
     # Looking north-west over Main Beach toward the Boardwalk and Lighthouse Point.
-    camera={"target": [-122.020, 36.962], "heading": -15, "pitch": 32, "distance": 3200},
+    camera={"target": [-122.020, 36.962], "heading": -15, "pitch": 24, "distance": 2700},
 )
 
 REGIONS = {SANTA_CRUZ.id: SANTA_CRUZ}

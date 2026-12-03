@@ -1,0 +1,56 @@
+import { describe, expect, test } from 'vitest';
+import { moonEquatorial, moonPosition, skyState, sunEquatorial, sunPosition, toWorld, weatherAt, CLEAR } from '../src/sim/sky';
+
+const RAD = Math.PI / 180;
+const sep = (a: { ra: number; dec: number }, b: { ra: number; dec: number }) =>
+  Math.acos(Math.sin(a.dec * RAD) * Math.sin(b.dec * RAD) + Math.cos(a.dec * RAD) * Math.cos(b.dec * RAD) * Math.cos((a.ra - b.ra) * RAD)) / RAD;
+
+describe('sun and moon', () => {
+  test('equinox noon at Greenwich: sun due south at 90° minus latitude', () => {
+    const p = sunPosition(Date.UTC(2026, 2, 20, 12, 7) / 1000, 51.5, 0);
+    expect(p.alt).toBeCloseTo(38.5, 0);
+    expect(Math.abs(p.az - 180)).toBeLessThan(3);
+  });
+  test('Santa Cruz solstice: high noon sun, below the horizon at midnight', () => {
+    const noon = sunPosition(Date.UTC(2026, 5, 21, 20, 8) / 1000, 36.96, -122.02);
+    expect(noon.alt).toBeGreaterThan(75);
+    expect(noon.alt).toBeLessThan(78);
+    expect(sunPosition(Date.UTC(2026, 5, 22, 8, 0) / 1000, 36.96, -122.02).alt).toBeLessThan(-20);
+  });
+  test('full moon sits opposite the sun; new moon next to it', () => {
+    const full = Date.UTC(2026, 10, 24, 14, 53) / 1000;
+    expect(sep(sunEquatorial(full), moonEquatorial(full))).toBeGreaterThan(173);
+    const newMoon = Date.UTC(2026, 11, 9, 0, 52) / 1000; // 9 Dec 2026
+    expect(sep(sunEquatorial(newMoon), moonEquatorial(newMoon))).toBeLessThan(8);
+    expect(moonPosition(full, 36.96, -122.02).alt).toBeDefined();
+  });
+  test('world direction: east is +x, south is +z', () => {
+    const e = toWorld({ alt: 0, az: 90 });
+    expect(e[0]).toBeCloseTo(1, 6);
+    expect(toWorld({ alt: 0, az: 180 })[2]).toBeCloseTo(1, 6);
+  });
+});
+
+describe('sky state and weather', () => {
+  test('night is dark with stars; overcast mutes the sun', () => {
+    const night = skyState({ alt: -30, az: 0 }, { alt: -10, az: 0 }, 0, CLEAR);
+    expect(night.night).toBeCloseTo(1, 3);
+    // Moonless night keeps a dim blue floor so the coast stays readable.
+    expect(Math.max(...night.keyColor)).toBeLessThan(0.2);
+    expect(night.keyColor[2]).toBeGreaterThan(night.keyColor[0]);
+    const clear = skyState({ alt: 40, az: 180 }, { alt: -10, az: 0 }, 0, CLEAR);
+    const grey = skyState({ alt: 40, az: 180 }, { alt: -10, az: 0 }, 0, { ...CLEAR, cloud: 1 });
+    expect(grey.keyColor[0]).toBeLessThan(clear.keyColor[0] * 0.4);
+    expect(clear.night).toBe(0);
+  });
+  test('weather interpolates between hours and wraps wind direction', () => {
+    const rows = [
+      { t: 0, cloud: 20, visKm: 20, precipMm: 0, windMs: 4, windDir: 350 },
+      { t: 3600, cloud: 80, visKm: 10, precipMm: 2, windMs: 8, windDir: 10 },
+    ];
+    const w = weatherAt(rows, 1800)!;
+    expect(w.cloud).toBeCloseTo(0.5, 6);
+    expect(w.windMs).toBeCloseTo(6, 6);
+    expect(w.windFrom).toBeCloseTo(0, 6);
+  });
+});

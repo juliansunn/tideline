@@ -88,7 +88,8 @@ def stockdon_r2(h0: float, period: float, slope: float) -> dict:
         setup = 0.016 * hl
     else:
         setup = 0.35 * slope * hl
-        swash = math.sqrt(hl * (0.563 * slope * slope + 0.004))
+        # S = sqrt(H0 L0 (0.563 b^2 + 0.004)); hl is already sqrt(H0 L0).
+        swash = hl * math.sqrt(0.563 * slope * slope + 0.004)
         r2 = 1.1 * (setup + swash / 2)
         setup = 1.1 * setup
     return {"setup": setup, "swash": max(r2 - setup, 0.0), "r2": r2, "iribarren": iribarren}

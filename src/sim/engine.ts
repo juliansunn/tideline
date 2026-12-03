@@ -1,0 +1,913 @@
+// The viewer's state and frame loop: tide clock, wave clock, flooding,
+// runup, the "what if" sandbox and HUD text. UI-agnostic: React renders the
+// snapshot this emits and calls its setters.
+
+import { TideChart } from './chart';
+import { findOceanSeeds, flood, markIntertidal, reachMask, MAX_SWASH_M, type FloodScratch } from './flood';
+import { shiftGrid } from './shift';
+import { bakeLight, type LightMap } from './lighting';
+import { surfFocus, type Focus } from './focus';
+import { surfRange } from '../lib/impactMap';
+import { attachOrbit } from './orbit';
+import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
+import { Scene, type Quality } from './scene';
+import { moonPhase } from './astro';
+import { CLEAR, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
+import type { RegionInfo, TideWindow, WavesPayload } from './types';
+import {
+  bakeWaveField, combinedHs, downsample, peakPeriod, swellsAt, travelVector,
+  type MarineHourLike, type Swell, type WaveGrid,
+} from './waves';
+
+const ft = (m: number, digits = 1) => `${(m / FT).toFixed(digits)} ft`;
+const signedFt = (m: number) => `${m >= 0 ? '+' : '−'}${Math.abs(m / FT).toFixed(1)} ft`;
+const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+export const compass = (deg: number) => COMPASS[Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
+const SPREAD_K = 0.07; // must match the shader: each slot's two components
+/** Rebake when the tide moves this far (m), or period/direction change this much. */
+const BAKE_LEVEL = 0.4;
+const BAKE_PERIOD = 0.5;
+const BAKE_DIR = 4;
+const TAU = 2 * Math.PI;
+
+export type Mode = 'live' | 'paused' | 'playing';
+export type Layers = { imagery: boolean; intertidal: boolean; swash: boolean; focus: boolean };
+/** Sandbox overrides. null = use live data. */
+export type Sim = { tide: number | null; surge: number; waves: Swell | null; weather: Partial<Weather> | null };
+export type QualityMode = 'auto' | 0 | 1 | 2;
+const QUALITY: Quality[] = [
+  { dpr: 2, waterGrid: 420, terrainStep: 1 },
+  { dpr: 1, waterGrid: 300, terrainStep: 1 },
+  { dpr: 0.75, waterGrid: 200, terrainStep: 2 },
+];
+const QUALITY_NAMES = ['High', 'Medium', 'Low'];
+type WeatherRow = { t: number; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null; airC?: number | null; code?: number | null };
+
+export type Snapshot = {
+  when: string;
+  rel: string;
+  mode: Mode;
+  tide: string;
+  trend: string;
+  waves: string;
+  swells: string;
+  buoy: string;
+  runup: string;
+  reach: string;
+  status: { tone: '' | 'low' | 'high'; text: string };
+  level: number;
+  wave: Swell; // the primary swell now (live or simulated), for the sandbox sliders
+  shelter: number;
+  sim: Sim;
+  simulated: boolean;
+  datums: { mhhw: number; msl: number };
+  weather: string;
+  sunText: string;
+  wx: Weather; // weather now (live or simulated), for the sandbox sliders
+  quality: { mode: QualityMode; level: string; fps: number };
+  exag: number;
+  waveExag: number;
+  waveSpeed: number;
+  layers: Layers;
+  hasImagery: boolean;
+  probe: null | { left: number; top: number; elev: string; state: string; spans: string; surf?: string };
+};
+
+export type EngineData = {
+  info: RegionInfo;
+  elev: Float32Array;
+  tides: TideWindow;
+  waves: WavesPayload | { error: string };
+  imagery: HTMLImageElement | HTMLCanvasElement | null;
+  /** Explore mode: a streamed 3×3 tile window (see world.ts). */
+  explore?: { waveFactor: number };
+  /** WebGPU bakes available: solve refraction on a 2× finer grid. */
+  fineWaves?: boolean;
+};
+
+export type Tier = 'high' | 'medium';
+export function pickTier(): Tier {
+  const small = Math.min(window.innerWidth, window.innerHeight) < 700;
+  return small || (navigator.maxTouchPoints > 0 && window.innerWidth < 1100) ? 'medium' : 'high';
+}
+
+type Slots = Array<Swell | null>;
+
+export class Engine {
+  readonly scene: Scene;
+  private chart: TideChart;
+  private tides: TideWindow;
+  private waves: WavesPayload | null;
+  private info: RegionInfo;
+  private elev: Float32Array;
+  private seeds: Int32Array;
+  private mask: Uint8Array;
+  private reachMhhw: Uint8Array; // cells the sea reaches at mean higher high water
+  private scratch: FloodScratch = {};
+  // Flood fills run in the worker once it has the terrain (terrainVer).
+  private terrainVer = 0;
+  private workerHasTerrain = false;
+  private floodPending = false;
+  private floodId = 0;
+  private focusPending = false;
+  private focusId = 0;
+  /** Last wave bake: WebGPU or CPU, and how long it took (all swells). */
+  bakeInfo: { gpu: boolean; ms: number } | null = null;
+  private cellM: number;
+  private cleanups: Array<() => void> = [];
+  private raf = 0;
+  private prev = 0;
+  private lastHud = 0;
+  private lastProbe = 0;
+  private lastSwells = 0;
+  private reduceMotion: boolean;
+  private probeAt: { x: number; y: number; cell: number } | null = null;
+  private probeText: Snapshot['probe'] = null;
+  /** Latest breaking heights along the shore (for tapping the waterline). */
+  private shoreFocus: Focus | null = null;
+  private forecast: MarineHourLike[] = [];
+  private calib = 1;
+  private slots: Slots = [null, null, null];
+  /** Latest refraction field per slot (kept for the surf-focus overlay). */
+  private fields: Array<Float32Array | null> = [null, null, null];
+  private focusKey = '';
+  private lastFocus = 0;
+  private waveGrid: WaveGrid;
+  private waveFactor: number;
+  private reachTimer = 0;
+  private worker: Worker | null = null;
+  private bakeId = 0;
+  private freshFields = false;
+  private bakePending = false;
+  private bakedKey = '';
+  private lightId = 0;
+  private lightTimer = 0;
+  private waveClock = 0;
+  private phaseAcc = new Float64Array(6);
+  private weatherRows: WeatherRow[] = [];
+  private lat: number;
+  private lon: number;
+  private lightPending = false;
+  private litKey: [number, number, number] = [0, 1, 0];
+  private qualityMode: QualityMode = 'auto';
+  private qualityLevel = 0;
+  private baseTerrainStep = 1;
+  private frames = 0;
+  private fpsWindowStart = 0;
+  private fps = 60;
+  private lastQualityChange = 0;
+  private goodSince = 0;
+  private fmt: { clock: Intl.DateTimeFormat; hm: Intl.DateTimeFormat; dayHm: Intl.DateTimeFormat };
+
+  t = Date.now() / 1000;
+  mode: Mode = 'live';
+  speed = 3600;
+  waveSpeed = 1;
+  shelter: number;
+  sim: Sim = { tide: null, surge: 0, waves: null, weather: null };
+  level = 0;
+  runup = 0;
+  private floodedLevel = NaN;
+  private floodedRunup = NaN;
+  private lastFlood = 0;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    chartCanvas: HTMLCanvasElement,
+    data: EngineData,
+    private onSnapshot: (s: Snapshot) => void,
+  ) {
+    const { info, elev, tides } = data;
+    const { region, terrain } = info;
+    this.info = info;
+    this.elev = elev;
+    this.tides = tides;
+    this.waves = 'error' in data.waves ? null : data.waves;
+    const { width, height } = terrain;
+    const extent: [number, number] = [terrain.cell_m[0] * (width - 1), terrain.cell_m[1] * (height - 1)];
+    this.cellM = Math.min(...terrain.cell_m);
+    this.shelter = this.waves?.shelter ?? region.shelter;
+    const tz = region.time_zone;
+    this.fmt = {
+      clock: new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }),
+      hm: new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit' }),
+      dayHm: new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit' }),
+    };
+
+    const tier = pickTier();
+    this.lat = (region.bbox[1] + region.bbox[3]) / 2;
+    this.lon = (region.bbox[0] + region.bbox[2]) / 2;
+    this.qualityLevel = tier === 'high' ? 0 : 1;
+    this.waveFactor = data.explore?.waveFactor ?? (tier === 'high' ? (data.fineWaves ? 1 : 2) : data.fineWaves ? 2 : 3);
+    this.waveGrid = downsample(elev, width, height, terrain.cell_m, this.waveFactor);
+    const scene = new Scene(canvas, {
+      elev, width, height, extent,
+      waveGrid: [this.waveGrid.width, this.waveGrid.height],
+      waterGrid: QUALITY[this.qualityLevel].waterGrid,
+      terrainStep: tier === 'high' && width * height <= 1_100_000 ? 1 : 2,
+    });
+    this.baseTerrainStep = scene.quality.terrainStep;
+    scene.setQuality({ ...QUALITY[this.qualityLevel], dpr: Math.min(window.devicePixelRatio || 1, QUALITY[this.qualityLevel].dpr), terrainStep: this.baseTerrainStep });
+    this.scene = scene;
+    scene.mhhw = region.datums.mhhw;
+    const [tx, tz_] = Scene.lonLatToWorld(region.bbox, extent, ...region.camera.target);
+    Object.assign(scene.camera, {
+      target: [tx, 0, tz_],
+      yaw: (-region.camera.heading * Math.PI) / 180,
+      pitch: (region.camera.pitch * Math.PI) / 180,
+      distance: region.camera.distance,
+    });
+    if (data.imagery) scene.setImagery(data.imagery);
+    if (data.explore) {
+      scene.setExplore(true);
+      scene.setGeo(region.bbox);
+    }
+
+    this.seeds = findOceanSeeds(elev, width, height);
+    this.mask = new Uint8Array(width * height * 2);
+    this.reachMhhw = reachMask(elev, width, height, this.seeds, region.datums.mhhw);
+
+    this.chart = new TideChart(chartCanvas, {
+      timeZone: tz,
+      onScrub: (t) => {
+        this.t = t;
+        this.mode = 'paused';
+        this.emit(true);
+      },
+    });
+    this.chart.setData(tides, region.datums);
+
+    this.cleanups.push(attachOrbit(scene));
+    const onTap = (e: Event) => {
+      const { x, y } = (e as CustomEvent<{ x: number; y: number }>).detail;
+      this.probe(x, y);
+    };
+    canvas.addEventListener('tap', onTap);
+    this.cleanups.push(() => canvas.removeEventListener('tap', onTap));
+
+    this.reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    this.startWorker();
+    this.level = this.computeLevel();
+    this.updateSwells();
+    this.recomputeRunup();
+    this.updateFlood(true, true); // first paint: flood now rather than wait for the worker
+    this.updateSky();
+    this.requestLight();
+    this.prev = performance.now();
+    this.raf = requestAnimationFrame(this.frame);
+  }
+
+  // --- explore mode ---
+  /** Swap the tide curve (explore mode re-blends stations as you travel). */
+  setTides(w: TideWindow, stationName?: string) {
+    this.tides = w;
+    if (stationName) this.info.region.tide_station_name = stationName;
+    this.chart.setData(w, this.info.region.datums);
+    this.emit(true);
+  }
+
+  imageryChanged() {
+    this.scene.imageryChanged();
+  }
+
+  /** The elevation array changed in place: re-derive everything built on it. */
+  terrainChanged() {
+    const { width, height, cell_m } = this.info.terrain;
+    this.scene.elevChanged();
+    this.waveGrid = downsample(this.elev, width, height, cell_m, this.waveFactor);
+    this.worker?.postMessage({ type: 'grid', grid: this.waveGrid });
+    // Ignore bakes in flight for the old terrain.
+    this.bakeId++;
+    this.bakePending = false;
+    this.bakedKey = '';
+    this.lightId++;
+    this.lightPending = false;
+    if (this.worker) {
+      // The worker re-derives seeds, the high-tide reach and the flood.
+      this.postTerrain();
+      this.updateFlood(true);
+    } else {
+      this.seeds = findOceanSeeds(this.elev, width, height);
+      this.updateFlood(true);
+      // The high-tide reach (for the intertidal band) is a second full flood:
+      // do it a frame later so one shift doesn't cost two floods at once.
+      clearTimeout(this.reachTimer);
+      this.reachTimer = window.setTimeout(() => {
+        this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.info.region.datums.mhhw);
+        this.updateFlood(true);
+      }, 60);
+    }
+    this.requestBake();
+    this.requestLight(true);
+    this.focusKey = '';
+    this.lastFocus = 0;
+  }
+
+  /** The tile window moved by (di, dj) tiles east/north: move the camera and the
+   *  baked fields with it so nothing on screen jumps. Call terrainChanged() after. */
+  shiftWorld(di: number, dj: number, tileM: [number, number], bbox: [number, number, number, number]) {
+    const t = this.scene.camera.target;
+    t[0] -= di * tileM[0];
+    t[2] += dj * tileM[1];
+    this.info.region.bbox = bbox;
+    this.scene.setGeo(bbox);
+    if (Math.abs(di) > 1 || Math.abs(dj) > 1) this.freshFields = true;
+    const { width: gw, height: gh } = this.waveGrid;
+    const gx = Math.round((di * gw) / 3), gy = Math.round((-dj * gh) / 3);
+    // Wave fields: a texture offset until the next bake (no copy, no upload).
+    this.scene.shiftWaves(gx / (gw - 1), gy / (gh - 1));
+    this.scene.setFocus(null, () => ''); // peak dots are placed in the old window; new ones follow the next bake
+    if (!this.worker) this.fields = this.fields.map((f) => (f ? shiftGrid(f, gw, gh, 4, gx, gy, 0) : null));
+    // Move the flood mask too, so the sea stays put until the worker re-floods.
+    const { width: W, height: H } = this.info.terrain;
+    shiftGrid(this.mask, W, H, 2, Math.round((di * W) / 3), Math.round((-dj * H) / 3), 0);
+    if (!this.worker) shiftGrid(this.reachMhhw, W, H, 1, Math.round((di * W) / 3), Math.round((-dj * H) / 3), 0);
+    this.scene.setMask(this.mask);
+    this.scene.shiftLight(di / 3, -dj / 3);
+    this.closeProbe();
+  }
+
+  // --- controls ---
+  togglePlay() {
+    this.mode = this.mode === 'playing' ? 'paused' : 'playing';
+    this.emit(true);
+  }
+  goLive() {
+    this.mode = 'live';
+    this.t = Date.now() / 1000;
+    this.emit(true);
+  }
+  setSpeed(s: number) {
+    this.speed = s;
+  }
+  setLayers(layers: Partial<Layers>) {
+    if (layers.imagery !== undefined) this.scene.useImagery = layers.imagery;
+    if (layers.intertidal !== undefined) this.scene.showIntertidal = layers.intertidal;
+    if (layers.focus !== undefined) {
+      this.scene.showFocus = layers.focus;
+      this.focusKey = '';
+      this.lastFocus = 0;
+    }
+    if (layers.swash !== undefined) {
+      this.scene.showSwash = layers.swash;
+      this.updateFlood(true);
+    }
+    this.emit(true);
+  }
+  setExag(x: number) {
+    this.scene.exag = x;
+    this.requestLight();
+    this.emit(true);
+  }
+  setWaveExag(x: number) {
+    this.scene.waveExag = x;
+    this.emit(true);
+  }
+  setWaveSpeed(x: number) {
+    this.waveSpeed = x;
+    this.emit(true);
+  }
+  trueScale() {
+    this.scene.exag = 1;
+    this.scene.waveExag = 1;
+    this.requestLight();
+    this.emit(true);
+  }
+  setShelter(x: number) {
+    this.shelter = x;
+    this.updateSwells();
+    this.recomputeRunup();
+    this.emit(true);
+  }
+  /** Sandbox: set the tide, a storm surge, or the waves yourself. */
+  setSim(sim: Partial<Sim>) {
+    Object.assign(this.sim, sim);
+    this.level = this.computeLevel();
+    this.updateSwells();
+    this.recomputeRunup();
+    this.updateFlood(true);
+    this.emit(true);
+  }
+  /** Sandbox: change one property of the waves, starting from what is showing now. */
+  setSimWave(w: Partial<Swell>) {
+    const base = this.sim.waves ?? this.primaryNow();
+    this.setSim({ waves: { ...base, ...w } });
+  }
+  /** Sandbox: override cloud, rain, wind or visibility. */
+  setSimWeather(w: Partial<Weather>) {
+    this.setSim({ weather: { ...(this.sim.weather ?? {}), ...w } });
+  }
+  setWeather(rows: WeatherRow[]) {
+    this.weatherRows = rows;
+    this.emit(true);
+  }
+  setQualityMode(mode: QualityMode) {
+    this.qualityMode = mode;
+    if (mode !== 'auto') this.applyQuality(mode);
+    this.emit(true);
+  }
+  resetSim() {
+    this.sim = { tide: null, surge: 0, waves: null, weather: null };
+    this.setSim({});
+  }
+  /** Open-Meteo hourly partitions for the region; calibrated to the buoy when it is live. */
+  setForecast(hours: MarineHourLike[]) {
+    this.forecast = hours;
+    this.calib = 1;
+    if (this.waves && Date.now() / 1000 - this.waves.observed < 6 * 3600) {
+      const hs = combinedHs(swellsAt(hours, this.waves.observed));
+      if (hs > 0.1) this.calib = Math.min(1.6, Math.max(0.6, this.waves.hs / hs));
+    }
+    this.updateSwells();
+    this.recomputeRunup();
+    this.emit(true);
+  }
+  closeProbe() {
+    this.probeAt = null;
+    this.probeText = null;
+    this.emit(true);
+  }
+
+  dispose() {
+    cancelAnimationFrame(this.raf);
+    clearTimeout(this.lightTimer);
+    this.worker?.terminate();
+    for (const c of this.cleanups) c();
+    this.chart.dispose();
+    this.scene.dispose();
+  }
+
+  // --- internals ---
+  private get slope() {
+    return this.waves?.beach_slope ?? this.info.region.beach_slope;
+  }
+
+  private computeLevel() {
+    if (this.sim.tide !== null) return this.sim.tide;
+    return (tideAt(this.tides.curve, this.t) ?? 0) + this.sim.surge;
+  }
+
+  /** Live offshore partitions in fixed slots: swell, secondary swell, wind sea. */
+  private liveSlots(): Slots {
+    const fc = swellsAt(this.forecast, this.t).map((s) => (s ? { ...s, h: s.h * this.calib } : null));
+    if (fc.some(Boolean)) return fc;
+    if (this.waves) return [{ h: this.waves.hs, period: this.waves.period ?? 12, from: this.waves.direction ?? 270 }, null, null];
+    return [{ h: 1.5, period: 12, from: 270 }, null, null];
+  }
+
+  private primaryNow(): Swell {
+    const s = this.slots.find(Boolean) ?? this.liveSlots().find(Boolean);
+    return { ...(s ?? { h: 1.5, period: 12, from: 270 }) };
+  }
+
+  private updateSwells() {
+    const slots: Slots = this.sim.waves ? [this.sim.waves, null, null] : this.liveSlots();
+    this.slots = slots;
+    // The refraction bake already shadows coves and bays, so the 3D waves only
+    // take a mild loss for directional spread; a stronger region "shelter"
+    // (a stand-in from before refraction) would count the same shadow twice.
+    const h3d = Math.max(this.shelter, 0.85);
+    this.scene.swells = slots.map((s) => (s && s.h > 0.01 ? { h: s.h * h3d, period: s.period, dir: travelVector(s.from) } : null));
+    const wind = slots[2];
+    this.scene.chop = wind ? Math.min(0.35, wind.h * 0.25) : 0.05;
+    this.requestBake();
+  }
+
+  private bakeKey() {
+    // GPU bakes are ~4× faster, so re-bake on half the change.
+    const q = this.bakeInfo?.gpu ? 0.5 : 1;
+    return [Math.round(this.level / (BAKE_LEVEL * q)), ...this.slots.map((s) =>
+      s ? `${Math.round(s.period / (BAKE_PERIOD * q))}:${Math.round(s.from / (BAKE_DIR * q))}` : '-')].join('|');
+  }
+
+  private startWorker() {
+    try {
+      this.worker = new Worker(new URL('./waveWorker.ts', import.meta.url), { type: 'module' });
+      if (location.search.includes('cpubake')) this.worker.postMessage({ type: 'cpuOnly' });
+      if (location.search.includes('flatrunup')) this.worker.postMessage({ type: 'flatRunup' });
+      this.worker.postMessage({ type: 'grid', grid: this.waveGrid });
+      this.postTerrain();
+      this.worker.onmessage = (e: MessageEvent) => {
+        const m = e.data;
+        if (m.kind === 'focus') {
+          this.focusPending = false;
+          if (m.id !== this.focusId) return;
+          if (!m.focus) { this.focusKey = ''; return; } // fields not ready yet: ask again
+          this.shoreFocus = m.focus;
+          this.scene.setFocus(m.focus, (h) => surfRange(h / 0.3048));
+          if (this.scene.showSwash) this.updateFlood(true); // runup now varies along the shore
+          return;
+        }
+        if (m.kind === 'flood') {
+          this.floodPending = false;
+          if (m.ver !== this.terrainVer || m.id !== this.floodId) return;
+          this.mask = m.mask;
+          this.scene.setMask(m.mask);
+          this.floodedLevel = m.level;
+          this.floodedRunup = m.runup;
+          return;
+        }
+        if (m.kind === 'waves') {
+          this.bakeInfo = { gpu: !!m.gpu, ms: Math.round(m.ms) };
+          if (m.id !== this.bakeId) return;
+          this.gotFields(m.fields);
+          this.bakePending = false;
+          this.requestBake();
+        } else if (m.kind === 'light') {
+          if (m.id === this.lightId) this.scene.setLight(m.map as LightMap);
+          this.lightPending = false;
+          this.requestLight(false);
+        }
+      };
+      this.worker.onerror = (err) => {
+        console.warn('[waves] worker failed', err.message);
+        this.worker = null;
+        this.workerHasTerrain = false;
+        this.floodPending = false;
+        this.terrainChanged();
+        this.bakePending = false;
+        this.bakedKey = '';
+        this.requestBake();
+        this.lightPending = false;
+        this.requestLight();
+      };
+    } catch {
+      this.worker = null;
+    }
+  }
+
+  private requestBake() {
+    // Not while too high up for waves, nor while the window is still loading
+    // (each tile would trigger another bake and another cross-fade).
+    if (this.bakePending || this.scene.waveFade <= 0 || !this.scene.tilesComplete) return;
+    const key = this.bakeKey();
+    if (key === this.bakedKey) return;
+    this.bakedKey = key;
+    this.bakePending = true;
+    const id = ++this.bakeId;
+    const level = this.level;
+    const swells = this.slots.map((s) => (s ? { period: s.period, from: s.from } : null));
+    if (this.worker) this.worker.postMessage({ type: 'bake', id, level, swells });
+    else
+      setTimeout(() => {
+        this.gotFields(swells.map((s) => (s ? bakeWaveField(this.waveGrid, level, s.period, s.from) : null)));
+        this.bakePending = false;
+        this.requestBake();
+      }, 0);
+  }
+
+  private gotFields(fields: Array<Float32Array | null>) {
+    // After a jump the old fields belong to another place: no cross-fade.
+    this.scene.setWaveFields(fields, this.freshFields);
+    this.freshFields = false;
+    fields.forEach((f, i) => f && (this.fields[i] = f));
+    this.focusKey = '';
+  }
+
+  /** Recompute where waves focus along the shore when the waves or tide change. */
+  private updateFocus(nowMs: number) {
+    // Needed for the peaks and for the local runup (swash layer).
+    if (!this.scene.showFocus && !this.scene.showSwash) return;
+    if (this.scene.waveFade <= 0) return;
+    if (this.focusPending || nowMs - this.lastFocus < (this.worker ? 500 : 1500)) return;
+    const sw = this.scene.swells;
+    const key = [Math.round(this.level * 5), ...sw.map((s) => (s ? Math.round(Math.log(s.h) * 10) : '-'))].join('|');
+    if (key === this.focusKey || !this.fields.some(Boolean)) return;
+    this.focusKey = key;
+    this.lastFocus = nowMs;
+    const swells = sw.map((s) => (s ? { h: s.h, period: s.period } : null));
+    if (this.worker) {
+      // The worker searches its copy of the fields and keeps the local runup.
+      this.focusPending = true;
+      this.worker.postMessage({ type: 'focus', id: ++this.focusId, level: this.level, swells });
+      return;
+    }
+    const focus = surfFocus(this.waveGrid, this.level, this.fields, swells);
+    this.shoreFocus = focus;
+    this.scene.setFocus(focus, (h) => surfRange(h / 0.3048));
+  }
+
+  /** Re-bake shadows for the current key light (sun or moon). Keeps at most one bake in flight. */
+  private requestLight(force = true) {
+    if (this.lightPending) return;
+    const k = this.scene.sky.key;
+    const d = k[0] * this.litKey[0] + k[1] * this.litKey[1] + k[2] * this.litKey[2];
+    if (!force && d > Math.cos((1.5 * Math.PI) / 180)) return;
+    this.litKey = [...k];
+    this.lightPending = true;
+    const id = ++this.lightId;
+    const { width, height, cell_m } = this.info.terrain;
+    const sun: [number, number, number] = [...k];
+    const args = { elev: this.elev, width, height, cell: cell_m, exag: this.scene.exag, sun };
+    if (this.worker) this.worker.postMessage({ type: 'light', id, ...args, elev: this.workerHasTerrain ? undefined : this.elev });
+    else
+      this.lightTimer = window.setTimeout(() => {
+        this.scene.setLight(bakeLight(args.elev, width, height, cell_m, args.exag, sun));
+        this.lightPending = false;
+      }, 0);
+  }
+
+  private weatherNow(): Weather {
+    const live = weatherAt(this.weatherRows, this.t) ?? CLEAR;
+    return { ...live, ...(this.sim.weather ?? {}) };
+  }
+
+  private updateSky() {
+    const sun = sunPosition(this.t, this.lat, this.lon);
+    const moon = moonPosition(this.t, this.lat, this.lon);
+    const w = this.weatherNow();
+    this.scene.sky = skyState(sun, moon, moonPhase(this.t), w);
+    this.scene.moonNorth = toWorld({ alt: this.lat, az: 0 });
+    const wind = w.windMs;
+    const sea = this.slots[2];
+    this.scene.chop = Math.min(0.45, Math.max(sea ? sea.h * 0.25 : 0.05, wind / 30));
+  }
+
+  private applyQuality(level: number) {
+    this.qualityLevel = level;
+    const q = QUALITY[level];
+    this.scene.setQuality({ dpr: Math.min(window.devicePixelRatio || 1, q.dpr), waterGrid: q.waterGrid, terrainStep: level === 2 ? 2 : this.baseTerrainStep });
+    this.lastQualityChange = performance.now();
+  }
+
+  /** Frame-time governor: step quality down below ~40 fps, back up after a steady 57+. */
+  private govern(nowMs: number) {
+    this.frames++;
+    if (!this.fpsWindowStart) this.fpsWindowStart = nowMs;
+    const span = nowMs - this.fpsWindowStart;
+    if (span < 1500) return;
+    this.fps = (this.frames * 1000) / span;
+    this.frames = 0;
+    this.fpsWindowStart = nowMs;
+    if (this.qualityMode !== 'auto' || document.hidden) return;
+    if (nowMs - this.lastQualityChange < 3000) return;
+    if (this.fps < 40 && this.qualityLevel < 2) {
+      this.applyQuality(this.qualityLevel + 1);
+      this.goodSince = 0;
+    } else if (this.fps > 57 && this.qualityLevel > 0) {
+      if (!this.goodSince) this.goodSince = nowMs;
+      else if (nowMs - this.goodSince > 8000) {
+        this.applyQuality(this.qualityLevel - 1);
+        this.goodSince = 0;
+      }
+    } else this.goodSince = 0;
+  }
+
+  private sunText(): string {
+    const { hm } = this.fmt;
+    const alt = (t: number) => sunPosition(t, this.lat, this.lon).alt;
+    const up = alt(this.t) > -0.83;
+    for (let dt = 600; dt <= 26 * 3600; dt += 600) {
+      const a = alt(this.t + dt);
+      if (up ? a <= -0.83 : a > -0.83) return `${up ? 'Sunset' : 'Sunrise'} ${hm.format(new Date((this.t + dt) * 1000))}`;
+    }
+    return up ? 'Sun up all day' : 'Sun down all day';
+  }
+
+  private recomputeRunup() {
+    const live = this.slots.filter((s): s is Swell => !!s);
+    this.runup = stockdon(combinedHs(live) * this.shelter, peakPeriod(live), this.slope).r2;
+  }
+
+  /** Give the worker a copy of the heights (it floods and bakes light from it). */
+  private postTerrain() {
+    if (!this.worker) return;
+    const { width, height } = this.info.terrain;
+    const elev = this.elev.slice();
+    this.terrainVer++;
+    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, width, height, mhhw: this.info.region.datums.mhhw }, [elev.buffer]);
+    this.workerHasTerrain = true;
+  }
+
+  private updateFlood(force = false, sync = false) {
+    const now = performance.now();
+    const runup = this.scene.showSwash ? this.runup : 0;
+    if (force) this.floodedLevel = NaN; // re-flood as soon as the worker is free
+    const moved = !(Math.abs(this.level - this.floodedLevel) <= 0.004) || runup !== this.floodedRunup;
+    if (this.worker && this.workerHasTerrain && !sync) {
+      // One fill in flight; the next frame asks again if the level moved meanwhile.
+      if (this.floodPending || !moved) return;
+      this.floodPending = true;
+      this.worker.postMessage({ type: 'flood', id: ++this.floodId, ver: this.terrainVer, level: this.level, runup, maxSwash: Math.ceil(MAX_SWASH_M / this.cellM) });
+      return;
+    }
+    if (!force && (!moved || now - this.lastFlood < 45)) return;
+    const { width, height } = this.info.terrain;
+    flood(this.elev, width, height, this.seeds, this.level, runup, Math.ceil(MAX_SWASH_M / this.cellM), this.mask, this.scratch);
+    // R: 255 sea now, INTERTIDAL dry now but reached by the sea at MHHW, 0 otherwise.
+    const m = this.mask;
+    markIntertidal(m, this.reachMhhw);
+    this.scene.setMask(m);
+    this.floodedLevel = this.level;
+    this.floodedRunup = runup;
+    this.lastFlood = now;
+  }
+
+  private probe(x: number, y: number) {
+    const hit = this.scene.pick(x, y);
+    if (!hit) return this.closeProbe();
+    this.probeAt = { x, y, cell: hit.cell };
+    this.renderProbe();
+    this.emit(true);
+  }
+
+  /** Breaking waves at the nearest stretch of waterline within ~250 m of a cell. */
+  private surfAt(cell: number): string | undefined {
+    const f = this.shoreFocus;
+    if (!f || this.scene.waveFade <= 0) return undefined;
+    const { width, height } = this.scene;
+    const [ex, ez] = this.scene.extent;
+    const u = (cell % width) / (width - 1), v = Math.floor(cell / width) / (height - 1);
+    let best = -1, bd = 250;
+    for (let i = 0; i < f.points.length; i += 3) {
+      const d = Math.hypot((f.points[i] - u) * ex, (f.points[i + 1] - v) * ez);
+      if (d < bd) { bd = d; best = i; }
+    }
+    if (best < 0) return undefined;
+    const h = f.points[best + 2];
+    const peak = f.peaks.some((p) => Math.hypot((p.u - f.points[best]) * ex, (p.v - f.points[best + 1]) * ez) < 200);
+    const rel = f.median > 0 ? h / f.median : 1;
+    const vs = rel > 1.25 ? 'bigger than most of this coast' : rel < 0.75 ? 'smaller than most of this coast' : 'about average for this coast';
+    return `Waves breaking here: ${surfRange(h / 0.3048)}, ${vs}${peak ? ' · a surf peak' : ''}.`;
+  }
+
+  private renderProbe() {
+    if (!this.probeAt) return;
+    const { x, y, cell } = this.probeAt;
+    const { hm, dayHm } = this.fmt;
+    const e = this.elev[cell];
+    const water = this.mask[cell * 2] === 255;
+    const swash = this.mask[cell * 2 + 1] > 0;
+    let state: string;
+    if (water) state = `Under ${ft(this.level - e)} of water`;
+    else if (swash) state = 'In the wave runup zone';
+    else if (e < this.level) state = 'Below sea level but cut off from the sea';
+    else state = `Dry, ${ft(e - this.level)} above the water`;
+    const day = this.tides.curve.filter((p) => p.t >= this.t && p.t <= this.t + 24 * 3600);
+    const spans = wetSpans(day, e);
+    const reach = wetSpans(day, e, this.runup);
+    const fmtSpan = ([a, b]: [number, number]) => `${dayHm.format(new Date(a * 1000))}–${hm.format(new Date(b * 1000))}`;
+    let text: string;
+    if (e < -0.5) text = 'Always under water.';
+    else if (spans.length) text = `Next 24 h, tide covers it: ${spans.slice(0, 2).map(fmtSpan).join(', ')}.`;
+    else if (reach.length && this.runup > 0) text = `Tide stays below it, but waves reach it: ${reach.slice(0, 2).map(fmtSpan).join(', ')}.`;
+    else text = 'Stays dry for the next 24 h at these waves.';
+    this.probeText = {
+      left: Math.min(window.innerWidth - 262, Math.max(12, x + 12)),
+      top: Math.min(window.innerHeight - 160, Math.max(12, y - 20)),
+      elev: `${ft(e)} · ${e.toFixed(2)} m`,
+      state,
+      spans: text,
+      surf: this.surfAt(cell),
+    };
+  }
+
+  private emit(force = false) {
+    const now = performance.now();
+    if (!force && now - this.lastHud < 200) return;
+    this.lastHud = now;
+    const { region } = this.info;
+    const datums = region.datums;
+    const { clock, hm } = this.fmt;
+    const t = this.t;
+    const diffH = (t - Date.now() / 1000) / 3600;
+    const rel = this.mode === 'live' ? 'Live'
+      : Math.abs(diffH) < 0.1 ? 'Now'
+      : `${diffH > 0 ? 'in' : ''} ${Math.abs(diffH).toFixed(1)} h${diffH < 0 ? ' ago' : ''}`.trim();
+    const trend = tideTrend(this.tides.turns, t);
+    const live = this.slots.filter((s): s is Swell => !!s);
+    const hs = combinedHs(live);
+    const simulated = this.sim.tide !== null || this.sim.surge !== 0 || this.sim.waves !== null || this.sim.weather !== null;
+    const wx = this.weatherNow();
+    const sky = wx.rainMm > 2 ? 'Rain' : wx.rainMm > 0.2 ? 'Showers' : wx.cloud > 0.85 ? 'Overcast' : wx.cloud > 0.5 ? 'Mostly cloudy' : wx.cloud > 0.2 ? 'Partly cloudy' : this.scene.sky.night > 0.5 ? 'Clear night' : 'Clear';
+    const weather = `${sky} · wind ${Math.round(wx.windMs * 1.944)} kt ${compass(wx.windFrom)}${wx.visKm < 5 ? ` · fog, ${wx.visKm.toFixed(1)} km` : ''}`;
+    let buoy: string;
+    if (this.sim.waves) buoy = 'Your waves';
+    else if (this.forecast.length)
+      buoy = `Forecast${this.calib !== 1 ? `, ×${this.calib.toFixed(2)} to match buoy ${this.waves?.buoy}` : ''}`;
+    else if (this.waves) {
+      const w = this.waves;
+      const age = Math.round((Date.now() / 1000 - w.observed) / 60);
+      buoy = `Buoy ${w.buoy}, ${age < 90 ? `${age} min` : `${Math.round(age / 60)} h`} ago`;
+    } else buoy = 'No buoy nearby';
+    const swells = live.map((s) => `${s.h.toFixed(1)} m ${Math.round(s.period)} s ${compass(s.from)}`).join(' · ');
+    let status: Snapshot['status'];
+    if (this.level < 0) status = { tone: 'low', text: 'Minus tide: reefs and tidepools below the low-water line are exposed.' };
+    else if (this.level + this.runup > datums.mhhw + 0.6) status = { tone: 'high', text: 'Waves are running well above the usual high-tide line. Watch the cliff bases.' };
+    else if (this.level > datums.mhhw) status = { tone: 'high', text: 'Above the average higher high tide.' };
+    else status = { tone: '', text: trend?.rising ? 'Tide coming in.' : 'Tide going out.' };
+    if (simulated) status = { ...status, text: `What-if: ${status.text}` };
+
+    this.onSnapshot({
+      when: clock.format(new Date(t * 1000)),
+      rel,
+      mode: this.mode,
+      tide: ft(this.level),
+      trend: this.sim.tide !== null ? 'Set by you'
+        : trend
+          ? `${trend.rising ? 'Rising' : 'Falling'} · ${trend.next.kind === 'H' ? 'high' : 'low'} ${ft(trend.next.h)} at ${hm.format(new Date(trend.next.t * 1000))}${this.sim.surge ? ` · surge +${ft(this.sim.surge)}` : ''}`
+          : '',
+      waves: `${hs.toFixed(1)} m`,
+      swells,
+      buoy,
+      runup: signedFt(this.runup),
+      reach: `Water reaches ${ft(this.level + this.runup)}`,
+      status,
+      level: this.level,
+      wave: this.primaryNow(),
+      shelter: this.shelter,
+      sim: { ...this.sim },
+      simulated,
+      datums: { mhhw: datums.mhhw, msl: datums.msl },
+      weather,
+      sunText: `${this.sunText()} · ${moonPhaseName(moonPhase(this.t))}`,
+      wx,
+      quality: { mode: this.qualityMode, level: QUALITY_NAMES[this.qualityLevel], fps: Math.round(this.fps) },
+      exag: this.scene.exag,
+      waveExag: this.scene.waveExag,
+      waveSpeed: this.waveSpeed,
+      layers: { imagery: this.scene.useImagery, intertidal: this.scene.showIntertidal, swash: this.scene.showSwash, focus: this.scene.showFocus },
+      hasImagery: this.scene.hasImagery,
+      probe: this.probeText,
+    });
+  }
+
+  /** Called each frame before the camera is settled (the aircraft flies here). */
+  onFrame: ((dt: number) => void) | null = null;
+  private camGround: number | null = null;
+  private camFloor: number | null = null;
+
+  /** Keep the orbit target on the ground and the eye above it, smoothly:
+   *  the target height follows the ground averaged over a patch that grows
+   *  with the camera distance (from high up, bumps don't move the view), and
+   *  eases there instead of snapping. The eye's floor rises quickly and
+   *  sinks slowly, so crossing a ridge doesn't make the view bob. */
+  private followGround(dt: number) {
+    const scene = this.scene, cam = scene.camera, exag = scene.exag;
+    const at = (x: number, z: number) => Math.max(scene.groundAt(x, z) ?? 0, this.level);
+    const ease = (cur: number | null, want: number, tau: number) => (cur === null || dt <= 0 ? want : cur + (want - cur) * (1 - Math.exp(-dt / tau)));
+    const [tx, , tz] = cam.target;
+    const r = Math.min(cam.distance * 0.15, 4000);
+    const g = (at(tx, tz) * 2 + at(tx + r, tz) + at(tx - r, tz) + at(tx, tz + r) + at(tx, tz - r)) / 6;
+    this.camGround = ease(this.camGround, g * exag, 0.3);
+    if (!scene.flying) cam.target[1] = this.camGround;
+    // The eye: the highest ground near it, plus a margin.
+    const [ex, ey, ez] = scene.eye();
+    const m = 80;
+    const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + (scene.flying ? 4 : 60);
+    this.camFloor = ease(this.camFloor, under, this.camFloor !== null && under > this.camFloor ? 0.12 : 0.8);
+    if (ey < this.camFloor) cam.pitch = Math.min(1.45, Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)));
+  }
+
+  private frame = (nowMs: number) => {
+    const dt = Math.min(0.1, Math.max(0, (nowMs - this.prev) / 1000));
+    this.prev = nowMs;
+    const { start, end } = this.tides;
+    if (this.mode === 'live') this.t = Date.now() / 1000;
+    else if (this.mode === 'playing') {
+      this.t += dt * this.speed;
+      if (this.t > end) this.t = start;
+    }
+    this.t = Math.min(end, Math.max(start, this.t));
+    this.level = this.computeLevel();
+    const scene = this.scene;
+    // Forecast partitions drift with the tide clock; refresh them a few times a second.
+    if (nowMs - this.lastSwells > (this.mode === 'playing' ? 150 : 1000)) {
+      this.lastSwells = nowMs;
+      this.updateSwells();
+      this.recomputeRunup();
+    } else this.requestBake();
+    // Wave clock: real seconds (optionally slowed), separate from the tide clock.
+    // Phase is integrated, so a changing period never makes crests jump.
+    const wdt = this.reduceMotion ? 0 : dt * this.waveSpeed;
+    this.waveClock += wdt;
+    this.slots.forEach((s, i) => {
+      if (!s) return;
+      const w = TAU / s.period;
+      this.phaseAcc[i * 2] = (this.phaseAcc[i * 2] + w * Math.sqrt(1 - SPREAD_K) * wdt) % TAU;
+      this.phaseAcc[i * 2 + 1] = (this.phaseAcc[i * 2 + 1] + w * Math.sqrt(1 + SPREAD_K) * wdt) % TAU;
+    });
+    scene.phases.set(this.phaseAcc);
+    scene.level = this.level;
+    scene.runup = this.runup;
+    this.updateSky();
+    this.requestLight(false);
+    this.govern(nowMs);
+    this.onFrame?.(dt);
+    this.followGround(dt);
+
+    this.updateFlood();
+    this.updateFocus(nowMs);
+    scene.render(this.waveClock);
+    this.chart.t = this.t;
+    this.chart.now = Date.now() / 1000;
+    this.chart.runup = scene.showSwash ? this.runup : 0;
+    this.chart.draw();
+    if (this.probeAt && nowMs - this.lastProbe > 400) {
+      this.lastProbe = nowMs;
+      this.renderProbe();
+    }
+    this.emit();
+    this.raf = requestAnimationFrame(this.frame);
+  };
+}
