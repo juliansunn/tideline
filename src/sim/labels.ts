@@ -126,6 +126,7 @@ export class Labels {
           if (this.labels.has(id)) continue;
           const ele = layer === 'mountain_peak' ? Number(p.ele_ft ?? 0) : 0;
           const text = (layer === 'mountain_peak' ? '▲ ' : '') + name + (ele ? ` ${ele.toLocaleString()} ft` : '');
+          this.sorted = null;
           this.labels.set(id, { id, name: text, kind, layer, rank: rankOf(layer, p), lat, lon, el: null, w: text.length * 6.8 + 12, h: null, hKey: -1, hidden: false, checked: -99 });
         }
       }
@@ -143,6 +144,7 @@ export class Labels {
       this.refs.delete(id);
       this.labels.get(id)?.el?.remove();
       this.labels.delete(id);
+      this.sorted = null;
     }
     this.tiles.delete(key);
   }
@@ -178,13 +180,13 @@ export class Labels {
     }
     const want = new Set(keys.flatMap((k) => this.tiles.get(k) ?? []));
     const eye = s.eyePos();
-    const w = s.canvas.clientWidth, h = s.canvas.clientHeight;
+    const w = s.cssW, h = s.cssH;
     const taken: Array<[number, number, number, number]> = [];
     const maxDist = Math.max(range * 5, 15000);
     // Heights are re-sampled when the window switches on or off.
     const hKey = s.nearOn ? 1 : 0;
     this.frame++;
-    const items = [...this.labels.values()].sort((a, b) => a.rank - b.rank);
+    const items = (this.sorted ??= [...this.labels.values()].sort((a, b) => a.rank - b.rank));
     let shown = 0;
     for (const l of items) {
       let visible = want.has(l.id) && shown < 45;
@@ -229,6 +231,8 @@ export class Labels {
   }
 
   private frame = 0;
+  /** Labels by rank; rebuilt when labels come or go. */
+  private sorted: Label[] | null = null;
 
   /** Whether terrain blocks the line from the eye to a point (local metres,
    *  y as drawn). Both are compared after the Earth's curvature drop, as the

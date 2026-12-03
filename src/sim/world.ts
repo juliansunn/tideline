@@ -6,10 +6,11 @@
 
 import { shiftGrid } from './shift';
 import { terrariumGrid } from './terrarium';
+import { budget } from './budget';
 
 export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
 const COARSE = { w: 360, h: 240 }; // the 3×3 block at 1/8 resolution
-const MAX_TILES = 30;
+const MAX_TILES = budget.worldTiles;
 
 export type WorldOpts = { band: number; dLon: number; dLat: number; ci: number; cj: number; navd88: number; res: 1 | 2; imgW: number; latRef: number };
 type Key = string;
@@ -166,7 +167,11 @@ export class World {
     if (m.size <= MAX_TILES) return;
     for (const k of m.keys()) {
       const [i, j] = k.split(',').map(Number);
-      if (Math.abs(i - this.ci) > 2 || Math.abs(j - this.cj) > 2) m.delete(k);
+      if (Math.abs(i - this.ci) > 2 || Math.abs(j - this.cj) > 2) {
+        const v = m.get(k);
+        if (v instanceof ImageBitmap) v.close(); // free the decoded pixels now, not at GC
+        m.delete(k);
+      }
       if (m.size <= MAX_TILES) break;
     }
   }

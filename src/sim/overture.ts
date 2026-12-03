@@ -31,16 +31,4 @@ export async function overtureTile(x: number, y: number): Promise<ArrayBuffer | 
   }
 }
 
-/** Overture features worth adding next to the OpenStreetMap ones: footprints from other sources. */
-export function isExtraBuilding(props: Record<string, unknown>) {
-  return props['@geometry_source'] !== 'OpenStreetMap' && props.is_underground !== true;
-}
-
-/** Height in metres from Overture's attributes (height, else floors, else a small default). */
-export function overtureHeight(props: Record<string, unknown>) {
-  const h = Number(props.height);
-  if (h > 0) return h;
-  const f = Number(props.num_floors);
-  if (f > 0) return f * 3.2;
-  return 6;
-}
+export { isExtraBuilding, overtureHeight } from './detailBuild';

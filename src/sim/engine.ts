@@ -29,6 +29,8 @@ const BAKE_LEVEL = 0.4;
 const BAKE_PERIOD = 0.5;
 const BAKE_DIR = 4;
 const TAU = 2 * Math.PI;
+/** Stands for a field the worker holds (see gotFields). */
+const HAVE_FIELD = new Float32Array(0);
 
 export type Mode = 'live' | 'paused' | 'playing';
 export type Layers = { imagery: boolean; intertidal: boolean; swash: boolean; focus: boolean };
@@ -274,8 +276,9 @@ export class Engine {
   terrainChanged() {
     const { width, height, cell_m } = this.info.terrain;
     this.scene.elevChanged();
-    this.waveGrid = downsample(this.elev, width, height, cell_m, this.waveFactor);
-    this.worker?.postMessage({ type: 'grid', grid: this.waveGrid });
+    // With a worker, it re-derives the wave grid from the heights it's sent
+    // (postTerrain); same size, so this.waveGrid's dimensions stay right.
+    if (!this.worker) this.waveGrid = downsample(this.elev, width, height, cell_m, this.waveFactor);
     // Ignore bakes in flight for the old terrain.
     this.bakeId++;
     this.bakePending = false;
@@ -499,6 +502,7 @@ export class Engine {
           return;
         }
         if (m.kind === 'flood') {
+          this.scratch = {}; // the worker floods from now on: free the first paint's buffers
           this.floodPending = false;
           if (m.ver !== this.terrainVer || m.id !== this.floodId) return;
           this.mask = m.mask;
@@ -523,6 +527,7 @@ export class Engine {
         console.warn('[waves] worker failed', err.message);
         this.worker = null;
         this.workerHasTerrain = false;
+        this.fields = [null, null, null];
         this.floodPending = false;
         this.terrainChanged();
         this.bakePending = false;
@@ -560,7 +565,10 @@ export class Engine {
     // After a jump the old fields belong to another place: no cross-fade.
     this.scene.setWaveFields(fields, this.freshFields);
     this.freshFields = false;
-    fields.forEach((f, i) => f && (this.fields[i] = f));
+    // The textures take the arrays (and free them once uploaded). Without a
+    // worker the fields are kept for the surf search here; with one, only
+    // that there are some (the worker searches its own copy).
+    fields.forEach((f, i) => f && (this.fields[i] = this.worker ? HAVE_FIELD : f));
     this.focusKey = '';
   }
 
@@ -675,7 +683,7 @@ export class Engine {
     const { width, height } = this.info.terrain;
     const elev = this.elev.slice();
     this.terrainVer++;
-    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, width, height, mhhw: this.info.region.datums.mhhw }, [elev.buffer]);
+    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, width, height, mhhw: this.info.region.datums.mhhw, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, [elev.buffer]);
     this.workerHasTerrain = true;
   }
 
@@ -762,7 +770,16 @@ export class Engine {
     };
   }
 
+  private fpsShown = 0;
+  /** Frame rate for the panel, moving only on changes of 3+ (it jitters). */
+  private shownFps() {
+    if (Math.abs(this.fps - this.fpsShown) >= 3) this.fpsShown = Math.round(this.fps);
+    return this.fpsShown;
+  }
+
   private emit(force = false) {
+    const r = (v: number, k: number) => Math.round(v * k) / k;
+    const roundSwell = (s: Swell) => s && { ...s, h: r(s.h, 100), period: r(s.period, 10), from: Math.round(s.from) };
     const now = performance.now();
     if (!force && now - this.lastHud < 200) return;
     this.lastHud = now;
@@ -813,16 +830,17 @@ export class Engine {
       runup: signedFt(this.runup),
       reach: `Water reaches ${ft(this.level + this.runup)}`,
       status,
-      level: this.level,
-      wave: this.primaryNow(),
+      // Rounded to what the panels show, so the view re-renders only on visible changes.
+      level: Math.round(this.level * 100) / 100,
+      wave: roundSwell(this.primaryNow()),
       shelter: this.shelter,
       sim: { ...this.sim },
       simulated,
       datums: { mhhw: datums.mhhw, msl: datums.msl },
       weather,
       sunText: `${this.sunText()} · ${moonPhaseName(moonPhase(this.t))}`,
-      wx,
-      quality: { mode: this.qualityMode, level: QUALITY_NAMES[this.qualityLevel], fps: Math.round(this.fps) },
+      wx: { ...wx, cloud: Math.round(wx.cloud * 100) / 100, rainMm: Math.round(wx.rainMm * 10) / 10, windMs: Math.round(wx.windMs * 10) / 10, windFrom: Math.round(wx.windFrom), visKm: Math.round(wx.visKm * 10) / 10 },
+      quality: { mode: this.qualityMode, level: QUALITY_NAMES[this.qualityLevel], fps: this.shownFps() },
       exag: this.scene.exag,
       waveExag: this.scene.waveExag,
       waveSpeed: this.waveSpeed,

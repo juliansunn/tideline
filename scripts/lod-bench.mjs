@@ -2,7 +2,8 @@
 // dev server, reporting frame times, time until everything wanted is loaded,
 // and every visible swap ("pop"): ground that jumps under a fixed point,
 // detail tiles rebuilt in view, horizon rings swapped, window tiles arriving.
-//   node scripts/lod-bench.mjs [--base URL] [--cpu 4] [--only name] [--out file.json]
+//   node scripts/lod-bench.mjs [--base URL] [--cpu 4] [--only name] [--out file.json] [--profile]
+// --profile: CPU-profile each run and print the main thread's top functions by self time.
 import { chromium } from 'playwright-core';
 import { writeFile } from 'node:fs/promises';
 
@@ -12,6 +13,43 @@ const BASE = opt('--base', 'http://localhost:3000');
 const CPU = Number(opt('--cpu', 1));
 const ONLY = opt('--only', '');
 const OUT = opt('--out', '');
+const PROFILE = argv.includes('--profile');
+
+// From a CDP CPU profile: busy stretches (no idle sample for > 50 ms) are the
+// stalls; within them, time per function, inclusive (once per sample) and self.
+function stalls(profile, n = 25) {
+  const byId = new Map(profile.nodes.map((nd) => [nd.id, nd]));
+  const parent = new Map();
+  for (const nd of profile.nodes) for (const c of nd.children ?? []) parent.set(c, nd.id);
+  const name = (nd) => { const cf = nd.callFrame; return (cf.functionName || '(anon)') + ' ' + cf.url.replace(/^.*\/(_next\/static\/chunks\/|src\/)/, '').replace(/%5B.*?%5D__/, '').slice(0, 40) + ':' + (cf.lineNumber + 1); };
+  const t = [], ids = profile.samples;
+  let now = profile.startTime;
+  for (let i = 0; i < ids.length; i++) { now += profile.timeDeltas[i] ?? 0; t.push(now); }
+  const idle = (i) => { const f = byId.get(ids[i]).callFrame.functionName; return f === '(idle)'; };
+  const incl = new Map(), self = new Map();
+  const runs = [];
+  let i = 0;
+  while (i < ids.length) {
+    if (idle(i)) { i++; continue; }
+    let j = i;
+    while (j + 1 < ids.length && !idle(j + 1)) j++;
+    const dur = (t[j] - t[i]) / 1000;
+    if (dur > 50) {
+      runs.push(Math.round(dur));
+      for (let k = i; k <= j; k++) {
+        const dt = ((t[k + 1] ?? t[k]) - t[k]) / 1000;
+        let nd = byId.get(ids[k]);
+        self.set(name(nd), (self.get(name(nd)) ?? 0) + dt);
+        const seen = new Set();
+        for (let id = ids[k]; id != null; id = parent.get(id)) { const nm = name(byId.get(id)); if (!seen.has(nm)) { seen.add(nm); incl.set(nm, (incl.get(nm) ?? 0) + dt); } }
+      }
+    }
+    i = j + 1;
+  }
+  const top = (m) => [...m].filter(([k]) => !k.startsWith('(root)')).sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, v]) => [Math.round(v), k]);
+  runs.sort((a, b) => b - a);
+  return { stalls: runs.length, stallMs: runs.reduce((a, b) => a + b, 0), worst: runs.slice(0, 8), incl: top(incl), self: top(self) };
+}
 const SC = '36.9547,-122.0251'; // Santa Cruz: town, cliffs, hills behind
 
 // Each run: where to start, then a camera path (t in 0..1 → camera), then a hold.
@@ -30,7 +68,9 @@ async function run(browser, r) {
   page.on('console', (m) => { if (m.text().startsWith('POPS')) console.log(r.name, m.text()); });
   let reqs = 0, bytes = 0;
   page.on('response', async (res) => { reqs++; bytes += Number(res.headers()['content-length'] ?? 0); });
-  if (CPU > 1) { const s = await ctx.newCDPSession(page); await s.send('Emulation.setCPUThrottlingRate', { rate: CPU }); }
+  const cdp = await ctx.newCDPSession(page);
+  if (CPU > 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
+  if (PROFILE) { await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', { interval: 500 }); await cdp.send('Profiler.start'); }
   const t0 = Date.now();
   await page.goto(BASE + '/explore/' + r.at, { timeout: 120000 });
   await page.waitForFunction(() => window.__tideline?.scene?.farField && window.__tlStats, null, { timeout: 120000 });
@@ -117,7 +157,10 @@ async function run(browser, r) {
       heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null,
     };
   }, { secs: r.secs, hold: r.hold, path: r.path ?? null });
+  let profile;
+  if (PROFILE) profile = stalls((await cdp.send('Profiler.stop')).profile);
   await ctx.close();
+  if (profile) console.log(r.name + ' stalls: ' + profile.stalls + ', ' + profile.stallMs + ' ms, worst ' + profile.worst.join(' ') + '\n inclusive:\n' + profile.incl.map(([ms, k]) => '  ' + ms + '  ' + k).join('\n') + '\n self:\n' + profile.self.map(([ms, k]) => '  ' + ms + '  ' + k).join('\n'));
   return { run: r.name, firstViewS: +firstView.toFixed(1), ...res, reqs, MB: +(bytes / 1e6).toFixed(1), errors: errors.slice(0, 3) };
 }
 

@@ -13,6 +13,8 @@ import { gridMeshHeight } from './meshHeight';
 import { stats } from './stats';
 import { GDRAW_GLSL } from './groundMap';
 import { hostOf, loads } from './loadQueue';
+import { budget } from './budget';
+import { gpuOnly } from './gpuOnly';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const IMAGERY = (z: number, x: number, y: number) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
@@ -316,7 +318,7 @@ type Ring = {
 };
 
 type CachedTile = { elev: Float32Array | null; img: ImageBitmap | null };
-const MAX_CACHE = 400;
+const MAX_CACHE = budget.farTiles;
 /** Seconds a ring takes to blend in (or out). */
 const MORPH_S = 0.8;
 const ease = (t: number) => t * t * (3 - 2 * t);
@@ -396,7 +398,7 @@ export class FarField {
       mat.polygonOffset = true;
       mat.polygonOffsetFactor = 1 + this.rings.length;
       mat.polygonOffsetUnits = 4 * (1 + this.rings.length);
-      const mesh = new THREE.Mesh(gridGeometry(grid), mat);
+      const mesh = new THREE.Mesh(gpuOnly(gridGeometry(grid)), mat);
       mesh.frustumCulled = false;
       mesh.visible = false;
       this.group.add(mesh);
@@ -409,7 +411,7 @@ export class FarField {
       for (let cj = 0; cj < CHUNKS; cj++) for (let ci = 0; ci < CHUNKS; ci++) {
         const i0 = Math.floor((ci * (grid - 1)) / CHUNKS), i1 = Math.floor(((ci + 1) * (grid - 1)) / CHUNKS);
         const j0 = Math.floor((cj * (grid - 1)) / CHUNKS), j1 = Math.floor(((cj + 1) * (grid - 1)) / CHUNKS);
-        const cm = new THREE.Mesh(gridBlock(grid, i0, i1, j0, j1), mat);
+        const cm = new THREE.Mesh(gpuOnly(gridBlock(grid, i0, i1, j0, j1)), mat);
         cm.frustumCulled = false;
         cm.visible = false;
         cm.renderOrder = mesh.renderOrder;
@@ -609,7 +611,8 @@ export class FarField {
     got.forEach((t, i) => {
       const tx = i % r.n, ty = Math.floor(i / r.n);
       if (t.elev) for (let y = 0; y < T; y++) elev.set(t.elev.subarray(y * T, y * T + T), (ty * T + y) * size + tx * T);
-      if (t.img) { ctx.drawImage(t.img, tx * T, ty * T, T, T); imgs++; }
+      // (width 0: evicted from the cache and closed while this waited)
+      if (t.img?.width) { ctx.drawImage(t.img, tx * T, ty * T, T, T); imgs++; }
     });
     const Z = 2 ** r.z;
     const merc = [x0 / Z, y0 / Z, (x0 + r.n) / Z, (y0 + r.n) / Z] as const;

@@ -9,23 +9,21 @@
 // first; trees only on the tiles next to the camera target.
 
 import * as THREE from 'three';
-import { VectorTile } from '@mapbox/vector-tile';
-import { PbfReader } from 'pbf';
 import { COMMON } from './shaders';
-import { isExtraBuilding, overtureHeight, overtureTile } from './overture';
-import { CANOPY_PX, canopySpots, fetchCanopy } from './canopy';
+import { overtureTile } from './overture';
+import { fetchCanopy } from './canopy';
+import { buildTile, GROUND_N, type BuildInput, type BuildOutput } from './detailBuild';
 import type { Scene } from './scene';
 import { stats } from './stats';
 import { Cancelled, hostOf, loads } from './loadQueue';
 import { GROUND_MAP_GLSL } from './groundMap';
+import { budget } from './budget';
+import { gpuOnly } from './gpuOnly';
 
 const Z = 14;
-const MAX_TREES = 12000;
-/** Canopy area per drawn tree (m²): roughly one rendered crown. */
-const M2_PER_TREE = 110;
-const MAX_TILES = 70;
+const MAX_TILES = budget.detailTiles;
 /** Tiles out to this many from the centre one (7×7 at most). */
-const MAX_RING = 3;
+const MAX_RING = budget.detailRing;
 /** Trees thin out past this distance (m) to at most THIN_MIN of them. */
 const THIN_D = 900;
 const THIN_MIN = 0.2;
@@ -35,36 +33,30 @@ const FADE_S = 1.0;
 export const DETAIL_MAX = 5000;
 const D = Math.PI / 180;
 
-type Pt = { x: number; y: number };
 const tileX = (lon: number) => Math.floor(((lon + 180) / 360) * 2 ** Z);
 const tileY = (lat: number) => Math.floor(((1 - Math.log(Math.tan(lat * D) + 1 / Math.cos(lat * D)) / Math.PI) / 2) * 2 ** Z);
 const lonOf = (x: number) => (x / 2 ** Z) * 360 - 180;
 const latOf = (y: number) => Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / 2 ** Z))) / D;
-const hash = (n: number) => { const s = Math.sin(n * 12.9898) * 43758.5453; return s - Math.floor(s); };
-const WALLS = ['#d9d2c5', '#cfc6b6', '#e3ddd2', '#c2b8a8', '#d6cbbb', '#bfb6ab', '#e8e2d8'].map((c) => new THREE.Color(c));
 
-function insideRing(px: number, py: number, ring: Pt[]) {
-  let c = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const a = ring[i], b = ring[j];
-    if (a.y > py !== b.y > py && px < ((b.x - a.x) * (py - a.y)) / (b.y - a.y) + a.x) c = !c;
+// One worker builds tiles in turn (they arrive a few at a time); in place
+// where workers aren't available.
+let worker: Worker | null | undefined;
+let nextId = 0;
+const waiting = new Map<number, { ok: (o: BuildOutput) => void; fail: (e: Error) => void }>();
+function buildOffThread(input: BuildInput): Promise<BuildOutput> {
+  if (worker === undefined) {
+    try {
+      worker = new Worker(new URL('./detailWorker.ts', import.meta.url), { type: 'module' });
+      worker.onmessage = (e: MessageEvent<{ id: number; out?: BuildOutput; error?: string }>) => {
+        const w = waiting.get(e.data.id);
+        waiting.delete(e.data.id);
+        if (e.data.out) w?.ok(e.data.out); else w?.fail(new Error(e.data.error));
+      };
+    } catch { worker = null; }
   }
-  return c;
-}
-const ringArea = (r: Pt[]) => { let s = 0; for (let i = 0, j = r.length - 1; i < r.length; j = i++) s += (r[j].x - r[i].x) * (r[j].y + r[i].y); return s / 2; };
-
-/** Group rings into polygons: outer rings followed by their holes (opposite winding). */
-function polygons(rings: Pt[][]) {
-  const out: Array<{ outer: Pt[]; holes: Pt[][] }> = [];
-  let sign = 0;
-  for (const r of rings) {
-    const a = ringArea(r);
-    if (a === 0) continue;
-    if (!sign) sign = Math.sign(a);
-    if (Math.sign(a) === sign) out.push({ outer: r, holes: [] });
-    else out[out.length - 1]?.holes.push(r);
-  }
-  return out;
+  if (!worker) return Promise.resolve(buildTile(input));
+  const id = nextId++;
+  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }); });
 }
 
 // Positions are (x, height above the ground, z) in metres from the tile's
@@ -317,6 +309,21 @@ export class Detail {
     return sig;
   }
 
+  /** Ground (m) on a GROUND_N² grid over the tile, NaN where nothing draws yet. */
+  private groundGrid(x: number, y: number) {
+    const far = this.scene.farField!;
+    const g = new Float32Array(GROUND_N * GROUND_N);
+    const lon0 = lonOf(x), lon1 = lonOf(x + 1);
+    for (let j = 0; j < GROUND_N; j++) {
+      const lat = latOf(y + j / (GROUND_N - 1));
+      for (let i = 0; i < GROUND_N; i++) {
+        const [lx, lz] = far.toLocal(lon0 + (i / (GROUND_N - 1)) * (lon1 - lon0), lat);
+        g[j * GROUND_N + i] = this.scene.groundAt(lx, lz) ?? NaN;
+      }
+    }
+    return g;
+  }
+
   private async build(x: number, y: number, withTrees: boolean): Promise<Tile | null> {
     const [buf, extraBuf, cover] = await Promise.all([
       this.fetchTile(x, y),
@@ -338,188 +345,50 @@ export class Detail {
     }
     const treeMats: THREE.RawShaderMaterial[] = [];
     const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, treeFade: 0, used: this.frame, mats, treeMats };
-    const vt = buf ? new VectorTile(new PbfReader(new Uint8Array(buf))) : null;
-    const ov = extraBuf ? new VectorTile(new PbfReader(new Uint8Array(extraBuf))) : null;
-    if (!vt && !ov) return tile;
-    // Tile units → metres from the north-west corner, and the ground there.
-    const mx = (px: number, ext: number) => (px / ext) * (lon1 - lon0) * sx;
-    const mz = (py: number, ext: number) => {
-      const lat = latOf(y + py / ext);
-      return (lat0 - lat) * sy;
-    };
-    const ground = (px: number, py: number, ext: number) => {
-      const lon = lon0 + (px / ext) * (lon1 - lon0), lat = latOf(y + py / ext);
-      const [lx, lz] = far.toLocal(lon, lat);
-      return this.scene.groundAt(lx, lz);
-    };
-
-    // --- buildings: OpenStreetMap, then Overture's footprints from other sources
-    // Footprints as tile fractions, binned on a coarse grid, so trees keep off roofs.
-    const GRID = 16;
-    const roofs: Pt[][][] = Array.from({ length: GRID * GRID }, () => []);
-    const onRoof = (u: number, v: number) => {
-      const cell = roofs[Math.min(GRID - 1, Math.floor(v * GRID)) * GRID + Math.min(GRID - 1, Math.floor(u * GRID))];
-      return cell?.some((r) => insideRing(u, v, r)) ?? false;
-    };
-    const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
-    const c = new THREE.Color();
-    let nb = 0;
-    type Pick = { top: number; minH: number; colour?: unknown };
-    const addLayer = (bl: VectorTile['layers'][string] | undefined, pick: (p: Record<string, unknown>) => Pick | null) => {
-      if (!bl) return;
-      const ext = bl.extent;
-      for (let i = 0; i < bl.length; i++) {
-        const f = bl.feature(i);
-        if (f.type !== 3) continue;
-        const pk = pick(f.properties as Record<string, unknown>);
-        if (!pk) continue;
-        const { top, minH } = pk;
-        // One feature can hold many buildings (OpenFreeMap merges footprints
-        // with the same attributes), so ownership is decided per polygon.
-        polys: for (const poly of polygons(f.loadGeometry() as Pt[][])) {
-          const ring = poly.outer;
-          nb++;
-          const first = ring[0];
-          if (first.x < 0 || first.y < 0 || first.x >= ext || first.y >= ext) continue polys; // the neighbouring tile owns it
-          let base = Infinity, low = ring[0];
-          for (const p of ring) { const h = ground(p.x, p.y, ext) ?? Infinity; if (h < base) { base = h; low = p; } }
-          const ax0 = mx(low.x, ext), az0 = mz(low.y, ext);
-          if (!Number.isFinite(base) || base < 0.3) continue; // no ground yet, or in the sea
-          const frac = ring.map((p) => ({ x: p.x / ext, y: p.y / ext }));
-          let x0 = 1, y0b = 1, x1 = 0, y1b = 0;
-          for (const p of frac) { x0 = Math.min(x0, p.x); y0b = Math.min(y0b, p.y); x1 = Math.max(x1, p.x); y1b = Math.max(y1b, p.y); }
-          for (let gy = Math.max(0, Math.floor(y0b * GRID)); gy <= Math.min(GRID - 1, Math.floor(y1b * GRID)); gy++)
-            for (let gx = Math.max(0, Math.floor(x0 * GRID)); gx <= Math.min(GRID - 1, Math.floor(x1 * GRID)); gx++) roofs[gy * GRID + gx].push(frac);
-          // Size on screen is judged by the larger of the footprint's width and the height.
-          let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity;
-          for (const p of ring) { bx0 = Math.min(bx0, mx(p.x, ext)); bx1 = Math.max(bx1, mx(p.x, ext)); bz0 = Math.min(bz0, mz(p.y, ext)); bz1 = Math.max(bz1, mz(p.y, ext)); }
-          const size = Math.max(Math.hypot(bx1 - bx0, bz1 - bz0) * 0.7, top * this.scene.exag * 0.7);
-          const wall = typeof pk.colour === 'string' && pk.colour.startsWith('#') ? c.set(pk.colour) : c.copy(WALLS[Math.floor(hash(nb + i * 0.37) * WALLS.length)]);
-          const roof = wall.clone().multiplyScalar(0.78);
-          const y0 = minH ? minH : -4, y1 = Math.max(top, minH + 2);
-          let along = 0;
-          for (let k = 0; k < ring.length - 1; k++) {
-            const ax = mx(ring[k].x, ext), az = mz(ring[k].y, ext), bx = mx(ring[k + 1].x, ext), bz = mz(ring[k + 1].y, ext);
-            pos.push(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y0, az, bx, y1, bz, ax, y1, az);
-            const len = Math.hypot(bx - ax, bz - az);
-            fac.push(along, y0, along + len, y0, along + len, y1, along, y0, along + len, y1, along, y1);
-            along += len;
-            const shade = 0.85 + 0.15 * hash(nb * 7 + k);
-            for (let v = 0; v < 6; v++) { col.push(wall.r * shade, wall.g * shade, wall.b * shade); gnd.push(base); anc.push(ax0, az0); siz.push(size); }
-          }
-          const contour = ring.map((p) => new THREE.Vector2(p.x, p.y));
-          const holes = poly.holes.map((h) => h.map((p) => new THREE.Vector2(p.x, p.y)));
-          const all = [...contour, ...holes.flat()];
-          for (const t of THREE.ShapeUtils.triangulateShape(contour, holes))
-            for (const idx of t) {
-              pos.push(mx(all[idx].x, ext), y1, mz(all[idx].y, ext));
-              col.push(roof.r, roof.g, roof.b);
-              fac.push(-1, -1);
-              gnd.push(base);
-              anc.push(ax0, az0);
-              siz.push(size);
-            }
-        }
-      }
-    };
-    addLayer(vt?.layers.building, (p) => (p.hide_3d ? null : { top: Number(p.render_height ?? 6), minH: Number(p.render_min_height ?? 0), colour: p.colour }));
-    addLayer(ov?.layers.building, (p) => (isExtraBuilding(p) ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0 } : null));
-    if (pos.length) {
+    if (!buf && !extraBuf && !(withTrees && cover)) return tile;
+    // Parsing, triangulating and placing run in a worker; the ground it needs
+    // is sampled here on a grid.
+    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground: this.groundGrid(x, y) });
+    if (!this.scene.farField) return null;
+    // Bounds for the whole tile (computing them would need the data, which is freed after upload).
+    const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;
+    const tileSphere = new THREE.Sphere(new THREE.Vector3(tw / 2, 0, th / 2), Math.hypot(tw, th, 2000) / 2);
+    if (out.buildings) {
       const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-      g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-      g.setAttribute('facade', new THREE.Float32BufferAttribute(fac, 2));
-      g.setAttribute('aGround', new THREE.Float32BufferAttribute(gnd, 1));
-      g.setAttribute('aAnchor', new THREE.Float32BufferAttribute(anc, 2));
-      g.setAttribute('aSize', new THREE.Float32BufferAttribute(siz, 1));
-      g.computeVertexNormals();
+      const b = out.buildings;
+      g.setAttribute('position', new THREE.BufferAttribute(b.position, 3));
+      g.setAttribute('normal', new THREE.BufferAttribute(b.normal, 3));
+      g.setAttribute('color', new THREE.BufferAttribute(b.color, 3));
+      g.setAttribute('facade', new THREE.BufferAttribute(b.facade, 2));
+      g.setAttribute('aGround', new THREE.BufferAttribute(b.aGround, 1));
+      g.setAttribute('aAnchor', new THREE.BufferAttribute(b.aAnchor, 2));
+      g.setAttribute('aSize', new THREE.BufferAttribute(b.aSize, 1));
+      gpuOnly(g, tileSphere);
       const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide);
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
       group.add(mesh);
     }
-
-    // --- trees: from canopy cover where there is any, else in mapped woods
-    const spots: number[] = [];
-    let crown = 1;
-    if (withTrees && cover) {
-      const tileW = (lon1 - lon0) * sx, tileH = (lat0 - lat1) * sy;
-      const pixelM2 = (tileW / CANOPY_PX) * (tileH / CANOPY_PX);
-      const uv = canopySpots(cover, CANOPY_PX, pixelM2, M2_PER_TREE, MAX_TREES, x * 31 + y);
-      let wanted = 0;
-      for (const v of cover) wanted += v;
-      wanted = (wanted / 100) * pixelM2 / M2_PER_TREE;
-      const E = 4096;
-      for (let k = 0; k < uv.length; k += 2) {
-        const u = uv[k], v = uv[k + 1];
-        if (onRoof(u, v)) continue;
-        const gz = ground(u * E, v * E, E);
-        if (gz == null || gz < 0.5) continue;
-        spots.push(mx(u * E, E), gz, mz(v * E, E));
-      }
-      // Thinned out to the cap: widen the crowns so the canopy still reads as closed.
-      if (uv.length) crown = Math.min(1.6, Math.sqrt(Math.max(1, wanted / (uv.length / 2))));
-    }
-    const lc = withTrees && !cover ? vt?.layers.landcover : undefined;
-    if (lc) {
-      const ext = lc.extent;
-      const m2PerUnit = ((lon1 - lon0) * sx / ext) * ((lat0 - lat1) * sy / ext);
-      for (let i = 0; i < lc.length && spots.length < MAX_TREES * 3; i++) {
-        const f = lc.feature(i);
-        if (f.type !== 3 || f.properties.class !== 'wood') continue;
-        for (const poly of polygons(f.loadGeometry() as Pt[][])) {
-          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-          for (const p of poly.outer) { minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y); }
-          minX = Math.max(0, minX); minY = Math.max(0, minY); maxX = Math.min(ext, maxX); maxY = Math.min(ext, maxY);
-          if (maxX <= minX || maxY <= minY) continue;
-          const area = Math.abs(ringArea(poly.outer)) * m2PerUnit;
-          const n = Math.min(MAX_TREES, Math.round(area / 160));
-          for (let k = 0; k < n * 2 && spots.length < MAX_TREES * 3; k++) {
-            const px = minX + hash(i * 131 + k * 7.1) * (maxX - minX), py = minY + hash(i * 71 + k * 3.3 + 0.5) * (maxY - minY);
-            if (!insideRing(px, py, poly.outer) || poly.holes.some((h) => insideRing(px, py, h))) continue;
-            const gz = ground(px, py, ext);
-            if (gz == null || gz < 0.5) continue;
-            spots.push(mx(px, ext), gz, mz(py, ext));
-          }
-        }
-      }
-    }
-    {
-      const count = spots.length / 3;
-      if (count) {
-        const kinds = Array.from({ length: count }, (_, k) => (hash(k * 2.3 + x) < 0.55 ? 0 : 1));
-        shapes().forEach((shape, s) => {
-          // A random order, so the first n of them are an even thinning (see TREE_VS).
-          const idx = kinds.flatMap((v, k) => (v === s ? [k] : [])).sort((a, b) => hash(a * 3.17 + x + s) - hash(b * 3.17 + x + s));
-          if (!idx.length) return;
-          const rank = new Float32Array(idx.length).map((_, j) => j / idx.length);
-          const inst = new Float32Array(idx.length * 4), shp = new Float32Array(idx.length * 3), tint = new Float32Array(idx.length * 3);
-          const t = new THREE.Color();
-          idx.forEach((k, j) => {
-            const h = (9 + hash(k * 1.7) * 16) * (s === 1 ? 0.75 : 1);
-            inst.set([spots[k * 3], spots[k * 3 + 1], spots[k * 3 + 2], h], j * 4);
-            const a = hash(k) * Math.PI * 2;
-            shp.set([Math.cos(a), Math.sin(a), (0.8 + 0.4 * hash(k * 3.1)) * crown], j * 3);
-            t.setHSL(0.25 + 0.08 * hash(k * 9.7), 0.28 + 0.18 * hash(k * 2.9), 0.08 + 0.08 * hash(k * 4.1));
-            tint.set([t.r, t.g, t.b], j * 3);
-          });
-          const g = new THREE.InstancedBufferGeometry();
-          for (const a of ['position', 'normal', 'color']) g.setAttribute(a, (shape.getAttribute(a) as THREE.BufferAttribute).clone());
-          g.setAttribute('aInst', new THREE.InstancedBufferAttribute(inst, 4));
-          g.setAttribute('aShape', new THREE.InstancedBufferAttribute(shp, 3));
-          g.setAttribute('aTint', new THREE.InstancedBufferAttribute(tint, 3));
-          g.setAttribute('aRank', new THREE.InstancedBufferAttribute(rank, 1));
-          g.instanceCount = idx.length;
-          g.userData.full = idx.length;
-          const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide);
-          treeMats.push(m);
-          const mesh = new THREE.Mesh(g, m);
-          mesh.frustumCulled = false;
-          group.add(mesh);
-        });
-      }
-    }
+    shapes().forEach((shape, s) => {
+      const t = out.trees[s];
+      if (!t) return;
+      const n = t.aRank.length;
+      const g = new THREE.InstancedBufferGeometry();
+      for (const a of ['position', 'normal', 'color']) g.setAttribute(a, (shape.getAttribute(a) as THREE.BufferAttribute).clone());
+      g.setAttribute('aInst', new THREE.InstancedBufferAttribute(t.aInst, 4));
+      g.setAttribute('aShape', new THREE.InstancedBufferAttribute(t.aShape, 3));
+      g.setAttribute('aTint', new THREE.InstancedBufferAttribute(t.aTint, 3));
+      g.setAttribute('aRank', new THREE.InstancedBufferAttribute(t.aRank, 1));
+      gpuOnly(g, tileSphere);
+      g.instanceCount = n;
+      g.userData.full = n;
+      const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide);
+      treeMats.push(m);
+      const mesh = new THREE.Mesh(g, m);
+      mesh.frustumCulled = false;
+      group.add(mesh);
+    });
     return tile;
   }
 
