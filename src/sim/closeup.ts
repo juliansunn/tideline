@@ -4,15 +4,19 @@
 //   level 1: USGS NAIP z17 at 512 px (~0.5 m/px), 4×4 tiles (~1 km), via /api/closeup
 // Each level is a GPU atlas addressed toroidally (tile x mod N, y mod N), so
 // re-centring only loads the new tiles; a tile is copied in on the GPU when
-// it arrives and fades in over FADE_S. The terrain shader shows a level only
-// where it is magnified on screen, so it sharpens as you come closer.
+// it arrives and fades in (slower near the eye). The terrain shader shows a
+// level only where it is magnified on screen and eases each level in with the
+// eye's range, so it sharpens as you come closer.
 
 import * as THREE from 'three';
 import type { Scene } from './scene';
 import { Cancelled, hostOf, loads } from './loadQueue';
 import { gpuOnlyTex } from './gpuOnly';
 
-const FADE_S = 0.8;
+/** Per-tile fade-in: slower for the tiles nearest the eye (most magnified, most
+ *  visible), quicker for the outer ones. */
+const FADE_NEAR_S = 1.8, FADE_FAR_S = 0.6;
+const FADE_S = FADE_FAR_S; // fading out
 const D = Math.PI / 180;
 type Level = {
   z: number; n: number; px: number; maxRange: number; maxLoads: number;
@@ -39,8 +43,9 @@ uniform vec4 uCloseMap0;  // local x, z of the level's north-west tile corner; t
 uniform vec4 uCloseMap1;
 uniform vec4 uCloseSlot0; // slot of that tile (x0 mod n, y0 mod n), n, texels per tile
 uniform vec4 uCloseSlot1;
-vec3 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, vec2 xz, vec3 base) {
-  if (sl.z < 1.0) return base;
+uniform vec2 uCloseW;     // per level: fades with the eye's range, so a level doesn't switch on as a block
+vec3 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, float lw, vec2 xz, vec3 base) {
+  if (sl.z < 1.0 || lw <= 0.0) return base;
   vec2 t = (xz - m.xy) * m.zw;               // tiles from the level's corner
   if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, vec2(sl.z)))) return base;
   vec2 cell = floor(t);
@@ -50,7 +55,7 @@ vec3 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, vec2 xz, ve
   // Magnified only: texels per screen pixel under ~1.5, fading out by 3.
   vec2 tex = t * sl.w;
   float tpp = max(length(dFdx(tex)), length(dFdy(tex)));
-  float w = f * (1.0 - smoothstep(1.5, 3.0, tpp));
+  float w = f * lw * (1.0 - smoothstep(1.5, 3.0, tpp));
   // Feather the level's outer tile so its edge doesn't show.
   vec2 e = min(t, vec2(sl.z) - t);
   w *= smoothstep(0.0, 0.6, min(e.x, e.y));
@@ -62,8 +67,8 @@ vec3 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, vec2 xz, ve
   return mix(base, c, w);
 }
 vec3 closeUp(vec2 xz, vec3 base) {
-  base = closeLevel(uClose0, uCloseFade0, uCloseMap0, uCloseSlot0, xz, base);
-  return closeLevel(uClose1, uCloseFade1, uCloseMap1, uCloseSlot1, xz, base);
+  base = closeLevel(uClose0, uCloseFade0, uCloseMap0, uCloseSlot0, uCloseW.x, xz, base);
+  return closeLevel(uClose1, uCloseFade1, uCloseMap1, uCloseSlot1, uCloseW.y, xz, base);
 }
 `;
 
@@ -123,7 +128,12 @@ export class CloseUp {
           const k = `${tx}/${ty}`, si = mod(ty) * L.n + mod(tx);
           if (L.slot[si] !== k) { L.slot[si] = k; L.ready[si] = false; if (L.fade[si] !== 0) { L.fade[si] = 0; changed = true; } }
           // Fade in once arrived; fade out when the level is off (too high up).
-          if (L.ready[si]) { const f = on ? Math.min(1, L.fade[si] + dt / FADE_S) : Math.max(0, L.fade[si] - dt / FADE_S); if (f !== L.fade[si]) { L.fade[si] = f; changed = true; } }
+          if (L.ready[si]) {
+            const dTiles = Math.hypot(tx + 0.5 - tileX(lon, L.z), ty + 0.5 - tileY(lat, L.z));
+            const fadeIn = FADE_NEAR_S + (FADE_FAR_S - FADE_NEAR_S) * THREE.MathUtils.smoothstep(dTiles, 1, 3);
+            const f = on ? Math.min(1, L.fade[si] + dt / fadeIn) : Math.max(0, L.fade[si] - dt / FADE_S);
+            if (f !== L.fade[si]) { L.fade[si] = f; changed = true; }
+          }
           if (!L.ready[si] && on && !L.pending.has(k) && !L.failed.has(k)) want.push([tx, ty, Math.hypot(tx + 0.5 - tileX(lon, L.z), ty + 0.5 - tileY(lat, L.z))]);
         }
       want.sort((a, b) => a[2] - b[2]);
@@ -137,6 +147,9 @@ export class CloseUp {
       const [bx, bz] = far.toLocal(lonOf(L.x0 + L.n, L.z), latOf(L.y0 + L.n, L.z));
       (u[`uCloseMap${i}`].value as THREE.Vector4).set(ax, az, L.n / (bx - ax), L.n / (bz - az));
       (u[`uCloseSlot${i}`].value as THREE.Vector4).set(mod(L.x0), mod(L.y0), on || L.fade.some((f) => f > 0) ? L.n : 0, L.px);
+      // The level eases in as the eye comes down through its range (no block switch-on).
+      const lw = 1 - THREE.MathUtils.smoothstep(range, L.maxRange * 0.55, L.maxRange);
+      (u.uCloseW.value as THREE.Vector2).setComponent(i, lw);
     });
   }
 
