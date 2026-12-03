@@ -17,6 +17,7 @@ import { CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
 import { FarField } from './farField';
 import { gridMeshHeight } from './meshHeight';
+import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 
 export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
@@ -180,7 +181,7 @@ export class Scene {
     const d2 = (x - e.x) ** 2 + (z - e.z) ** 2;
     const v = this.projV.set(x, y - d2 / (2 * 6371000), z).project(this.view);
     if (v.z > 1 || v.z < -1) return null;
-    return [((v.x + 1) / 2) * this.canvas.clientWidth, ((1 - v.y) / 2) * this.canvas.clientHeight];
+    return [((v.x + 1) / 2) * this.cssW, ((1 - v.y) / 2) * this.cssH];
   }
   /** Ground (or sea floor) height in metres at a local point: the detailed
    *  window where its tile is in, else the horizon rings. */
@@ -225,7 +226,7 @@ export class Scene {
   }
   /** Metres per CSS pixel at the camera target. */
   metresPerPixel() {
-    return (this.camera.distance * 2 * Math.tan((this.view.fov * Math.PI) / 360)) / Math.max(1, this.canvas.clientHeight);
+    return (this.camera.distance * 2 * Math.tan((this.view.fov * Math.PI) / 360)) / Math.max(1, this.cssH);
   }
   /** Whether the detailed window draws its own (loaded) ground at a local point. */
   windowHas(x: number, z: number) {
@@ -340,7 +341,8 @@ export class Scene {
       const tex = new THREE.DataTexture(new Float32Array(ww * wh * 4), ww, wh, THREE.RGBAFormat, THREE.FloatType);
       tex.minFilter = tex.magFilter = THREE.NearestFilter;
       tex.needsUpdate = true;
-      return tex;
+      // Each new field is handed over whole (setWaveFields): no copy kept here.
+      return gpuOnlyTex(tex);
     };
     for (let i = 0; i < 3; i++) {
       this.waveTex.push(makeWaveTex());
@@ -458,9 +460,9 @@ export class Scene {
 
     const step = Math.max(1, opts.terrainStep);
     const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step));
-    const waterGeom = gridGeometry(opts.waterGrid, opts.waterGrid);
+    const waterGeom = gpuOnly(gridGeometry(opts.waterGrid, opts.waterGrid));
     const skyGeom = gridGeometry(2, 2);
-    const wallGeom = wallGeometry(Math.ceil(width / 2), Math.ceil(height / 2));
+    const wallGeom = gpuOnly(wallGeometry(Math.ceil(width / 2), Math.ceil(height / 2)));
     const sky = new THREE.Mesh(skyGeom, this.skyMat);
     const terrain = new THREE.Mesh(terrainGeom, this.terrainMat);
     const earth = new THREE.Mesh(wallGeom, this.earthMat);
@@ -488,13 +490,13 @@ export class Scene {
     this.quality = q;
     if (q.dpr !== prev.dpr) this.renderer.setPixelRatio(q.dpr);
     if (q.waterGrid !== prev.waterGrid) {
-      const g = gridGeometry(q.waterGrid, q.waterGrid);
+      const g = gpuOnly(gridGeometry(q.waterGrid, q.waterGrid));
       this.meshes.water.geometry.dispose();
       this.meshes.water.geometry = g;
       this.gridRows = q.waterGrid;
       this.disposables.push(g);
     }
-    if (q.terrainStep !== prev.terrainStep) {
+    if (q.terrainStep !== prev.terrainStep && !this.clip) {
       const g = gridGeometry(Math.ceil(this.width / q.terrainStep), Math.ceil(this.height / q.terrainStep));
       this.meshes.terrain.geometry.dispose();
       this.meshes.terrain.geometry = g;
@@ -517,7 +519,7 @@ export class Scene {
         return;
       }
       const spare = showing === this.waveTex[i] ? this.prevTex[i] : this.waveTex[i];
-      (spare.image.data as Float32Array).set(f);
+      (spare.image as { data: Float32Array }).data = f;
       spare.needsUpdate = true;
       spare.userData.off = [0, 0];
       cur[i].value = spare;
@@ -584,12 +586,12 @@ export class Scene {
     placeLevels(this.clip);
     this.uniforms.uLodN.value = n;
     this.uniforms.uLodS0.value = s0;
-    const geom = gridGeometry(n + 1, n + 1);
+    const geom = gpuOnly(gridGeometry(n + 1, n + 1));
     const B = 8, step = n / B;
     const blocks: Array<{ g: THREE.BufferGeometry; i0: number; i1: number; j0: number; j1: number }> = [];
     for (let bj = 0; bj < B; bj++) for (let bi = 0; bi < B; bi++) {
       const i0 = bi * step, i1 = (bi + 1) * step, j0 = bj * step, j1 = (bj + 1) * step;
-      blocks.push({ g: gridBlock(n + 1, i0, i1, j0, j1), i0, i1, j0, j1 });
+      blocks.push({ g: gpuOnly(gridBlock(n + 1, i0, i1, j0, j1)), i0, i1, j0, j1 });
     }
     this.disposables.push(...blocks.map((b) => b.g));
     this.heightWindow = new THREE.Group();
@@ -613,7 +615,13 @@ export class Scene {
       this.disposables.push(mat, hMat);
     }
     this.disposables.push(geom);
+    // The full-resolution grid isn't drawn any more: free it.
     this.meshes.terrain.visible = false;
+    const full = this.meshes.terrain.geometry;
+    full.dispose();
+    this.disposables = this.disposables.filter((d) => d !== full);
+    this.meshes.terrain.geometry = gridGeometry(2, 2);
+    this.disposables.push(this.meshes.terrain.geometry);
   }
 
   /** Per frame: put the LOD levels under the eye. */
@@ -759,9 +767,13 @@ export class Scene {
     ];
   }
 
+  /** Canvas size in CSS pixels, read once per frame (reading it after DOM
+   *  writes, e.g. label moves, would force a layout each time). */
+  cssW = 1;
+  cssH = 1;
   private syncCamera() {
-    const w = this.canvas.clientWidth;
-    const h = this.canvas.clientHeight;
+    const w = (this.cssW = this.canvas.clientWidth);
+    const h = (this.cssH = this.canvas.clientHeight);
     const size = this.renderer.getSize(new THREE.Vector2());
     if (size.x !== w || size.y !== h) this.renderer.setSize(w, h, false);
     const d = this.camera.distance;

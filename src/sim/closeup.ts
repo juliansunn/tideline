@@ -10,6 +10,7 @@
 import * as THREE from 'three';
 import type { Scene } from './scene';
 import { Cancelled, hostOf, loads } from './loadQueue';
+import { gpuOnlyTex } from './gpuOnly';
 
 const FADE_S = 0.8;
 const D = Math.PI / 180;
@@ -79,6 +80,7 @@ export class CloseUp {
       atlas.generateMipmaps = false;
       atlas.colorSpace = THREE.NoColorSpace;
       atlas.needsUpdate = true;
+      gpuOnlyTex(atlas); // filled on the GPU (copyTextureToTexture) from then on
       const fade = new Float32Array(n * n);
       const fadeTex = new THREE.DataTexture(fade, n, n, THREE.RedFormat, THREE.FloatType);
       fadeTex.minFilter = fadeTex.magFilter = THREE.NearestFilter;

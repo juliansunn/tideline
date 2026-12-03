@@ -26,6 +26,11 @@ export class TideChart {
   private weekdayFmt: Intl.DateTimeFormat;
   private hourOnly: Intl.DateTimeFormat;
   private abort = new AbortController();
+  /** Size in CSS pixels (observed: reading it per frame could force a layout). */
+  private cw = 0;
+  private ch = 0;
+  private drawn = '';
+  private resize: ResizeObserver | null = null;
 
   constructor(canvas: HTMLCanvasElement, { timeZone, onScrub }: { timeZone: string; onScrub: (t: number) => void }) {
     this.canvas = canvas;
@@ -33,6 +38,12 @@ export class TideChart {
     if (!ctx) throw new Error('2D canvas unavailable');
     this.ctx = ctx;
     this.onScrub = onScrub;
+    this.cw = canvas.clientWidth;
+    this.ch = canvas.clientHeight;
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resize = new ResizeObserver(() => { this.cw = canvas.clientWidth; this.ch = canvas.clientHeight; });
+      this.resize.observe(canvas);
+    }
     this.dayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', month: 'short', day: 'numeric' });
     this.weekdayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' });
     this.hourOnly = new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', hourCycle: 'h23' });
@@ -68,6 +79,7 @@ export class TideChart {
 
   dispose() {
     this.abort.abort();
+    this.resize?.disconnect();
   }
 
   setData(data: TideWindow, datums: Datums) {
@@ -78,13 +90,19 @@ export class TideChart {
     const hs = data.curve.map((p) => p.h);
     this.minH = Math.min(-0.3, ...hs) - 0.1;
     this.maxH = Math.max(datums.mhhw, ...hs);
+    this.drawn = '';
   }
 
   draw() {
     const { canvas, ctx } = this;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = canvas.clientWidth;
-    const h = canvas.clientHeight;
+    const w = this.cw;
+    const h = this.ch;
+    // Redraw only when something on it moved by a pixel or more.
+    const secPx = (this.end - this.start) / Math.max(1, w);
+    const key = [w, h, dpr, Math.round(this.t / secPx), Math.round(this.now / secPx), this.runup.toFixed(2), this.start, this.end].join('|');
+    if (key === this.drawn) return;
+    this.drawn = key;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);

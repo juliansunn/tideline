@@ -465,7 +465,9 @@ export default function Viewer(props: Source) {
       });
       const fineWaves = 'explore' in props || location.search.includes('coarse') ? false : await hasWebGpu();
       if (cancelled || !sceneRef.current || !chartRef.current) return;
-      const engine = new Engine(sceneRef.current, chartRef.current, { ...data, fineWaves }, setSnap);
+      // The engine reports 5×/s; re-render only when something shown changed.
+      const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
+      const engine = new Engine(sceneRef.current, chartRef.current, { ...data, fineWaves }, onSnap);
       engineRef.current = engine;
       if (data.world) {
         const detach = attachWorld(engine, data.world, setTiles, (name) => setMeta((m) => (m ? { ...m, name } : m)), layerOnRef.current);

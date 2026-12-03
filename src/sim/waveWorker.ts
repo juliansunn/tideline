@@ -3,7 +3,8 @@
 //   in  {type:'grid', grid}                         on load and terrain change
 //   in  {type:'bake', id, level, swells}            swells: (null | {period, from})[]
 //   out {kind:'waves', id, fields: (Float32Array | null)[], gpu, ms}   gpu: baked with WebGPU
-//   in  {type:'terrain', ver, elev, width, height, mhhw}   keeps a copy of the heights
+//   in  {type:'terrain', ver, elev, width, height, mhhw, cell, waveFactor}   keeps a copy of the heights;
+//                                                   after the first, also re-derives the wave grid
 //   in  {type:'flood', id, ver, level, runup, maxSwash}
 //   out {kind:'flood', id, ver, level, runup, mask}
 //   in  {type:'focus', id, level, swells: ({h, period} | null)[]}   uses the last baked fields
@@ -13,7 +14,7 @@
 import { findOceanSeeds, flood, markIntertidal, reachMask, type FloodScratch, type RunupField } from './flood';
 import { runupField, surfFocus, type FocusSwell } from './focus';
 import { bakeLight } from './lighting';
-import { bakeWaveField, type WaveGrid } from './waves';
+import { bakeWaveField, downsample, type WaveGrid } from './waves';
 import { GpuBaker } from './gpu/gpuBaker';
 
 // WebGPU bake when the browser has it (about 4× faster), CPU otherwise or
@@ -80,7 +81,14 @@ ctx.onmessage = (e: MessageEvent) => {
     const g = grid;
     bakeChain = bakeChain.then(() => bake(msg.id, msg.level, msg.swells, g));
   } else if (msg.type === 'terrain') {
-    const { elev, width, height } = msg as { elev: Float32Array; width: number; height: number };
+    const { elev, width, height, cell, waveFactor } = msg as { elev: Float32Array; width: number; height: number; cell: [number, number]; waveFactor: number };
+    // Changed heights: a new wave grid from them (in place of a 'grid' message).
+    if (terrain) {
+      grid = downsample(elev, width, height, cell, waveFactor);
+      lastFields = [null, null, null];
+      fieldsGrid = null;
+      runup = null;
+    }
     const seeds = findOceanSeeds(elev, width, height);
     terrain = { ver: msg.ver, elev, width, height, seeds, reach: reachMask(elev, width, height, seeds, msg.mhhw) };
   } else if (msg.type === 'flood' && terrain) {

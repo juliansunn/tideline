@@ -85,3 +85,31 @@ draw count per tile follows its nearest point); trees and buildings under
 
 4× CPU: no jumps; stalls up to ~1.2 s remain (main-thread decode/mesh: B5).
 Visible triangles 3 km up ≈ 1.5 M (trees 0.54 → 0.40 M).
+
+## B5: off the main thread, memory (2026-12-03): b5-desktop.json, b5-cpu4.json
+
+`--profile` now CPU-profiles each run and lists what runs during stalls
+(busy > 50 ms). At 4× CPU that was: building/tree tiles (parse, triangulate,
+place), React re-rendering the whole viewer 5×/s, label placement forcing a
+layout per label, the tide chart redrawn every frame, wave-grid downsampling.
+
+- Detail tiles build in a worker (detailBuild.ts / detailWorker.ts); the ground
+  goes in as a 65² grid sampled on the main thread.
+- The viewer re-renders only when the panel's (rounded) values change.
+- Canvas size read once per frame; labels sorted once; chart redraws only when
+  something on it moves a pixel; the wave worker downsamples its own grid.
+- Memory: CPU copies of GPU-only data freed after upload (gpuOnly.ts: detail
+  geometry, ring/LOD meshes, wave textures, close-up atlas), the unused
+  full-res terrain mesh freed, startup flood buffers freed, closed bitmaps on
+  eviction; cache sizes from budget.ts (phones / ≤4 GB keep fewer tiles).
+
+| run | p95 ms | max ms | frames >50 ms | worst ground step | JS heap MB |
+|---|---|---|---|---|---|
+| cold-beach | 19 | 31 | 0 | 0.02 px | 284 |
+| zoom-in | 19 | 31 | 0 | 0.04 px | 250 |
+| low-pass | 19 | 63 | 1 | 1.0 px | 307 |
+| cruise | 19 | 38 | 0 | 0.1 px | 313 |
+
+4× CPU: worst frame 54–62 ms (was up to ~1.2 s), 1–2 frames over 50 ms per run
+(was dozens), p95 20–23 ms. JS heap 750–860 → 250–330 MB. Left: a ~0.5 s stall
+at startup (scene setup + first flood), before the first frame.
