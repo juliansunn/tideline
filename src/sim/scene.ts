@@ -273,6 +273,8 @@ export class Scene {
   static readonly WAVES_FAR = 1600;
   /** Seconds a window tile takes to blend in (and the window as a whole). */
   static readonly TILE_FADE_S = 1.5;
+  /** Explore: the window's water turns into the rings' flat sea over its outer this-many metres. */
+  static readonly WATER_EDGE_M = 500;
   /** 0..1: how much of the waves to draw at the current height. */
   waveFade = 1;
   /** Set by the quality governor: distance (m) trees start thinning at, and
@@ -425,6 +427,7 @@ export class Scene {
       uFogNear: { value: 5000 },
       uFogFar: { value: 32000 },
       uEdgeFade: { value: 0 },
+      uWaterEdge: { value: 0 },
       uTileFade: { value: new Array(9).fill(1) },
       // Ground maps (explore mode, see groundMap.ts): the one being drawn,
       // and the rings-only one the window's tiles grow out of.
@@ -438,6 +441,7 @@ export class Scene {
       uCloseMap1: { value: new THREE.Vector4(0, 0, 1, 1) },
       uCloseSlot0: { value: new THREE.Vector4(0, 0, 0, 1) },
       uCloseSlot1: { value: new THREE.Vector4(0, 0, 0, 1) },
+      uCloseW: { value: new THREE.Vector2(0, 0) },
       uLodN: { value: 256 },
       uLodS0: { value: 1 },
       uLodEye: { value: new THREE.Vector3() },
@@ -576,6 +580,7 @@ export class Scene {
     this.meshes.earth.visible = !on;
     this.meshes.seaWall.visible = !on;
     this.uniforms.uEdgeFade.value = on ? Math.min(this.extent[0], this.extent[1]) * 0.22 : 0;
+    this.uniforms.uWaterEdge.value = on ? Scene.WATER_EDGE_M : 0;
   }
 
   /** Explore mode: horizon rings around the window (lon/lat box w, s, e, n). */

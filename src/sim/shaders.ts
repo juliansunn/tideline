@@ -607,7 +607,16 @@ void main() {
 // A projected grid: vertices are spread evenly over the screen and cast onto
 // the water plane, so detail goes where the camera looks (crests and lips up
 // close, cheap far away). Fragments outside the region are discarded.
-export const WATER_VS = /* glsl */ `${COMMON}${WAVES}
+// Explore: 1 inside the window, 0 at its edge over the last WATER_EDGE_M (no edge on spot pages).
+const WATER_EDGE = /* glsl */ `
+uniform float uWaterEdge;
+float windowEdgeK(vec2 xz) {
+  if (uWaterEdge <= 0.0) return 1.0;
+  vec2 e = min(xz, uExtent - xz);
+  return smoothstep(0.0, uWaterEdge, min(e.x, e.y));
+}
+`;
+export const WATER_VS = /* glsl */ `${COMMON}${WAVES}${WATER_EDGE}
 in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
@@ -633,14 +642,14 @@ void main() {
   bool inside = all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
   if (inside) {
     float depth = uLevel - elevSmooth(uv);
-    if (depth > 0.0) pos += waves(uv, pos.xz, depth, gridAt(pos)).disp;
+    if (depth > 0.0) pos += waves(uv, pos.xz, depth, gridAt(pos)).disp * windowEdgeK(pos.xz);
   }
   vUV = uv;
   vPos = pos;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
 }`;
 
-export const WATER_FS = /* glsl */ `${COMMON}${WAVES}
+export const WATER_FS = /* glsl */ `${COMMON}${WAVES}${WATER_EDGE}
 in vec2 vUV;
 in vec3 vPos;
 uniform sampler2D uMask;
@@ -728,6 +737,19 @@ void main() {
 
   float alpha = mix(0.45, 0.95, smoothstep(0.0, 4.0, depth));
   alpha = max(alpha, max(foam, fres * 0.9));
+  // Explore: toward the window's edge, become the horizon rings' flat sea
+  // (farField.ts), so the two meet without a line.
+  float ek = windowEdgeK(xz);
+  if (ek < 1.0 && depth > 0.5) {
+    vec3 rb = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
+    float rf = 0.02 + 0.98 * pow(1.0 - max(V.y, 0.0), 5.0);
+    vec3 rR = reflect(-V, vec3(0.0, 1.0, 0.0));
+    vec3 ring = mix(rb, skyColor(rR), rf * 0.7);
+    float rrs = max(dot(rR, uSun), 0.0);
+    ring += uSunColor * (pow(rrs, 400.0) * 3.0 + pow(rrs, 60.0) * 0.15) * (1.0 - 0.85 * uCloud);
+    col = mix(ring, col, ek);
+    alpha = mix(1.0, alpha, ek);
+  }
   fragColor = vec4(applyFog(col, vPos), alpha);
 }`;
 

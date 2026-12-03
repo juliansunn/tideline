@@ -169,3 +169,21 @@ Raise only: the window DEM (CUDEM) is topobathy, but the rings' Terrarium sea is
 
 Bench (rise 0, desktop / --cpu 4): p95 19–22 / 21–24 ms, 0 / 0–2 frames over
 50 ms, heap 336–401 MB: as B9.
+
+## LOD follow-ups (2026-12-03)
+
+- Close-up imagery: each level now eases in with the eye's range (uCloseW,
+  from 55% of its max range) instead of switching on as a ~4 km block; per-tile
+  fade-in is slower near the eye (1.8 s) and quicker for outer tiles (0.6 s).
+- Window water: over its outer 500 m it takes the horizon rings' flat-sea look
+  (no wave displacement, opaque), softening the window/ring water seam.
+- Tried: distance/approach-based window tile fade (far tiles up to 5 s).
+  Interleaved A/B at --cpu 4 cruise: 27–67 vs 14–19 frames over 50 ms, since
+  the ground map redraws every frame while any tile fades. Not landed; would
+  need the ground-map signature to quantise fades first.
+- Sea "line" when low over water: inside the window's wave field (moves with
+  swell direction; stays with rings hidden), likely where eikonal fronts from
+  two bake-grid edges meet. Open.
+
+Bench desktop / --cpu 4: p95 19–21 / 21–24 ms, 0–1 / 0–16 frames over 50 ms
+(machine under outside load for the 4× run; base A/B in the same conditions 14–19).
