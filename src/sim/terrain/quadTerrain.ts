@@ -51,6 +51,9 @@ const NOAA_BELOW_M = 100;
  *  get NOAA's DEM, for the bathymetry the wave refraction runs on. */
 const SIM_Z = 14;
 const SIM_PRIO = 560;
+/** The first view waits for the levels down to this one, in view (at most FIRST_MAX_MS). */
+const FIRST_Z = 9;
+const FIRST_MAX_MS = 4000;
 const ELEV_MAX_Z = 15;
 const IMG_MAX_Z = 17;
 const APPEAR_S = 0.6;
@@ -117,6 +120,16 @@ uniform sampler2D uParT;
 uniform vec3 uParR;
 uniform float uHasPar;
 uniform float uAppear;
+// Arriving in place of an ancestor coarser than the parent (several levels
+// came in at once): start in the shape that was drawn, the ancestor's mesh.
+uniform float uFrom;
+uniform sampler2D uFromT;
+uniform vec3 uFromR;   // the ancestor's uv -> its height texture's uv
+uniform vec3 uFromA;   // this tile's uv -> the ancestor's uv
+uniform sampler2D uFromWT;
+uniform vec3 uFromWR;
+uniform float uHasFromW;
+uniform float uN;      // mesh cells per tile side
 uniform sampler2D uPWaterT;
 uniform vec3 uPWaterR;
 uniform float uHasPWater;
@@ -125,6 +138,19 @@ out vec3 vPos;
 out float vH;
 ${SAMPLE}
 float parE(vec2 uv) { return texE(uParT, uParR.xy + uv * uParR.z); }
+float fromV(vec2 a) {
+  float o = uHasFromW > 0.5 ? texture(uFromWT, uFromWR.xy + a * uFromWR.z).r : -1.0;
+  return seaClamp(texE(uFromT, uFromR.xy + a * uFromR.z), o);
+}
+// The ancestor's mesh at a point (cells split along b–c, as gridMeshHeight).
+float fromMesh(vec2 uv) {
+  vec2 g = clamp(uFromA.xy + uv * uFromA.z, 0.0, 1.0) * uN;
+  vec2 c = min(floor(g), vec2(uN - 1.0)), f = g - c;
+  float hb = fromV((c + vec2(1.0, 0.0)) / uN), hc = fromV((c + vec2(0.0, 1.0)) / uN);
+  if (f.x + f.y <= 1.0) { float ha = fromV(c / uN); return ha + f.x * (hb - ha) + f.y * (hc - ha); }
+  float hd = fromV((c + 1.0) / uN);
+  return hd + (1.0 - f.x) * (hc - hd) + (1.0 - f.y) * (hb - hd);
+}
 float pOcean(vec2 uv) { return uHasPWater > 0.5 ? texture(uPWaterT, uPWaterR.xy + uv * uPWaterR.z).r : -1.0; }
 void main() {
   float own = seaClamp(ownE(aUV), waterAt(aUV).r);
@@ -133,11 +159,12 @@ void main() {
   if (uHasPar > 0.5) {
     float d = distance(uCentre + vec3(aPos.x, own * uExag, aPos.y), uEye);
     float R = 2.0 * uTexel0 / exp2(uZ) * uLodK; // the parent's range
-    float m = max(clamp((d - ${MORPH0} * R) / (${(MORPH1 - MORPH0).toFixed(2)} * R), 0.0, 1.0), uAppear);
+    float m = max(clamp((d - ${MORPH0} * R) / (${(MORPH1 - MORPH0).toFixed(2)} * R), 0.0, 1.0), uFrom > 0.5 ? 0.0 : uAppear);
     float tgt = 0.5 * (seaClamp(parE(aEnds.xy), pOcean(aEnds.xy)) + seaClamp(parE(aEnds.zw), pOcean(aEnds.zw)));
     y = mix(own, tgt, m);
     xz = mix(aPos, aPar, m);
   }
+  if (uFrom > 0.5) { y = mix(y, fromMesh(aUV), uAppear); xz = mix(xz, aPos, uAppear); }
   vH = y;
   vUV = aUV;
   vec3 p = uCentre + vec3(xz.x, y * uExag - aSkirt * uSkirt, xz.y);
@@ -252,6 +279,8 @@ type Tile = {
   drawnFrame: number;
   appearAt: number;
   appear: number;
+  /** the ancestor (not the parent) it replaced on arrival, while it appears */
+  from: Tile | null;
   /** quadrants drawn this frame (see Selection.draw) */
   mask: number;
 };
@@ -383,6 +412,9 @@ export class QuadTerrain {
   drawnLevels() { const m: Record<number, number> = {}; for (const t of this.drawn) m[t.z] = (m[t.z] ?? 0) + 1; return m; }
   /** Wanted tiles not in yet. */
   pending = 0;
+  /** Coarse levels are in: worth showing (the loading screen waits for it). */
+  firstViewReady = false;
+  private born = performance.now();
   private simArea: Array<[number, number, number, number]> = [];
 
   private get(z: number, x: number, y: number, make = false): Tile | undefined {
@@ -391,7 +423,7 @@ export class QuadTerrain {
     const key = keyOf(z, xx, y);
     let t = this.tiles.get(key);
     if (!t && make) {
-      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, water: null, waterTex: null, waterSrc: null, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, mask: 15 };
+      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, water: null, waterTex: null, waterSrc: null, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, from: null, mask: 15 };
       this.tiles.set(key, t);
     }
     return t;
@@ -470,6 +502,7 @@ export class QuadTerrain {
       if (t.state === 'new') this.load(t);
       if (t.state !== 'ready') this.pending++;
     }
+    if (!this.firstViewReady && (now - this.born > FIRST_MAX_MS || !sel.want.some((w) => w.z <= FIRST_Z && this.get(w.z, w.x, w.y)?.state !== 'ready'))) this.firstViewReady = true;
     const scaleKey = `${this.far.scale.x.toFixed(6)},${this.far.scale.y.toFixed(6)}`;
     const next: Tile[] = [];
     for (const [z, x, y, mask] of sel.draw) {
@@ -477,15 +510,17 @@ export class QuadTerrain {
       t.mask = mask;
       // Replacing an ancestor drawn last frame: start in the parent's shape.
       if (t.drawnFrame !== this.frame - 1) {
-        let replaced = false;
-        for (let a = this.parentOf(t); a; a = this.parentOf(a)) if (a.drawnFrame === this.frame - 1) { replaced = true; break; }
+        let replaced: Tile | null = null;
+        for (let a = this.parentOf(t); a; a = this.parentOf(a)) if (a.drawnFrame === this.frame - 1) { replaced = a; break; }
         t.appearAt = replaced ? now : -1e9;
+        t.from = replaced && replaced !== this.parentOf(t) ? replaced : null;
         if (replaced) stats.note('qt-split');
       }
       t.drawnFrame = this.frame;
       t.wantedAt = now;
       t.appear = 1 - Math.min(1, (now - t.appearAt) / (APPEAR_S * 1000));
       t.appear = t.appear * t.appear * (3 - 2 * t.appear);
+      if (t.appear <= 0) t.from = null;
       this.place(t, scaleKey);
       next.push(t);
     }
@@ -582,7 +617,18 @@ export class QuadTerrain {
     const is = this.imgOf(t);
     u.uHasImg.value = is ? 1 : 0;
     if (is) { u.uImgT.value = is.img; rectIn(t, is, u.uImgR.value as THREE.Vector3); }
-    const pi = p && this.imgOf(p);
+    // Arriving in place of a coarser ancestor: its shape and imagery, fading out.
+    const A = t.from, fe = A && this.elevOf(A);
+    u.uFrom.value = fe ? 1 : 0;
+    if (A && fe) {
+      u.uFromT.value = fe.elevTex;
+      rectIn(A, fe, u.uFromR.value as THREE.Vector3);
+      rectIn(t, A, u.uFromA.value as THREE.Vector3);
+      const fw = this.waterOf(A);
+      u.uHasFromW.value = fw ? 1 : 0;
+      if (fw) { u.uFromWT.value = fw.waterTex; rectIn(A, fw, u.uFromWR.value as THREE.Vector3); }
+    }
+    const pi = fe ? this.imgOf(A!) : p && this.imgOf(p);
     u.uHasPImg.value = pi && pi !== is ? 1 : 0;
     if (pi) { u.uPImgT.value = pi.img; rectIn(t, pi, u.uPImgR.value as THREE.Vector3); }
     const ws = this.waterOf(t);
@@ -591,7 +637,7 @@ export class QuadTerrain {
     const pw = p && this.waterOf(p);
     u.uHasPWater.value = pw ? 1 : 0;
     if (pw) { u.uPWaterT.value = pw.waterTex; rectIn(t, pw, u.uPWaterR.value as THREE.Vector3); }
-    u.uAppear.value = pe ? t.appear : 0;
+    u.uAppear.value = pe || fe ? t.appear : 0;
     u.uMask.value = t.mask;
     u.uSkirt.value = Math.max(2, (this.texel0.value / 2 ** t.z * TILE_PX * 2) / this.n) * this.exag;
     t.mesh!.visible = true;
@@ -612,6 +658,9 @@ export class QuadTerrain {
       uImgT: { value: null }, uImgR: { value: new THREE.Vector3(0, 0, 1) }, uHasImg: { value: 0 },
       uPImgT: { value: null }, uPImgR: { value: new THREE.Vector3(0, 0, 1) }, uHasPImg: { value: 0 },
       uAppear: { value: 0 },
+      uFrom: { value: 0 }, uFromT: { value: this.blankTex }, uFromR: { value: new THREE.Vector3(0, 0, 1) },
+      uFromA: { value: new THREE.Vector3(0, 0, 1) }, uFromWT: { value: this.blankTex },
+      uFromWR: { value: new THREE.Vector3(0, 0, 1) }, uHasFromW: { value: 0 }, uN: { value: this.n },
       uMask: { value: 15 },
       uWaterT: { value: null }, uWaterR: { value: new THREE.Vector3(0, 0, 1) }, uHasWater: { value: 0 },
       uPWaterT: { value: null }, uPWaterR: { value: new THREE.Vector3(0, 0, 1) }, uHasPWater: { value: 0 },
@@ -816,8 +865,21 @@ export class QuadTerrain {
     };
     const p = this.parentOf(t), pe = p && this.elevOf(p), pr = pe ? rectIn(t, pe) : null;
     const wOwn = waterFor(t), wPar = waterFor(p);
-    const appear = pe ? t.appear : 0;
+    // Arriving in place of a coarser ancestor: as the shader, towards its mesh.
+    const A = t.from, fe = A && this.elevOf(A);
+    const fromAt = (() => {
+      if (!A || !fe) return null;
+      const fr = rectIn(A, fe), ar = rectIn(t, A), wA = waterFor(A);
+      const wr = wA ? rectIn(A, wA.src) : null;
+      const vA = (i: number, j: number) => own(fe, fr, wA && { src: wA.src, r: wr! }, i / n, j / n);
+      return (u: number, v: number) => gridMeshHeight(ar.x + u * ar.z, ar.y + v * ar.z, n + 1, n + 1, vA);
+    })();
+    const appear = pe && !fromAt ? t.appear : 0;
     const vert = (i: number, j: number) => {
+      const h0 = vertGeo(i, j);
+      return fromAt && t.appear > 0 ? h0 + (fromAt(i / n, j / n) - h0) * t.appear : h0;
+    };
+    const vertGeo = (i: number, j: number) => {
       const u = i / n, v = j / n;
       const h = own(es, r, wOwn, u, v);
       if (!pe || !pr) return h;

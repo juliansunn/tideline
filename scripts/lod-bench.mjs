@@ -75,7 +75,8 @@ async function run(browser, r) {
   if (PROFILE) { await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', { interval: 500 }); await cdp.send('Profiler.start'); }
   const t0 = Date.now();
   await page.goto(BASE + '/explore/' + r.at + `?terrain=${TERRAIN}&debug`, { timeout: 120000 });
-  await page.waitForFunction(() => window.__tideline?.scene?.farField && window.__tlStats, null, { timeout: 120000 });
+  // The first view: when the loading screen lifts (the quadtree waits for its coarse levels).
+  await page.waitForFunction(() => window.__tideline?.scene?.farField && window.__tlStats && window.__tideline.scene.firstViewReady, null, { timeout: 120000 });
   const firstView = (Date.now() - t0) / 1000;
   const res = await page.evaluate(async ({ secs, hold, path }) => {
     const eng = window.__tideline, s = eng.scene, st = window.__tlStats, far = s.farField;

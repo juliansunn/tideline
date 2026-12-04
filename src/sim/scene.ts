@@ -186,6 +186,8 @@ export class Scene {
   private quad: QuadTerrain | null = null;
   private quadOn = false;
   get quadTerrain() { return this.quadOn ? this.quad : null; }
+  /** Whether there's a view worth showing (the quadtree's coarse levels are in). */
+  get firstViewReady() { return !this.quadOn || !this.quad || this.quad.firstViewReady; }
   /** Whether the quadtree preview should start on: ?terrain=quad, or the last choice. */
   static quadWanted() {
     if (typeof window === 'undefined') return false;
@@ -394,7 +396,7 @@ export class Scene {
     this.minElev = mn;
     this.maxElev = mxe;
     this.camera = { target: [extent[0] / 2, 0, extent[1] / 2], yaw: 0, pitch: 0.55, distance: 4000 };
-    stats.busy.window = () => (this.nearOn ? this.tileTarget.filter((v) => v < 1).length : 0);
+    stats.busy.window = () => (this.nearOn && !this.quadOn ? this.tileTarget.filter((v) => v < 1).length : 0);
     stats.busy.rings = () => (this.quadOn ? 0 : this.far?.busy(this.viewRange) ?? 0);
     stats.busy.quad = () => (this.quadOn && this.quad ? this.quad.pending : 0);
 

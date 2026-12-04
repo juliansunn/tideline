@@ -48,6 +48,26 @@ describe('tile mesh geomorph', () => {
     }
   });
 
+  // A tile arriving in place of an ancestor two or more levels up starts in
+  // the ancestor's mesh: its vertices sit on that mesh, and its own
+  // triangles must then reproduce it exactly (the ancestor's edges and b–c
+  // diagonals are edges of the finer grid).
+  it('a descendant on its ancestor\'s mesh draws exactly that mesh', () => {
+    const n = 16, side = n + 1;
+    const anc = (i: number, j: number) => Math.sin(i * 1.3) * 40 + Math.cos(j * 0.7) * 25 + i * j * 0.2;
+    const ancAt = (u: number, v: number) => gridMeshHeight(u, v, side, side, anc);
+    for (const k of [2, 3]) {
+      const s = 2 ** -k;
+      for (const [ox, oy] of [[0, 0], [1, 2], [3, 1]].map(([a, b]) => [(a % 2 ** k) * s, (b % 2 ** k) * s])) {
+        const child = (i: number, j: number) => ancAt(ox + (i / n) * s, oy + (j / n) * s);
+        for (let q = 0; q < 200; q++) {
+          const u = (q * 0.6180339) % 1, v = (q * 0.4142135) % 1;
+          expect(gridMeshHeight(u, v, side, side, child)).toBeCloseTo(ancAt(ox + u * s, oy + v * s), 9);
+        }
+      }
+    }
+  });
+
   it('has a skirt on all four edges', () => {
     const g = tileGrid(8);
     const sk = [...g.skirt].filter((s) => s === 1).length;

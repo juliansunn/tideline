@@ -399,6 +399,8 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const engineRef = useRef<Engine | null>(null);
   const sessionRef = useRef<Session | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
+  /** The loading screen stays until the terrain has a first view (Scene.firstViewReady). */
+  const [viewReady, setViewReady] = useState(false);
   const [meta, setMeta] = useState<{ name: string; sources: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState('Loading…');
@@ -475,6 +477,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       }, onSnap);
       engine.scene.datum = data.info.region.datums.navd88; // the quadtree's heights are NAVD88
       engineRef.current = engine;
+      const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); offReady(); } });
       sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
       setTiles(`${data.world.loadedCount()}/9 tiles`);
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
@@ -759,7 +762,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </div>
       )}
 
-      <div className={`overlay${s ? ' done' : ''}`}>
+      <div className={`overlay${s && viewReady ? ' done' : ''}`}>
         <p>{error ?? progress}</p>
         {error && <a className="back" href={exploreHref(DEFAULT_SPOT.lat, DEFAULT_SPOT.lon, DEFAULT_SPOT.name)}>Go to {DEFAULT_SPOT.name} instead →</a>}
       </div>

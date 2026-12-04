@@ -135,9 +135,40 @@ geomorph's continuous motion over one long frame, mostly within one tile,
 plus a two-level hand-over inside one frame (`q16>q14`). At 60 fps they'd be
 about 20× smaller per frame. That still has to be confirmed on a real GPU.
 
-Not yet measured: frame times and stalls on a real GPU. Run
-`node scripts/lod-bench.mjs --terrain quad` and `--terrain window` against a
-dev server on a machine with a GPU.
+### On a real GPU (a MacBook Air, dev server)
+
+`node scripts/lod-bench.mjs --terrain quad` and `--terrain window`:
+
+| run | | fps | p95 ms | max ms | pops (max px) | requests / MB |
+|---|---|---|---|---|---|---|
+| cold-beach | window | 59 | 20.1 | 126 | 0 | 589 / 21 |
+| | quadtree | 60 | 18.9 | 242 | 4 (15.5) | 1047 / 42 |
+| zoom-in | window | 60 | 18.2 | 58 | 0 | 711 / 28 |
+| | quadtree | 60 | 20.4 | 55 | 7 (750) | 1600 / 55 |
+| low-pass | window | 60 | 18.3 | 69 | 1 (3.4) | 940 / 29 |
+| | quadtree | 59 | 19.6 | 80 | 10 (110) | 2649 / 93 |
+| cruise | window | 60 | 21.4 | 109 | 0 | 1064 / 35 |
+| | quadtree | 60 | 18.8 | 111 | 1 (30) | 2912 / 101 |
+
+- **Frame times are the same.**
+- **Every quadtree pop happened while it was loading,** in the first seconds
+  of a run or when several levels arrived at once. Each was a tile replacing an
+  ancestor several levels up (`q2>q6`, `q13>q15`). It started in its parent's
+  shape, not in the ancestor's, which is what was on screen.
+  - Fixed since: a tile that replaces an ancestor other than its parent now
+    starts in that ancestor's mesh, and its imagery fades from the
+    ancestor's.
+  - The loading screen now also waits for the levels down to z9 (at most
+    4 s), as the window waited for its coarse sketch. The bench starts
+    measuring when it lifts.
+  - Under SwiftShader, the zoom-in's largest step went from 750 px to 63 px.
+    What remains is the 0.6 s fade-in at 3 fps. Run the GPU bench again to
+    confirm.
+- **"Never settled"** was the hidden window grid. It counted as busy until all
+  its z14 tiles were in, and with the quadtree on it no longer does.
+- **Two to three times the requests and bytes.** Each tile has its own
+  height, imagery and water fetch, and the quadtree also loads the sharper
+  imagery the window never had. This is the next thing to trim.
 
 ## Not done yet
 
