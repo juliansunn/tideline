@@ -67,6 +67,10 @@ const ladderQuality = (l: number, terrainStep: number): Quality => {
 type WeatherRow = { t: number; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null; airC?: number | null; code?: number | null };
 
 export type Snapshot = {
+  /** The time shown (unix s, to the minute) and the window it can move in. */
+  t: number;
+  start: number;
+  end: number;
   when: string;
   rel: string;
   mode: Mode;
@@ -269,11 +273,7 @@ export class Engine {
 
     this.chart = new TideChart(chartCanvas, {
       timeZone: tz,
-      onScrub: (t) => {
-        this.t = t;
-        this.mode = 'paused';
-        this.emit(true);
-      },
+      onScrub: (t) => this.setTime(t),
     });
     this.chart.setData(tides, region.datums);
 
@@ -414,6 +414,12 @@ export class Engine {
   }
 
   // --- controls ---
+  /** Move to a moment (pauses the clock there), as dragging the tide chart does. */
+  setTime(t: number) {
+    this.t = Math.min(this.tides.end, Math.max(this.tides.start, t));
+    this.mode = 'paused';
+    this.emit(true);
+  }
   togglePlay() {
     this.mode = this.mode === 'playing' ? 'paused' : 'playing';
     this.emit(true);
@@ -937,6 +943,9 @@ export class Engine {
     if (simulated) status = { ...status, text: status.text ? `What-if: ${status.text}` : 'What-if: your own settings.' };
 
     this.onSnapshot({
+      t: Math.round(t / 60) * 60,
+      start: this.tides.start,
+      end: this.tides.end,
       when: clock.format(new Date(t * 1000)),
       rel,
       mode: this.mode,

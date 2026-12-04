@@ -127,10 +127,10 @@ const FRAME_M: Record<string, number> = { country: 1_500_000, state: 600_000, ci
 
 export type LayerKey = 'labels' | 'clouds' | 'currents' | 'detail';
 const LAYER_NAMES: Array<[LayerKey, string, string]> = [
-  ['labels', 'Names', 'Place names'],
-  ['clouds', 'Clouds', 'Live satellite clouds (GOES-West), from high up'],
-  ['currents', 'Currents', 'Surface currents from NOAA HF radar'],
-  ['detail', '3D', 'Buildings and trees, close up'],
+  ['labels', 'Place names', 'Towns, peaks, beaches and landmarks'],
+  ['clouds', 'Live clouds', 'Live satellite clouds (GOES-West), seen from high up'],
+  ['currents', 'Ocean currents', 'Surface currents from NOAA HF radar'],
+  ['detail', 'Buildings and trees', '3D buildings and trees, close up'],
 ];
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
 type Session = {
@@ -301,7 +301,7 @@ function attachWorld(engine: Engine, world: World, on: {
 }
 
 /** Instruments, controls help and a touch stick while flying. */
-function FlightHud({ f, plane, onExit }: { f: FlightState; plane: Aircraft; onExit: () => void }) {
+function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
   const stick = useRef<HTMLDivElement>(null);
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
   const move = (e: React.PointerEvent) => {
@@ -339,7 +339,6 @@ function FlightHud({ f, plane, onExit }: { f: FlightState; plane: Aircraft; onEx
         </div>
         <div className="thr-btns"><button type="button" onClick={() => thr(0.15)}>Thr +</button><button type="button" onClick={() => thr(-0.15)}>Thr −</button></div>
       </div>
-      <button type="button" className="flight-exit" onClick={onExit}>Stop flying</button>
     </div>
   );
 }
@@ -385,14 +384,14 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const [meta, setMeta] = useState<{ name: string; sources: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState('Loading…');
-  const [viewOpen, setViewOpen] = useState(false);
-  const [simOpen, setSimOpen] = useState(false);
+  /** The World settings drawer (sea, weather, layers, view). */
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [tiles, setTiles] = useState<string | null>(null);
   const [touch, setTouch] = useState(false);
   // Phones: details, the tide chart and the panels start folded so the scene
   // stays visible; the eye button hides all of it.
   const [hudOpen, setHudOpen] = useState(true);
-  const [chartOpen, setChartOpen] = useState(true);
+  const [chartOpen, setChartOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, currents: true, detail: true });
   const layerOnRef = useRef(layerOn);
@@ -402,15 +401,15 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
     const ses = sessionRef.current;
     if (!ses) return;
     const p = ses.plane;
-    if (p.active) { p.stop(); setFlight(null); setChromeHidden(false); }
-    else { ses.stopFlight(); p.start(); setFlight(p.state()); setChromeHidden(true); }
+    if (p.active) { p.stop(); setFlight(null); }
+    else { ses.stopFlight(); p.start(); setFlight(p.state()); setDrawerOpen(false); }
   };
   useEffect(() => {
     if (!flight) return;
     const id = window.setInterval(() => { const p = sessionRef.current?.plane; if (p?.active) setFlight(p.state()); }, 120);
     const esc = (e: KeyboardEvent) => {
       const p = sessionRef.current?.plane;
-      if (e.code === 'Escape' && p?.active) { p.stop(); setFlight(null); setChromeHidden(false); }
+      if (e.code === 'Escape' && p?.active) { p.stop(); setFlight(null); }
     };
     window.addEventListener('keydown', esc);
     return () => { window.clearInterval(id); window.removeEventListener('keydown', esc); };
@@ -475,11 +474,8 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       console.error(err);
       if (!cancelled) setError(`Couldn't build this place: ${err.message}`);
     });
-    const wide = window.innerWidth > 720;
-    setViewOpen(wide);
-    setSimOpen(wide);
-    setHudOpen(wide);
-    setChartOpen(wide);
+    // Phones start with the details folded; the tide chart opens on request.
+    setHudOpen(window.innerWidth > 720);
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest('input, select, textarea')) return;
       if (e.code === 'Space') {
@@ -503,37 +499,44 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const s = snap;
   const playing = s?.mode === 'playing';
   const wave = s?.wave;
-  const presets = s ? [
+  const coastal = !!s?.coastal;
+  const flying = flight !== null;
+  const seaPresets = s ? [
     { label: 'Flat calm', apply: () => engine()?.setSim({ waves: { h: 0.4, period: 9, from: wave!.from } }) },
     { label: 'Big winter swell', apply: () => engine()?.setSim({ waves: { h: 6, period: 18, from: 290 } }) },
     { label: 'Storm surge', apply: () => engine()?.setSim({ surge: 1.5, waves: { h: 5, period: 11, from: 200 }, weather: { cloud: 1, rainMm: 8, windMs: 20, windFrom: 190, visKm: 4 } }) },
     { label: 'King tide', apply: () => engine()?.setSim({ tide: s.datums.mhhw + 0.45 }) },
-    { label: 'Sea fog', apply: () => engine()?.setSim({ weather: { cloud: 0.9, rainMm: 0, windMs: 2, visKm: 1.5 } }) },
-    { label: 'Clear skies', apply: () => engine()?.setSim({ weather: { cloud: 0, rainMm: 0, visKm: 40 } }) },
   ] : [];
+  const weatherPresets = [
+    { label: 'Clear skies', apply: () => engine()?.setSimWeather({ cloud: 0, rainMm: 0, visKm: 40 }) },
+    { label: 'Sea fog', apply: () => engine()?.setSimWeather({ cloud: 0.9, rainMm: 0, windMs: 2, visKm: 1.5 }) },
+    { label: 'Storm', apply: () => engine()?.setSimWeather({ cloud: 1, rainMm: 8, windMs: 20, visKm: 4 }) },
+  ];
+  // While flying, only the mode switch and the flight instruments show.
+  const chrome = !chromeHidden && !flying;
+  const loading = tiles && !tiles.startsWith('9/');
 
   return (
     <>
       <canvas id="scene" ref={sceneRef} aria-label="3D view of the world" />
+
       {!chromeHidden && (
         <div className="world-top">
-          <SearchBox onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); sessionRef.current?.flyTo(p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />
-          <div className="layer-chips" role="group" aria-label="Layers">
-            {LAYER_NAMES.map(([k, label, title]) => (
-              <button key={k} type="button" aria-pressed={layerOn[k]} title={title} onClick={() => toggleLayer(k)}>{label}</button>
-            ))}
-            <button type="button" className="fly" title="Fly a small plane from here" onClick={toggleFlight}>✈ Fly</button>
+          {!flying && <SearchBox onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); sessionRef.current?.flyTo(p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />}
+          <div className="modes" role="group" aria-label="Mode">
+            <button type="button" aria-pressed={!flying} title="Move around the world" onClick={() => flying && toggleFlight()}>Explore</button>
+            <button type="button" aria-pressed={flying} title="Fly a small plane from here" onClick={() => !flying && toggleFlight()}>✈ Fly</button>
           </div>
         </div>
       )}
 
-      {flight && sessionRef.current && <FlightHud f={flight} plane={sessionRef.current.plane} onExit={toggleFlight} />}
+      {flight && sessionRef.current && <FlightHud f={flight} plane={sessionRef.current.plane} />}
 
       <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
         onClick={() => setChromeHidden((h) => !h)}>{chromeHidden ? '◱' : '◰'}</button>
 
-      <header className={`hud${hudOpen ? '' : ' folded'}${chromeHidden ? ' hidden' : ''}`} aria-live="polite">
+      <header className={`hud${hudOpen ? '' : ' folded'}${chrome ? '' : ' hidden'}`} aria-live="polite">
         <div className="brand">
           <h1>Tideline</h1>
           <span className="place">{meta?.name ?? 'Loading…'}</span>
@@ -543,21 +546,15 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </div>
         <p className="sky-line">{s ? `${s.weather} · ${s.sunText}` : ''}</p>
         {/* The sea readouts only where there is a tide to read. */}
-        {s?.coastal && (
+        {coastal && s && (
           <dl className="readouts">
             <div><dt>Tide</dt><dd>{s.tide}</dd><dd className="sub">{s.trend}</dd></div>
             <div><dt>Waves</dt><dd>{s.waves}</dd><dd className="sub">{s.swells}</dd><dd className="sub">{s.buoy}</dd></div>
             <div><dt>Runup</dt><dd>{s.runup}</dd><dd className="sub">{s.reach}</dd></div>
           </dl>
         )}
-        {tiles && (
-          <p className="explore-line">
-            Exploring · {tiles} loaded ·{' '}
-            {touch ? 'drag to travel · two fingers to turn' : <><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or drag to travel · Ctrl-drag to turn</>}
-          </p>
-        )}
-        <p className="status" data-tone={s?.status.tone ?? ''}>{s?.status.text}</p>
-        {s?.coastal && (
+        {s?.status.text && <p className="status" data-tone={s.status.tone}>{s.status.text}</p>}
+        {coastal && (
           <ul className="legend" aria-label="Map key">
             <li><i className="sw water" />Sea at this tide</li>
             <li><i className="sw swash" />Wave runup</li>
@@ -565,15 +562,30 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
             <li><i className="sw cut" />Low but cut off from the sea</li>
           </ul>
         )}
+        <p className="explore-line">
+          {loading && <>Loading detail · {tiles} · </>}
+          {touch ? 'Drag to move · two fingers to turn and tilt' : <>Drag or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to move · right-drag to turn</>}
+        </p>
       </header>
 
-      <div className={`panels${chromeHidden ? ' hidden' : ''}`}>
-        <details className="settings" open={simOpen} onToggle={(e) => setSimOpen(e.currentTarget.open)}>
-          <summary>What if…</summary>
-          <div className="settings-body">
-            <p className="fine">Change the sea yourself and watch the coast respond.</p>
+      {chrome && (
+        <button type="button" className="drawer-toggle" aria-expanded={drawerOpen} aria-controls="world-settings"
+          onClick={() => setDrawerOpen((o) => !o)}>{drawerOpen ? 'Close' : 'World settings'}</button>
+      )}
+
+      <aside id="world-settings" className={`drawer${drawerOpen && chrome ? ' open' : ''}`} aria-label="World settings" hidden={!drawerOpen || !chrome}>
+        {s?.simulated && (
+          <div className="whatif">
+            <span>You&apos;ve changed this world.</span>
+            <button type="button" className="primary" onClick={() => engine()?.resetSim()}>Back to live data</button>
+          </div>
+        )}
+
+        <details className="section" open={coastal}>
+          <summary>Sea</summary>
+          <div className="section-body">
             <div className="presets">
-              {presets.map((p) => <button type="button" key={p.label} onClick={p.apply}>{p.label}</button>)}
+              {seaPresets.map((p) => <button type="button" key={p.label} onClick={p.apply}>{p.label}</button>)}
             </div>
             <label className="check">
               <input type="checkbox" checked={s?.sim.tide != null}
@@ -595,6 +607,20 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
             <label className="range" htmlFor="sim-d">Coming from <span>{wave ? `${compass(wave.from)} · ${Math.round(wave.from)}°` : ''}</span></label>
             <input type="range" id="sim-d" min={0} max={359} step={1} value={wave ? Math.round(wave.from) : 270}
               onChange={(e) => engine()?.setSimWave({ from: Number(e.target.value) })} />
+            <label className="range" htmlFor="opt-shelter">
+              Shelter from the open sea <span>{s ? `${Math.round(s.shelter * 100)}% reaches shore` : ''}</span>
+            </label>
+            <input type="range" id="opt-shelter" min="0.1" max="1" step="0.05" value={s?.shelter ?? 0.85}
+              onChange={(e) => engine()?.setShelter(Number(e.target.value))} />
+          </div>
+        </details>
+
+        <details className="section" open={!coastal}>
+          <summary>Weather</summary>
+          <div className="section-body">
+            <div className="presets">
+              {weatherPresets.map((p) => <button type="button" key={p.label} onClick={p.apply}>{p.label}</button>)}
+            </div>
             <label className="range" htmlFor="sim-cloud">Cloud cover <span>{s ? `${Math.round(s.wx.cloud * 100)}%` : ''}</span></label>
             <input type="range" id="sim-cloud" min={0} max={1} step={0.05} value={s?.wx.cloud ?? 0}
               onChange={(e) => engine()?.setSimWeather({ cloud: Number(e.target.value) })} />
@@ -607,29 +633,43 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
             <label className="range" htmlFor="sim-vis">Visibility <span>{s ? `${s.wx.visKm.toFixed(1)} km` : ''}</span></label>
             <input type="range" id="sim-vis" min={0.5} max={40} step={0.5} value={s?.wx.visKm ?? 30}
               onChange={(e) => engine()?.setSimWeather({ visKm: Number(e.target.value) })} />
-            <button type="button" className="primary" disabled={!s?.simulated} onClick={() => engine()?.resetSim()}>Back to live data</button>
           </div>
         </details>
 
-        <details className="settings" open={viewOpen} onToggle={(e) => setViewOpen(e.currentTarget.open)}>
-          <summary>View &amp; layers</summary>
-          <div className="settings-body">
+        <details className="section">
+          <summary>Layers</summary>
+          <div className="section-body">
+            {LAYER_NAMES.map(([k, label, title]) => (
+              <label className="check" key={k} title={title}>
+                <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
+              </label>
+            ))}
             <label className="check">
               <input type="checkbox" checked={s?.layers.imagery ?? true} disabled={!s?.hasImagery}
                 onChange={(e) => engine()?.setLayers({ imagery: e.target.checked })} /> Aerial imagery
             </label>
-            <label className="check">
-              <input type="checkbox" checked={s?.layers.intertidal ?? true}
-                onChange={(e) => engine()?.setLayers({ intertidal: e.target.checked })} /> Intertidal zone
-            </label>
-            <label className="check">
-              <input type="checkbox" checked={s?.layers.swash ?? true}
-                onChange={(e) => engine()?.setLayers({ swash: e.target.checked })} /> Wave runup
-            </label>
-            <label className="check" title="Breaking height along the waterline from refraction and shoaling; labels mark where waves focus">
-              <input type="checkbox" checked={s?.layers.focus ?? false}
-                onChange={(e) => engine()?.setLayers({ focus: e.target.checked })} /> Surf peaks
-            </label>
+            {coastal && (
+              <>
+                <label className="check">
+                  <input type="checkbox" checked={s?.layers.intertidal ?? true}
+                    onChange={(e) => engine()?.setLayers({ intertidal: e.target.checked })} /> Intertidal zone
+                </label>
+                <label className="check">
+                  <input type="checkbox" checked={s?.layers.swash ?? true}
+                    onChange={(e) => engine()?.setLayers({ swash: e.target.checked })} /> Wave runup
+                </label>
+                <label className="check" title="Breaking height along the waterline from refraction and shoaling; labels mark where waves focus">
+                  <input type="checkbox" checked={s?.layers.focus ?? false}
+                    onChange={(e) => engine()?.setLayers({ focus: e.target.checked })} /> Surf peaks
+                </label>
+              </>
+            )}
+          </div>
+        </details>
+
+        <details className="section">
+          <summary>View</summary>
+          <div className="section-body">
             <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×</span></label>
             <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
               onChange={(e) => engine()?.setExag(Number(e.target.value))} />
@@ -645,11 +685,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
               </select>
               <button type="button" onClick={() => engine()?.trueScale()}>True scale</button>
             </div>
-            <label className="range" htmlFor="opt-shelter">
-              Shelter from the open sea <span>{s ? `${Math.round(s.shelter * 100)}% reaches shore` : ''}</span>
-            </label>
-            <input type="range" id="opt-shelter" min="0.1" max="1" step="0.05" value={s?.shelter ?? 0.85}
-              onChange={(e) => engine()?.setShelter(Number(e.target.value))} />
             <div className="row">
               <label className="inline" htmlFor="opt-quality">Quality</label>
               <select id="opt-quality" value={String(s?.quality.mode ?? 'auto')}
@@ -664,21 +699,25 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
             <p className="fine">{meta?.sources} Weather: Open-Meteo (CC BY 4.0). Sun and moon computed for this place and time.</p>
           </div>
         </details>
-      </div>
+      </aside>
 
-      <section className={`timeline${chartOpen ? '' : ' folded'}${chromeHidden ? ' hidden' : ''}`} aria-label="Time">
+      <section className={`timeline${chartOpen && coastal ? '' : ' folded'}${chrome ? '' : ' hidden'}`} aria-label="Time">
         <div className="timebar">
           <div className="when"><span id="when">{s?.when ?? '—'}</span><span className="rel">{s?.rel}</span></div>
+          <input type="range" className="time-slider" aria-label="Time" min={s?.start ?? 0} max={s?.end ?? 1} step={600}
+            value={s?.t ?? 0} onChange={(e) => engine()?.setTime(Number(e.target.value))} />
           <div className="buttons">
             <button type="button" disabled={!s || s.mode === 'live'} onClick={() => engine()?.goLive()}>Now</button>
             <button type="button" aria-pressed={playing} onClick={() => engine()?.togglePlay()}>{playing ? 'Pause' : 'Play'}</button>
             <select aria-label="Playback speed" defaultValue={3600} onChange={(e) => engine()?.setSpeed(Number(e.target.value))}>
               {SPEEDS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select>
-            <button type="button" className="chart-toggle" aria-expanded={chartOpen}
-              onClick={() => { setChartOpen((o) => !o); requestAnimationFrame(() => window.dispatchEvent(new Event('resize'))); }}>
-              {chartOpen ? 'Hide chart' : 'Chart'}
-            </button>
+            {coastal && (
+              <button type="button" className="chart-toggle" aria-expanded={chartOpen}
+                onClick={() => { setChartOpen((o) => !o); requestAnimationFrame(() => window.dispatchEvent(new Event('resize'))); }}>
+                {chartOpen ? 'Hide tides' : 'Tides'}
+              </button>
+            )}
           </div>
         </div>
         <canvas id="chart" ref={chartRef} tabIndex={0} aria-label="Tide curve; drag or use arrow keys to move through time" />

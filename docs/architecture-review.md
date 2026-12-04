@@ -1,9 +1,11 @@
 # Tideline architecture and UX review (2026-12-04)
 
-> **Progress:** steps 1 (cleanup), 2 (home decoupled from tides) and 4
-> (camera rig + frame-loop scheduler) are done. The world opens anywhere in
-> the US without a tide station; one frame loop drives the camera, fly-to,
-> keyboard travel, the aircraft and periodic jobs. Steps 3, 5 and 6 are open.
+> **Progress:** steps 1 (cleanup), 2 (home decoupled from tides), 3 (one
+> settings drawer, Explore/Fly mode switch, slim time bar with the tide chart
+> on request) and 4 (camera rig + frame-loop scheduler) are done. The world
+> opens anywhere in the US without a tide station; one frame loop drives the
+> camera, fly-to, keyboard travel, the aircraft and periodic jobs. Steps 5
+> (quadtree terrain) and 6 (coast sim as a local overlay) are open.
 
 The goal, as stated: **explore a 3D simulated United States, change its
 settings, and fly through it**, with detail that sharpens smoothly as you get
