@@ -28,6 +28,7 @@ import { gridMeshHeight } from '../meshHeight';
 import { stats } from '../stats';
 import type { FarField } from '../farField';
 import { tilesUrl } from '../labels';
+import { decodeTerrarium } from './decode';
 import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, maskAt, waterMask, type WaterMask } from './waterMask';
 import {
   TILE_PX, type Box, horizonM, keyOf, latOfY, lodK, lonOfX, selectTiles, tileGrid, xOfLon, yOfLat,
@@ -250,6 +251,38 @@ type Tile = {
   mask: number;
 };
 
+async function mainThread(msg: { kind: 'terrarium' | 'water'; url: string; z?: number; x?: number; y?: number }) {
+  if (msg.kind === 'water') return { water: (await waterMask(msg.url, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0)) ?? undefined };
+  const b = await bitmap(msg.url);
+  return { elev: b ? decodeTerrarium(b) : undefined };
+}
+
+/** Two workers fetch and decode heights and water masks (tileWorker.ts). */
+class Workers {
+  private pool: Worker[] = [];
+  private next = 0;
+  private id = 0;
+  private waiting = new Map<number, (v: { elev?: Float32Array; water?: WaterMask }) => void>();
+  run(msg: { kind: 'terrarium' | 'water'; url: string; z?: number; x?: number; y?: number }): Promise<{ elev?: Float32Array; water?: WaterMask }> {
+    if (typeof Worker === 'undefined') return mainThread(msg); // same code, on this thread
+    if (!this.pool.length) for (let i = 0; i < 2; i++) {
+      const w = new Worker(new URL('./tileWorker.ts', import.meta.url), { type: 'module' });
+      w.onmessage = (e: MessageEvent<{ id: number; elev?: Float32Array; water?: WaterMask }>) => {
+        const done = this.waiting.get(e.data.id);
+        this.waiting.delete(e.data.id);
+        done?.(e.data);
+      };
+      // A worker that fails to start (or dies) mustn't leave loads hanging.
+      w.onerror = () => { for (const done of this.waiting.values()) done({}); this.waiting.clear(); };
+      this.pool.push(w);
+    }
+    const id = ++this.id;
+    const w = this.pool[this.next++ % this.pool.length];
+    return new Promise<{ elev?: Float32Array; water?: WaterMask }>((res) => { this.waiting.set(id, res); w.postMessage({ id, ...msg }); });
+  }
+  dispose() { for (const w of this.pool) w.terminate(); this.pool = []; }
+}
+
 async function bitmap(url: string): Promise<ImageBitmap | null> {
   try {
     const r = await fetch(url);
@@ -307,8 +340,7 @@ export class QuadTerrain {
   private lodK = { value: 1 };
   private texel0 = { value: 1 };
   private blankTex: THREE.DataTexture;
-  private scratch = new OffscreenCanvas(TILE_PX, TILE_PX);
-  private sctx = this.scratch.getContext('2d', { willReadFrequently: true })!;
+  private workers = new Workers();
   private disposed = false;
   /** OpenFreeMap's vector tile URL template (for the water masks) */
   private vectorTiles = tilesUrl();
@@ -560,7 +592,9 @@ export class QuadTerrain {
       return t.prio;
     };
     const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, () => bitmap(url));
-    const tp = t.z <= ELEV_MAX_Z ? q('t', TERRAIN(t.z, t.x, t.y)) : Promise.resolve(null);
+    const tp: Promise<Float32Array | null> = t.z <= ELEV_MAX_Z
+      ? loads.add(`qt:t:${t.key}`, 's3.amazonaws.com', prio, () => this.workers.run({ kind: 'terrarium', url: TERRAIN(t.z, t.x, t.y) }).then((r) => r.elev ?? null))
+      : Promise.resolve(null);
     const np: Promise<Float32Array | null> = t.z === NOAA_Z
       ? loads.add(`qt:n:${t.key}`, 'local', prio, () => {
         // Decided when it starts, by when the z15 heights are usually in.
@@ -571,7 +605,7 @@ export class QuadTerrain {
       : Promise.resolve(null);
     const ip = t.z <= IMG_MAX_Z ? q('i', IMAGERY(t.z, t.x, t.y)) : Promise.resolve(null);
     const wp: Promise<WaterMask | null> = MASK_ZOOMS.includes(t.z)
-      ? loads.add(`qt:w:${t.key}`, 'tiles.openfreemap.org', prio, async () => waterMask(await this.vectorTiles, t.z, t.x, t.y))
+      ? loads.add(`qt:w:${t.key}`, 'tiles.openfreemap.org', prio, async () => (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z: t.z, x: t.x, y: t.y })).water ?? null)
       : Promise.resolve(null);
     void Promise.allSettled([tp, ip, np, wp]).then(([a, b, c, w]) => {
       const mask = w.status === 'fulfilled' ? w.value : null;
@@ -579,19 +613,11 @@ export class QuadTerrain {
       const noaa = c.status === 'fulfilled' ? c.value : null;
       const cancelled = [a, b, c, w].some((r) => r.status === 'rejected' && r.reason instanceof Cancelled);
       if (this.disposed || this.tiles.get(t.key) !== t || cancelled) {
-        eb?.close(); ib?.close(); mask?.image.close();
+        ib?.close(); mask?.image.close();
         if (this.tiles.get(t.key) === t) t.state = 'new'; // wanted again later: fetch again
         return;
       }
-      if (eb) {
-        this.sctx.clearRect(0, 0, TILE_PX, TILE_PX);
-        this.sctx.drawImage(eb, 0, 0);
-        const d = this.sctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
-        const e = new Float32Array(TILE_PX * TILE_PX);
-        for (let i = 0; i < e.length; i++) e[i] = d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768;
-        eb.close();
-        this.setElev(t, e);
-      }
+      if (eb) this.setElev(t, eb);
       if (noaa) this.setElev(t, this.fillFromAbove(t, noaa));
       if (mask) {
         const tex = new THREE.Texture(mask.image);
@@ -734,6 +760,7 @@ export class QuadTerrain {
   }
 
   dispose() {
+    this.workers.dispose();
     this.disposed = true;
     for (const t of [...this.tiles.values()]) this.drop(t);
     this.blankTex.dispose();

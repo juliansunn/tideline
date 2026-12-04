@@ -63,6 +63,9 @@ shaders, loading).
     time without waiting a round trip per level.
   - Requests nobody wants any more are dropped (shared `loadQueue`).
   - Moving fast, it also queues tiles for where the eye will be 4 s ahead.
+  - Two workers (`terrain/tileWorker.ts`) fetch and decode Terrarium heights
+    and rasterise water masks; the main thread only receives the arrays (it
+    falls back to doing the same itself where there are no workers).
 - **Per-tile GPU resources.** Each tile has a 256² float height texture, an
   imagery texture, and positions computed in double precision relative to its
   own centre. An arrival is one small upload, and nothing else is rebuilt.
@@ -111,8 +114,6 @@ dev server on a machine with a GPU.
 
 ## Not done yet
 
-- **Terrarium decode in a worker.** It's about 1 ms per tile on the main
-  thread today.
 - **Retire the old stack** (`world.ts` window terrain, `clipmap.ts`,
   `farField.ts` rings, `closeup.ts`, the ring map). Do this once the real-GPU
   bench agrees and step 6 has moved the coast simulation off the window.
