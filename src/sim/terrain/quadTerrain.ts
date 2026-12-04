@@ -31,7 +31,7 @@ import { tilesUrl } from '../labels';
 import { decodeTerrarium } from './decode';
 import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, maskAt, waterMask, type WaterMask } from './waterMask';
 import {
-  TILE_PX, type Box, horizonM, keyOf, latOfY, lodK, lonOfX, selectTiles, tileGrid, xOfLon, yOfLat,
+  TILE_PX, type Box, boxDistance, horizonM, keyOf, latOfY, lodK, lonOfX, selectTiles, tileGrid, xOfLon, yOfLat,
 } from './tiles';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
@@ -46,6 +46,11 @@ const ROOT_Z = 2;
 // cover the coast). Cells NOAA lacks are filled from the z15 tile.
 const NOAA_Z = 16;
 const NOAA_BELOW_M = 100;
+/** The coast simulation's heights come from this level (≈ 7.6 m texels at
+ *  37° N, a little finer than the simulation's grid); its coastal tiles also
+ *  get NOAA's DEM, for the bathymetry the wave refraction runs on. */
+const SIM_Z = 14;
+const SIM_PRIO = 560;
 const ELEV_MAX_Z = 15;
 const IMG_MAX_Z = 17;
 const APPEAR_S = 0.6;
@@ -299,6 +304,16 @@ function rectIn(t: { z: number; x: number; y: number }, a: { z: number; x: numbe
   return out.set((t.x - a.x * k) * s, (t.y - a.y * k) * s, s);
 }
 
+function dem(t: { z: number; x: number; y: number }): Promise<Float32Array | null> {
+  return fetch(`/api/dem?z=${t.z}&x=${t.x}&y=${t.y}`)
+    .then((r) => (r.ok ? r.arrayBuffer() : null))
+    .then((b) => (b && b.byteLength === TILE_PX * TILE_PX * 4 ? new Float32Array(b) : null))
+    .catch(() => null);
+}
+function minOf(e: Float32Array) { let m = Infinity; for (let i = 0; i < e.length; i++) if (e[i] < m) m = e[i]; return m; }
+/** NOAA's cells, and the tile's own Terrarium heights where NOAA has none. */
+function fillNaN(e: Float32Array, own: Float32Array) { for (let i = 0; i < e.length; i++) if (Number.isNaN(e[i])) e[i] = own[i]; return e; }
+
 function bilinear(e: Float32Array, u: number, v: number) {
   const n = TILE_PX;
   const fx = Math.min(n - 1, Math.max(0, u * n - 0.5)), fy = Math.min(n - 1, Math.max(0, v * n - 0.5));
@@ -368,6 +383,9 @@ export class QuadTerrain {
   drawnLevels() { const m: Record<number, number> = {}; for (const t of this.drawn) m[t.z] = (m[t.z] ?? 0) + 1; return m; }
   /** Wanted tiles not in yet. */
   pending = 0;
+  /** Bumped whenever heights at the simulation's level or coarser arrive. */
+  heightVersion = 0;
+  private simArea: Array<[number, number, number, number]> = [];
 
   private get(z: number, x: number, y: number, make = false): Tile | undefined {
     const n = 2 ** z;
@@ -473,12 +491,62 @@ export class QuadTerrain {
       this.place(t, scaleKey);
       next.push(t);
     }
+    // The coast simulation's area: its SIM_Z tiles, after what the view needs, and kept.
+    for (const [w, s, e, n] of this.simArea) {
+      const x0 = Math.floor(xOfLon(w, SIM_Z)), x1 = Math.floor(xOfLon(e, SIM_Z) - 1e-9);
+      const y0 = Math.floor(yOfLat(n, SIM_Z)), y1 = Math.floor(yOfLat(s, SIM_Z) - 1e-9);
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const t = this.get(SIM_Z, x, y, true)!;
+        if (t.wantedAt !== now) t.prio = SIM_PRIO - 10 * Math.log2(1 + boxDistance(eye, this.box(SIM_Z, x, y)) / 100);
+        t.wantedAt = now;
+        if (t.state === 'new') this.load(t);
+      }
+    }
     for (const t of this.drawn) if (t.drawnFrame !== this.frame && t.mesh) { t.mesh.visible = false; t.hMesh!.visible = false; }
     this.drawn = next;
     this.evict();
     // The ground map redraws when the drawn set, a blend or the eye (morphs) moves.
     const q = Math.max(4, eye[1] * 0.02);
     this.sig = next.map((t) => t.key + (t.mask !== 15 ? '/' + t.mask : '') + (t.appear > 0 ? ':' + Math.round(t.appear * 10) : '')).join(',') + `|${Math.round(eye[0] / q)},${Math.round(eye[1] / q)},${Math.round(eye[2] / q)}|${this.level.toFixed(2)}|${this.rise}`;
+  }
+
+  /** Where the coast simulation runs (lon/lat boxes, w s e n): its tiles at
+   *  the simulation's level are fetched and kept while it's set. */
+  setSimArea(boxes: Array<[number, number, number, number]>) { this.simArea = boxes; }
+
+  /**
+   * Heights (m, NAVD88) at the centres of a cols × rows grid over a lon/lat
+   * box, row 0 north, from the simulation's level, or the nearest coarser
+   * tile that's in. NaN where nothing is; `complete` once every cell came
+   * from the simulation's level.
+   */
+  sampleHeights([w, s, e, n]: [number, number, number, number], cols: number, rows: number) {
+    const out = new Float32Array(cols * rows);
+    const fx = new Float64Array(cols);
+    for (let c = 0; c < cols; c++) fx[c] = xOfLon(w + ((c + 0.5) / cols) * (e - w), SIM_Z);
+    let complete = true;
+    let ck = '', src: Tile | null = null;
+    for (let r = 0; r < rows; r++) {
+      const fy = yOfLat(n - ((r + 0.5) / rows) * (n - s), SIM_Z);
+      const ty = Math.floor(fy);
+      for (let c = 0; c < cols; c++) {
+        const tx = Math.floor(fx[c]);
+        const k = tx + ',' + ty;
+        if (k !== ck) {
+          ck = k;
+          src = null;
+          for (let d = 0; d <= SIM_Z - ROOT_Z && !src; d++) {
+            const a = this.get(SIM_Z - d, tx >> d, ty >> d);
+            if (a?.state === 'ready' && a.elev) src = a;
+          }
+          if (!src || src.z < SIM_Z) complete = false;
+        }
+        if (!src) { out[r * cols + c] = NaN; continue; }
+        const m = 2 ** (SIM_Z - src.z);
+        out[r * cols + c] = bilinear(src.elev!, fx[c] / m - src.x, fy / m - src.y);
+      }
+    }
+    return { e: out, complete };
   }
 
   /** Changes whenever what's drawn changes (for the ground map). */
@@ -600,14 +668,20 @@ export class QuadTerrain {
         // Decided when it starts, by when the z15 heights are usually in.
         const up = this.get(ELEV_MAX_Z, t.x >> (t.z - ELEV_MAX_Z), t.y >> (t.z - ELEV_MAX_Z));
         if (up?.elev && up.minE > NOAA_BELOW_M) return Promise.resolve(null);
-        return fetch(`/api/dem?z=${t.z}&x=${t.x}&y=${t.y}`).then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => (b && b.byteLength === TILE_PX * TILE_PX * 4 ? new Float32Array(b) : null)).catch(() => null);
+        return dem(t);
       })
+      : Promise.resolve(null);
+    const simNoaa: Promise<Float32Array | null> = t.z === SIM_Z
+      ? tp.then((e) => {
+        if (!e || minOf(e) > NOAA_BELOW_M) return null;
+        return loads.add(`qt:n:${t.key}`, 'local', prio, () => dem(t));
+      }).catch(() => null)
       : Promise.resolve(null);
     const ip = t.z <= IMG_MAX_Z ? q('i', IMAGERY(t.z, t.x, t.y)) : Promise.resolve(null);
     const wp: Promise<WaterMask | null> = MASK_ZOOMS.includes(t.z)
       ? loads.add(`qt:w:${t.key}`, 'tiles.openfreemap.org', prio, async () => (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z: t.z, x: t.x, y: t.y })).water ?? null)
       : Promise.resolve(null);
-    void Promise.allSettled([tp, ip, np, wp]).then(([a, b, c, w]) => {
+    void Promise.allSettled([tp, ip, t.z === SIM_Z ? simNoaa : np, wp]).then(([a, b, c, w]) => {
       const mask = w.status === 'fulfilled' ? w.value : null;
       const eb = a.status === 'fulfilled' ? a.value : null, ib = b.status === 'fulfilled' ? b.value : null;
       const noaa = c.status === 'fulfilled' ? c.value : null;
@@ -618,7 +692,8 @@ export class QuadTerrain {
         return;
       }
       if (eb) this.setElev(t, eb);
-      if (noaa) this.setElev(t, this.fillFromAbove(t, noaa));
+      if (noaa) this.setElev(t, eb ? fillNaN(noaa, eb) : this.fillFromAbove(t, noaa));
+      if ((eb || noaa) && t.z <= SIM_Z) this.heightVersion++;
       if (mask) {
         const tex = new THREE.Texture(mask.image);
         tex.colorSpace = THREE.NoColorSpace;

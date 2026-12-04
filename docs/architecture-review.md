@@ -7,7 +7,9 @@
 > camera, fly-to, keyboard travel, the aircraft and periodic jobs. Step 5
 > (quadtree terrain) has a working preview behind `?terrain=quad`; see
 > `docs/quadtree-terrain.md` for the design, measurements and what's left.
-> Step 6 (coast sim as a local overlay) is open.
+> Step 6 (coast sim as a local overlay) is in with the quadtree on: the
+> simulation's grid samples the tiles around the camera and fetches no
+> terrain of its own (details and what's left in the same doc).
 
 The goal, as stated: **explore a 3D simulated United States, change its
 settings, and fly through it**, with detail that sharpens smoothly as you get

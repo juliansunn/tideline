@@ -84,7 +84,7 @@ async function loadWorld(lat: number, lon: number, name: string | undefined, pro
   });
   const [tides, fine] = await Promise.all([tidesAt(lat, lon), small ? false : hasWebGpu(), world.sketch()]);
   const datums = estimateDatums(tides.window);
-  world.start(datums.navd88);
+  world.start(datums.navd88, !Scene.quadWanted()); // the quadtree's tiles give the heights instead
   const bbox = world.bbox();
   const cell = world.cell;
   const extent: [number, number] = [cell[0] * (world.W - 1), cell[1] * (world.H - 1)];
@@ -176,7 +176,7 @@ function attachWorld(engine: Engine, world: World, on: {
   const stopFlight = () => rig.cancelMove();
   scene.canvas.addEventListener('pointerdown', stopFlight);
   scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
-  if (process.env.NODE_ENV !== 'production') Object.assign(window, { __world: world, __closeup: closeup });
+  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup });
 
   // Tile arrivals: gathered, then handed to the engine at most every 350 ms.
   let pending = { elev: false, image: false };
@@ -202,7 +202,17 @@ function attachWorld(engine: Engine, world: World, on: {
     const move = sp > 20 ? (x * v[0] + z * v[1]) / sp : 0;
     return Math.max(0, Math.min(1, 0.6 * look + 0.4 * Math.max(0, move)));
   };
-  offs.push(engine.every(1000, () => world.schedule()));
+  // With the quadtree terrain on, the window is only the coast simulation's
+  // grid, and takes its heights from the tiles around the camera.
+  let heightsFrom: unknown = null;
+  const linkHeights = () => {
+    const q = scene.quadTerrain;
+    if (q === heightsFrom) return;
+    heightsFrom = q;
+    world.setSource(q && { version: () => q.heightVersion, want: (b) => q.setSimArea(b), sample: (b, w, h) => q.sampleHeights(b, w, h) });
+  };
+  linkHeights();
+  offs.push(engine.every(1000, () => { linkHeights(); world.schedule(); }));
   offs.push(engine.every(250, () => {
     // High up the window stays put (the horizon rings carry the view); once
     // back down it jumps to wherever the camera is now, however far.

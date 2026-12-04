@@ -79,8 +79,30 @@ shaders, loading).
     height pass.
 
 When it's on, the window terrain, clipmap, horizon rings and close-up imagery
-aren't drawn or fetched. The window's **water** (the coast simulation) still
-draws on top of the tiles' plain sea. Making that a local overlay is step 6.
+aren't drawn or fetched.
+
+## The coast simulation on the tiles (step 6)
+
+The flood fill, wave refraction, runup and light bake still run on the
+3×3 window grid around the camera (about 18 × 12 km), and its **water** draws
+over the tiles' plain sea, which carries on to the horizon. With the quadtree
+on, that grid is only the simulation's:
+
+- **Heights from the tiles.** It samples them (`QuadTerrain.sampleHeights`,
+  through `World.setSource`), at z14: about 7.6 m texels at 37° N, a little
+  finer than the grid.
+  - Coastal z14 tiles (lowest Terrarium height under 100 m) also get NOAA's
+    DEM through `/api/dem`, so the refraction runs on the same bathymetry as
+    before.
+  - On a Santa Cruz transect the grid's heights match the server's window
+    tiles to within 0.1 m, land and seafloor.
+- **It fetches nothing of its own** but the one coarse sketch that frames the
+  first view: no `/api/scene/terrain` or imagery tiles. The tiles it needs are
+  queued after what the view needs and kept while the window covers them.
+- **Refining.** Until its z14 tiles are in, the grid is filled from the
+  nearest coarser tile, then the coarse sketch. A couple of window tiles are
+  re-sampled per second as better heights arrive (about 10 ms each), and the
+  simulation re-floods as it does when a server tile lands.
 
 ## Measured so far
 
@@ -114,6 +136,10 @@ dev server on a machine with a GPU.
 
 ## Not done yet
 
+- **A smaller, lazier simulation.** The grid is still the window's size and
+  shape, and it runs wherever the camera is, inland and high up too. It
+  could shrink to a few km around the camera when it's low over water, which
+  would also make it cheaper.
 - **Retire the old stack** (`world.ts` window terrain, `clipmap.ts`,
   `farField.ts` rings, `closeup.ts`, the ring map). Do this once the real-GPU
   bench agrees and step 6 has moved the coast simulation off the window.
