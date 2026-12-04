@@ -2,10 +2,11 @@
 
 import { useRouter } from 'next/navigation';
 import { useEffect, useId, useRef, useState } from 'react';
-import { coordLabel, spotHref } from '@/lib/format';
+import { coordLabel } from '@/lib/format';
+import { exploreHref } from '@/lib/lastSpot';
 import { loadCatalog, parseCoords, searchLocal, type Place } from '@/lib/places';
 
-/** onPick: handle the chosen place yourself (e.g. fly the globe there) instead of opening its page. */
+/** onPick: handle the chosen place yourself (e.g. fly the camera there) instead of opening it in a new view. */
 export default function SearchBox({ autoFocus = false, onPick }: { autoFocus?: boolean; onPick?: (p: Place) => void }) {
   const router = useRouter();
   const listId = useId();
@@ -63,7 +64,7 @@ export default function SearchBox({ autoFocus = false, onPick }: { autoFocus?: b
     setOpen(false);
     setQ('');
     if (onPick) return onPick(p);
-    router.push(spotHref(p.lat, p.lon, p.kind === 'place' && p.detail !== 'Coordinates' ? p.name : undefined));
+    router.push(exploreHref(p.lat, p.lon, p.kind === 'place' && p.detail !== 'Coordinates' ? p.name : undefined));
   };
 
   return (

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { breakingHeight, exposure, h0FromBreaking, openness, readSurf, surfHeight } from '../src/data/impact';
-import { daylightLow, runupFt, surfRange, type SurfData } from '../src/lib/impactMap';
-import type { Turn } from '../src/lib/tidePredict';
+import { surfRange } from '../src/lib/format';
 
 const open = new Array(16).fill(600);
 // A south-facing beach: land from WNW round to E (Santa Cruz-like).
@@ -11,16 +10,6 @@ describe('coast impact model', () => {
   it('h0FromBreaking inverts breakingHeight', () => {
     for (const [h, t] of [[1, 8], [2.5, 14], [6, 18]]) expect(h0FromBreaking(breakingHeight(h, t), t)).toBeCloseTo(h, 6);
     expect(h0FromBreaking(0, 10)).toBe(0);
-  });
-
-  it('local runup is higher where the surf is bigger', () => {
-    // Two coast samples on one wave node: 2 ft and 8 ft surf, 14 s.
-    const s = { header: { t0: 0, step: 10800, steps: 1, points: 2, nodes: 1, generated: 0, failedNodes: 0 },
-      heights: Uint8Array.from([6, 24]), node: Uint16Array.from([0, 0]), period: Uint8Array.from([14]), dir: Uint8Array.from([140]) } as unknown as SurfData;
-    const small = runupFt(s, 0, 0), big = runupFt(s, 0, 1);
-    expect(small).toBeGreaterThan(0);
-    expect(big).toBeGreaterThan(small * 1.5);
-    expect(big).toBeLessThan(20);
   });
 
   it('openness runs from blocked to open ocean', () => {
@@ -79,25 +68,5 @@ describe('coast impact model', () => {
     expect(surfRange(-1)).toBe('No data');
     expect(surfRange(0.5)).toBe('Flat');
     expect(surfRange(5)).toBe('4–6 ft');
-  });
-});
-
-describe('daylight low tide', () => {
-  // Santa Cruz, 26 Nov 2026 (UTC): the -1.5 ft low comes after sunset.
-  const turns: Turn[] = [
-    [Date.UTC(2026, 10, 26, 8, 11) / 1000, 385, 1],
-    [Date.UTC(2026, 10, 26, 12, 3) / 1000, 294, 0],
-    [Date.UTC(2026, 10, 26, 18, 20) / 1000, 656, 1],
-    [Date.UTC(2026, 10, 27, 1, 58) / 1000, -150, 0],
-    [Date.UTC(2026, 10, 27, 9, 11) / 1000, 387, 1],
-  ];
-  it('finds the lowest water while it is light, and the low in the dark', () => {
-    const noon = Date.UTC(2026, 10, 26, 20) / 1000;
-    const d = daylightLow(turns, noon, 36.96, -122.02);
-    expect(d).not.toBeNull();
-    // falls toward the evening low; lowest light is around sunset, above the low itself
-    expect(d!.ft).toBeLessThan(2.5);
-    expect(d!.ft).toBeGreaterThan(-1.5);
-    expect(d!.low?.[1]).toBe(-150);
   });
 });

@@ -53,7 +53,7 @@ describe('refraction bake', () => {
     expect(kr(15, 20)).toBeCloseTo(1, 1); // open water up-wave
   });
   test('Santa Cruz terrain bakes quickly and reaches the beaches', () => {
-    const buf = readFileSync('public/regions/santa-cruz/terrain.f32');
+    const buf = readFileSync('tests/fixtures/santa-cruz/terrain.f32');
     const elev = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
     const grid = downsample(elev, 1280, 601, [5.55, 5.547], 2);
     const t0 = performance.now();

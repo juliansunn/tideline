@@ -1,11 +1,11 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Engine, compass, type Snapshot } from '@/sim/engine';
+import { Engine, compass, stillWater, type Snapshot } from '@/sim/engine';
 import { autoFrame } from '@/sim/frame';
 import { hasWebGpu } from '@/sim/gpu/detect';
 import { FT } from '@/sim/physics';
-import type { RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
+import type { Datums, RegionInfo, TideWindow, WavesPayload } from '@/sim/types';
 import type { MarineHourLike } from '@/sim/waves';
 import { World } from '@/sim/world';
 import { Scene } from '@/sim/scene';
@@ -16,10 +16,12 @@ import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
 import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
-import { exploreHref, lastSpotCookie } from '@/lib/lastSpot';
+import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
 import { stats } from '@/sim/stats';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
+import { approxMhhw } from '@/data/coops';
+import { coordLabel } from '@/lib/format';
 
 async function getJSON<T>(url: string): Promise<T> {
   const res = await fetch(url);
@@ -28,16 +30,7 @@ async function getJSON<T>(url: string): Promise<T> {
   return body as T;
 }
 
-function loadImage(url: string): Promise<HTMLImageElement | null> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
-    img.src = url;
-  });
-}
-
+/** /api/scene: the nearest tide station's datums, buoys and time zone. */
 export type SceneManifest = {
   id: string;
   name: string;
@@ -56,121 +49,81 @@ export type SceneManifest = {
   imagery: string;
 };
 
-type Source = { regionId: string } | { spot: { lat: number; lon: number; name?: string } } | { explore: { lat: number; lon: number; name?: string } };
-type Loaded = {
-  info: RegionInfo; elev: Float32Array; tides: TideWindow; waves: WavesPayload | { error: string };
-  imagery: HTMLImageElement | HTMLCanvasElement | null; world?: World; explore?: { waveFactor: number };
-};
+type Loaded = { info: RegionInfo; tides: TideWindow; world: World; waveFactor: number };
 
-async function loadRegion(id: string, progress: (s: string) => void): Promise<Loaded> {
-  const base = `/regions/${id}`;
-  progress('Loading terrain…');
-  const [info, terrainBuf, tides, waves] = await Promise.all([
-    getJSON<RegionInfo>(`${base}/region.json`),
-    fetch(`${base}/terrain.f32`).then((r) => {
-      if (!r.ok) throw new Error('Terrain download failed');
-      return r.arrayBuffer();
-    }),
-    getJSON<TideWindow>(`/api/tides?region=${id}`),
-    getJSON<WavesPayload>(`/api/waves?region=${id}`).catch((err: Error) => ({ error: err.message })),
-  ]);
-  const imagery = info.terrain.imagery ? await loadImage(`${base}/imagery.jpg`) : null;
-  return { info, elev: new Float32Array(terrainBuf), tides, waves, imagery };
+/** Datums estimated from a predicted tide curve: good enough to draw the
+ *  first frame; the tide station's own datum sheet replaces them later. */
+function estimateDatums(w: TideWindow): Datums {
+  if (!w.turns.length) return { mhhw: 0, mhw: 0, msl: 0, mlw: 0, navd88: 0 };
+  const msl = w.curve.reduce((a, p) => a + p.h, 0) / w.curve.length;
+  const mhhw = approxMhhw(w.turns);
+  // NAVD88 sits near mean sea level along most US coasts.
+  return { mhhw, mhw: mhhw * 0.9, msl, mlw: msl * 0.3, navd88: msl };
 }
 
-async function loadSpot(lat: number, lon: number, name: string | undefined, progress: (s: string) => void): Promise<Loaded> {
-  progress('Finding the nearest tide station…');
-  const m = await getJSON<SceneManifest>(`/api/scene?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`);
-  progress('Building this coastline: land and seafloor elevation from NOAA (can take ~20 s the first time)…');
-  const [buf, tides, waves, imagery] = await Promise.all([
-    fetch(m.terrain).then(async (r) => {
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || 'No elevation data for this stretch of coast');
-      return { buf: await r.arrayBuffer(), sources: r.headers.get('x-sources') ?? 'NOAA NCEI DEM' };
-    }),
-    getJSON<TideWindow>(`/api/tides?station=${m.tide_station}`),
-    m.buoys.length
-      ? getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}`).catch((err: Error) => ({ error: err.message }))
-      : Promise.resolve({ error: 'no buoy nearby' }),
-    loadImage(m.imagery),
-  ]);
-  const elev = new Float32Array(buf.buf);
-  for (let i = 0; i < elev.length; i++) elev[i] += m.datums.navd88; // NAVD88 -> metres above MLLW
-  const extent: [number, number] = [m.cell_m[0] * (m.width - 1), m.cell_m[1] * (m.height - 1)];
-  const [w, s, e, n] = m.bbox;
-  const tx = ((m.target[0] - w) / (e - w)) * extent[0];
-  const tz = ((n - m.target[1]) / (n - s)) * extent[1];
-  const f = autoFrame(elev, m.width, m.height, m.cell_m, tx, tz);
-  const shelter = 0.85;
-  const info: RegionInfo = {
-    region: {
-      id: m.id, name: name || m.name, bbox: m.bbox, tide_station: m.tide_station, tide_station_name: m.tide_station_name,
-      datums: m.datums, datum_source: m.datum_source, buoys: m.buoys, shelter, beach_slope: f.slope, time_zone: m.time_zone,
-      camera: { target: m.target, heading: (-f.yaw * 180) / Math.PI, pitch: (f.pitch * 180) / Math.PI, distance: f.distance },
-    },
-    terrain: { width: m.width, height: m.height, cell_m: m.cell_m, sources: buf.sources.split('; '), imagery: !!imagery },
-    demo: false,
-  };
-  const wv = 'error' in waves ? waves : { ...waves, shelter, beach_slope: f.slope };
-  return { info, elev, tides, waves: wv, imagery };
+/** Tides at a point from NOAA harmonics blended across nearby stations (no
+ *  API call), or still water at mean sea level when there is none. */
+async function tidesAt(lat: number, lon: number) {
+  const now = Date.now() / 1000, start = now - 24 * 3600, end = now + 7 * 86400;
+  const cat = await loadTideCatalog().catch(() => null);
+  const b = cat && blendedWindow(cat, lat, lon, start, end);
+  return b ? { window: b.window, station: b.stations[0] } : { window: stillWater(start, end), station: null };
 }
 
-/** Explore mode: a streamed 3×3 window of grid tiles around the point. */
-async function loadExplore(lat: number, lon: number, name: string | undefined, progress: (s: string) => void): Promise<Loaded> {
-  progress('Sketching the coast…');
+/** The world: a streamed 3×3 window of grid tiles around the point. Nothing
+ *  here waits on a tide station: the first frame needs only the coarse
+ *  terrain sketch and the (local) tide catalogue. */
+async function loadWorld(lat: number, lon: number, name: string | undefined, progress: (s: string) => void): Promise<Loaded> {
+  progress('Sketching the land…');
   const { band, i, j } = gridIndex(lat, lon);
   const small = window.innerWidth < 720 || (navigator.hardwareConcurrency ?? 8) <= 4;
   const world = new World({
     band, dLon: gridDLon(band), dLat: GRID_DLAT, ci: i, cj: j, navd88: 0,
     res: small ? 2 : 1, imgW: small ? 1024 : 1536, latRef: (j + 0.5) * GRID_DLAT,
   });
-  // The coarse sketch and the tide station lookup run side by side; full
-  // tiles stream in after the first frame.
-  const sketch = world.sketch();
-  const m = await getJSON<SceneManifest>(`/api/scene?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`);
-  const now = Date.now() / 1000;
-  const [tides, waves] = await Promise.all([
-    // Tides predicted here from NOAA harmonics, blended across nearby stations
-    // (no API call); the station's NOAA window is the fallback.
-    loadTideCatalog()
-      .then((cat) => blendedWindow(cat, lat, lon, now - 24 * 3600, now + 7 * 86400)?.window ?? Promise.reject(new Error('no station')))
-      .catch(() => getJSON<TideWindow>(`/api/tides?station=${m.tide_station}`)),
-    m.buoys.length
-      ? getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}`).catch((err: Error) => ({ error: err.message }))
-      : Promise.resolve({ error: 'no buoy nearby' }),
-    sketch,
-  ]);
-  world.start(m.datums.navd88);
+  const [tides, fine] = await Promise.all([tidesAt(lat, lon), small ? false : hasWebGpu(), world.sketch()]);
+  const datums = estimateDatums(tides.window);
+  world.start(datums.navd88);
   const bbox = world.bbox();
   const cell = world.cell;
   const extent: [number, number] = [cell[0] * (world.W - 1), cell[1] * (world.H - 1)];
   const tx = ((lon - bbox[0]) / (bbox[2] - bbox[0])) * extent[0];
   const tz = ((bbox[3] - lat) / (bbox[3] - bbox[1])) * extent[1];
   const f = autoFrame(world.elev, world.W, world.H, cell, tx, tz);
-  const shelter = 0.85;
   const info: RegionInfo = {
     region: {
-      id: `explore-${band}-${i}-${j}`, name: name || m.name, bbox, tide_station: m.tide_station, tide_station_name: m.tide_station_name,
-      datums: m.datums, datum_source: m.datum_source, buoys: m.buoys, shelter, beach_slope: f.slope, time_zone: m.time_zone,
+      id: `world-${band}-${i}-${j}`, name: name || coordLabel(lat, lon), bbox,
+      tide_station: tides.station?.id ?? '', tide_station_name: tides.station?.name ?? '',
+      datums, datum_source: tides.station ? 'estimated from predicted tides' : 'none (no tide station nearby)',
+      buoys: [], shelter: 0.85, beach_slope: f.slope,
+      // The browser's own zone until the place's arrives (setPlace).
+      time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       camera: { target: [lon, lat], heading: (-f.yaw * 180) / Math.PI, pitch: (f.pitch * 180) / Math.PI, distance: f.distance },
     },
     terrain: { width: world.W, height: world.H, cell_m: cell, sources: ['NOAA NCEI DEM mosaic'], imagery: true },
     demo: false,
   };
-  const wv = 'error' in waves ? waves : { ...waves, shelter, beach_slope: f.slope };
   // With WebGPU bakes, refraction is solved on a 2× finer grid (desktop).
-  const fine = !small && (await hasWebGpu());
-  return { info, elev: world.elev, tides, waves: wv, imagery: world.canvas, world, explore: { waveFactor: small ? 2 : fine && !location.search.includes('coarse') ? 2 : 4 } };
+  return { info, tides: tides.window, world, waveFactor: small ? 2 : fine && !location.search.includes('coarse') ? 2 : 4 };
 }
 
-/** Keeps the tile window centred on the camera and streams tiles into the engine. */
+/** After first paint, near a coast: the tide station's datums, time zone and
+ *  buoys, then the latest buoy reading. Inland there is nothing to fetch. */
+async function refinePlace(engine: Engine, world: World, lat: number, lon: number, isCancelled: () => boolean) {
+  if (!engine.coastal) return null;
+  const m = await getJSON<SceneManifest>(`/api/scene?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`).catch(() => null);
+  if (!m || isCancelled()) return null;
+  world.setDatum(m.datums.navd88);
+  engine.setPlace({ time_zone: m.time_zone, datums: m.datums, datum_source: m.datum_source, buoys: m.buoys });
+  if (m.buoys.length)
+    getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}`)
+      .then((w) => !isCancelled() && engine.setWaves(w))
+      .catch(() => {});
+  return m;
+}
+
 /** Camera distance to frame a picked place, by kind. */
 const FRAME_M: Record<string, number> = { country: 1_500_000, state: 600_000, city: 30000, town: 9000, village: 5000, water: 20000, peak: 7000, volcano: 9000, airport: 6000, park: 8000 };
-let cancelFlight: (() => void) | null = null;
-function flyEngine(engine: Engine | null, lat: number, lon: number, kind: string) {
-  if (!engine) return;
-  cancelFlight?.();
-  cancelFlight = flyTo(engine.scene, lon, lat, FRAME_M[kind] ?? 3500);
-}
 
 export type LayerKey = 'labels' | 'clouds' | 'currents' | 'detail';
 const LAYER_NAMES: Array<[LayerKey, string, string]> = [
@@ -179,22 +132,33 @@ const LAYER_NAMES: Array<[LayerKey, string, string]> = [
   ['currents', 'Currents', 'Surface currents from NOAA HF radar'],
   ['detail', '3D', 'Buildings and trees, close up'],
 ];
-/** The explore view's toggleable layers, while a world is attached. */
-let exploreLayers: Record<LayerKey, { enabled: boolean }> | null = null;
-/** The explore view's aircraft, while a world is attached. */
-let explorePlane: Aircraft | null = null;
+/** What the UI drives in a running world: its layers, the aircraft and camera flights. */
+type Session = {
+  layers: Record<LayerKey, { enabled: boolean }>;
+  plane: Aircraft;
+  /** Glide the camera to a place (cancels any flight in progress). */
+  flyTo(lat: number, lon: number, kind: string): void;
+  stopFlight(): void;
+  detach(): void;
+};
 
-function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void, onPlace: (name: string) => void, layerOn: Record<LayerKey, boolean>) {
-  const labels = new Labels(engine.scene, engine.scene.canvas.parentElement ?? document.body, (l) => { onPlace(l.name); flyEngine(engine, l.lat, l.lon, l.kind); });
+/** Keeps the tile window centred on the camera, streams tiles into the
+ *  engine and wires up the world's layers. */
+function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void, onPlace: (name: string) => void, layerOn: Record<LayerKey, boolean>): Session {
+  let cancelFlight: (() => void) | null = null;
+  const flyCam = (lat: number, lon: number, kind: string) => {
+    cancelFlight?.();
+    cancelFlight = flyTo(engine.scene, lon, lat, FRAME_M[kind] ?? 3500);
+  };
+  const labels = new Labels(engine.scene, engine.scene.canvas.parentElement ?? document.body, (l) => { onPlace(l.name); flyCam(l.lat, l.lon, l.kind); });
   const clouds = new Clouds(engine.scene);
   const currents = new Currents(engine.scene);
   const detail = new Detail(engine.scene, tilesUrl());
   const closeup = new CloseUp(engine.scene, Math.min(window.innerWidth, window.innerHeight) < 700);
-  exploreLayers = { labels, clouds, currents, detail };
+  const layers: Session['layers'] = { labels, clouds, currents, detail };
   const plane = new Aircraft(engine.scene);
-  explorePlane = plane;
   engine.onFrame = (dt) => plane.update(dt);
-  for (const k of Object.keys(layerOn) as LayerKey[]) exploreLayers[k].enabled = layerOn[k];
+  for (const k of Object.keys(layerOn) as LayerKey[]) layers[k].enabled = layerOn[k];
   engine.scene.onRender = () => {
     labels.place();
     clouds.update();
@@ -268,6 +232,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
       const now = Date.now() / 1000;
       const b = cat && blendedWindow(cat, p.lat, p.lon, now - 24 * 3600, now + 7 * 86400);
       if (b) engine.setTides(b.window, b.stations[0].name);
+      else if (engine.coastal) engine.setTides(stillWater(now - 24 * 3600, now + 7 * 86400), '');
     }
     if (kmBetween(p, lastFc) > 8) {
       lastFc = p;
@@ -305,7 +270,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
   const up = (e: KeyboardEvent) => keys.delete(e.code);
   window.addEventListener('keydown', down);
   window.addEventListener('keyup', up);
-  return () => {
+  const detach = () => {
     window.clearInterval(check);
     window.clearInterval(follow);
     window.clearTimeout(timer);
@@ -316,10 +281,8 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     engine.scene.canvas.removeEventListener('pointerdown', stopFlight);
     engine.scene.canvas.removeEventListener('wheel', stopFlight);
     engine.scene.onRender = null;
-    exploreLayers = null;
     engine.onFrame = null;
     plane.dispose();
-    explorePlane = null;
     labels.dispose();
     clouds.dispose();
     currents.dispose();
@@ -328,10 +291,11 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     window.clearInterval(resort);
     world.dispose();
   };
+  return { layers, plane, flyTo: flyCam, stopFlight, detach };
 }
 
 /** Instruments, controls help and a touch stick while flying. */
-function FlightHud({ f, onExit }: { f: FlightState; onExit: () => void }) {
+function FlightHud({ f, plane, onExit }: { f: FlightState; plane: Aircraft; onExit: () => void }) {
   const stick = useRef<HTMLDivElement>(null);
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
   const move = (e: React.PointerEvent) => {
@@ -339,10 +303,10 @@ function FlightHud({ f, onExit }: { f: FlightState; onExit: () => void }) {
     const x = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width) * 2 - 1));
     const y = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height) * 2 - 1));
     setKnob([x, y]);
-    if (explorePlane) explorePlane.stick = { pitch: y, roll: x, yaw: 0 }; // pull back (down) = nose up
+    plane.stick = { pitch: y, roll: x, yaw: 0 }; // pull back (down) = nose up
   };
-  const release = () => { setKnob([0, 0]); if (explorePlane) explorePlane.stick = { pitch: 0, roll: 0, yaw: 0 }; };
-  const thr = (d: number) => { if (explorePlane) explorePlane.throttle = Math.max(0, Math.min(1, explorePlane.throttle + d)); };
+  const release = () => { setKnob([0, 0]); plane.stick = { pitch: 0, roll: 0, yaw: 0 }; };
+  const thr = (d: number) => { plane.throttle = Math.max(0, Math.min(1, plane.throttle + d)); };
   const status = f.crashed ? 'CRASHED' : f.stalled ? 'STALL' : f.onGround ? 'ON GROUND' : null;
   return (
     <div className="flight-hud" role="region" aria-label="Flight">
@@ -353,9 +317,9 @@ function FlightHud({ f, onExit }: { f: FlightState; onExit: () => void }) {
         <div><span>{f.climbFpm > 0 ? '+' : ''}{Math.round(f.climbFpm / 50) * 50}</span><small>ft/min</small></div>
         <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>thr</small></div>
         <div className="power" role="group" aria-label="Engine power">
-          <button type="button" aria-label="Less power" onClick={() => explorePlane?.setPower(f.power - 1)}>−</button>
+          <button type="button" aria-label="Less power" onClick={() => plane.setPower(f.power - 1)}>−</button>
           <span>{POWERS[f.power]}×</span>
-          <button type="button" aria-label="More power" onClick={() => explorePlane?.setPower(f.power + 1)}>+</button>
+          <button type="button" aria-label="More power" onClick={() => plane.setPower(f.power + 1)}>+</button>
           <small>power</small>
         </div>
       </div>
@@ -405,12 +369,14 @@ function SeaLevel({ rise, onChange }: { rise: number; onChange: (m: number) => v
   );
 }
 
-export default function Viewer(props: Source) {
+/** The 3D world, opened at a point: explore it, change it, fly through it. */
+export default function Viewer({ lat, lon, name }: { lat: number; lon: number; name?: string }) {
   const sceneRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<Engine | null>(null);
+  const sessionRef = useRef<Session | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
-  const [meta, setMeta] = useState<{ name: string; demo: boolean; sources: string; spot: boolean; exploreHref: string | null } | null>(null);
+  const [meta, setMeta] = useState<{ name: string; sources: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState('Loading…');
   const [viewOpen, setViewOpen] = useState(false);
@@ -427,29 +393,33 @@ export default function Viewer(props: Source) {
   layerOnRef.current = layerOn;
   const [flight, setFlight] = useState<FlightState | null>(null);
   const toggleFlight = () => {
-    const p = explorePlane;
-    if (!p) return;
+    const ses = sessionRef.current;
+    if (!ses) return;
+    const p = ses.plane;
     if (p.active) { p.stop(); setFlight(null); setChromeHidden(false); }
-    else { cancelFlight?.(); p.start(); setFlight(p.state()); setChromeHidden(true); }
+    else { ses.stopFlight(); p.start(); setFlight(p.state()); setChromeHidden(true); }
   };
   useEffect(() => {
     if (!flight) return;
-    const id = window.setInterval(() => { const p = explorePlane; if (p?.active) setFlight(p.state()); }, 120);
-    const esc = (e: KeyboardEvent) => { if (e.code === 'Escape' && explorePlane?.active) { explorePlane.stop(); setFlight(null); setChromeHidden(false); } };
+    const id = window.setInterval(() => { const p = sessionRef.current?.plane; if (p?.active) setFlight(p.state()); }, 120);
+    const esc = (e: KeyboardEvent) => {
+      const p = sessionRef.current?.plane;
+      if (e.code === 'Escape' && p?.active) { p.stop(); setFlight(null); setChromeHidden(false); }
+    };
     window.addEventListener('keydown', esc);
     return () => { window.clearInterval(id); window.removeEventListener('keydown', esc); };
   }, [flight !== null]); // eslint-disable-line react-hooks/exhaustive-deps
   const toggleLayer = (k: LayerKey) => setLayerOn((l) => {
     const next = { ...l, [k]: !l[k] };
-    if (exploreLayers) exploreLayers[k].enabled = next[k];
+    const layers = sessionRef.current?.layers;
+    if (layers) layers[k].enabled = next[k];
     return next;
   });
   useEffect(() => setTouch(matchMedia('(pointer: coarse)').matches), []);
-  // Explore: the address bar and the remembered spot follow where you look.
+  // The address bar and the remembered spot follow where you look.
   const metaName = useRef<string | undefined>(undefined);
   metaName.current = meta?.name;
   useEffect(() => {
-    if (!('explore' in props)) return;
     let lastHref = '';
     const id = window.setInterval(() => {
       const s = engineRef.current?.scene, far = s?.farField;
@@ -463,56 +433,48 @@ export default function Viewer(props: Source) {
       document.cookie = lastSpotCookie(lat, lon, metaName.current);
     }, 2000);
     return () => window.clearInterval(id);
-  }, ['explore' in props]); // eslint-disable-line react-hooks/exhaustive-deps
-  const key = 'regionId' in props ? props.regionId : 'spot' in props ? `${props.spot.lat},${props.spot.lon}` : `x${props.explore.lat},${props.explore.lon}`;
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    let cleanupWorld: (() => void) | null = null;
+    const isCancelled = () => cancelled;
     (async () => {
-      const data = 'regionId' in props
-        ? await loadRegion(props.regionId, setProgress)
-        : 'spot' in props
-          ? await loadSpot(props.spot.lat, props.spot.lon, props.spot.name, setProgress)
-          : await loadExplore(props.explore.lat, props.explore.lon, props.explore.name, setProgress);
+      const data = await loadWorld(lat, lon, name, setProgress);
       if (cancelled || !sceneRef.current || !chartRef.current) return;
       const { region, terrain } = data.info;
-      setMeta({
-        name: region.name,
-        demo: data.info.demo,
-        spot: !('regionId' in props),
-        exploreHref: 'explore' in props ? null : `/explore/${region.camera.target[1].toFixed(4)},${region.camera.target[0].toFixed(4)}?name=${encodeURIComponent(region.name)}`,
-        sources:
-          `Elevation: ${terrain.sources.join('; ')}. Tides: ${data.tides.method}, station ${data.tides.station} (${region.tide_station_name}). ` +
-          `Datums: ${region.datum_source}.` + (terrain.imagery ? ' Imagery: USGS NAIP.' : ''),
-      });
-      const fineWaves = 'explore' in props || location.search.includes('coarse') ? false : await hasWebGpu();
-      if (cancelled || !sceneRef.current || !chartRef.current) return;
+      const sources = (tides: string, datums: string) =>
+        `Elevation: ${terrain.sources.join('; ')}, AWS Terrain Tiles. Imagery: USGS NAIP and USGS imagery. Tides: ${tides}. Datums: ${datums}.`;
+      setMeta({ name: region.name, sources: sources(data.tides.method, region.datum_source) });
       // The engine reports 5×/s; re-render only when something shown changed.
       const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
       // Let the loading screen paint before the engine's setup (one long task otherwise).
       await new Promise((r) => setTimeout(r, 0));
       if (cancelled || !sceneRef.current || !chartRef.current) return;
-      const engine = new Engine(sceneRef.current, chartRef.current, { ...data, fineWaves }, onSnap);
+      const engine = new Engine(sceneRef.current, chartRef.current, {
+        info: data.info, elev: data.world.elev, tides: data.tides, waves: { error: 'pending' },
+        imagery: data.world.canvas, explore: { waveFactor: data.waveFactor },
+      }, onSnap);
       engineRef.current = engine;
-      if (data.world) {
-        const detach = attachWorld(engine, data.world, setTiles, (name) => setMeta((m) => (m ? { ...m, name } : m)), layerOnRef.current);
-        cleanupWorld = detach;
-        setTiles(`${data.world.loadedCount()}/9 tiles`);
-      }
+      sessionRef.current = attachWorld(engine, data.world, setTiles, (n) => setMeta((m) => (m ? { ...m, name: n } : m)), layerOnRef.current);
+      setTiles(`${data.world.loadedCount()}/9 tiles`);
       if (process.env.NODE_ENV !== 'production') Object.assign(window, { __tideline: engine, __tlStats: stats });
-      // Swell partitions over time (Open-Meteo) for the scene's centre. Optional.
-      const [w, s, e, n] = region.bbox;
-      getJSON<{ marine: { hourly: MarineHourLike[] } | null; weather: { hourly: Parameters<Engine['setWeather']>[0] } | null }>(`/api/conditions?lat=${((s + n) / 2).toFixed(4)}&lon=${((w + e) / 2).toFixed(4)}`)
+      // Everything below is optional and arrives after first paint.
+      void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
+        if (m && !cancelled) setMeta((prev) => (prev ? { ...prev, sources: sources(data.tides.method, m.datum_source) } : prev));
+      });
+      // Weather and swell partitions over time (Open-Meteo) for the start point.
+      getJSON<{ marine: { hourly: MarineHourLike[] } | null; weather: { tz?: string; hourly: Parameters<Engine['setWeather']>[0] } | null }>(`/api/conditions?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`)
         .then((c) => {
           if (cancelled) return;
           if (c.marine) engine.setForecast(c.marine.hourly);
           if (c.weather) engine.setWeather(c.weather.hourly);
+          // The place's time zone, inland too (the tide station lookup only runs near a coast).
+          if (c.weather?.tz && c.weather.tz !== 'GMT') engine.setPlace({ time_zone: c.weather.tz });
         })
-        .catch((err: Error) => console.warn('wave forecast unavailable:', err.message));
+        .catch((err: Error) => console.warn('forecast unavailable:', err.message));
     })().catch((err: Error) => {
       console.error(err);
-      if (!cancelled) setError(`Couldn't build this scene: ${err.message}`);
+      if (!cancelled) setError(`Couldn't build this place: ${err.message}`);
     });
     const wide = window.innerWidth > 720;
     setViewOpen(wide);
@@ -529,13 +491,14 @@ export default function Viewer(props: Source) {
     window.addEventListener('keydown', onKey);
     return () => {
       cancelled = true;
-      cleanupWorld?.();
+      sessionRef.current?.detach();
+      sessionRef.current = null;
       window.removeEventListener('keydown', onKey);
       engineRef.current?.dispose();
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+  }, [lat, lon]);
 
   const engine = () => engineRef.current;
   const s = snap;
@@ -552,10 +515,10 @@ export default function Viewer(props: Source) {
 
   return (
     <>
-      <canvas id="scene" ref={sceneRef} aria-label="3D coastline with water level and waves" />
-      {'explore' in props && !chromeHidden && (
+      <canvas id="scene" ref={sceneRef} aria-label="3D view of the world" />
+      {!chromeHidden && (
         <div className="world-top">
-          <SearchBox onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); flyEngine(engineRef.current, p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />
+          <SearchBox onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); sessionRef.current?.flyTo(p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />
           <div className="layer-chips" role="group" aria-label="Layers">
             {LAYER_NAMES.map(([k, label, title]) => (
               <button key={k} type="button" aria-pressed={layerOn[k]} title={title} onClick={() => toggleLayer(k)}>{label}</button>
@@ -565,7 +528,7 @@ export default function Viewer(props: Source) {
         </div>
       )}
 
-      {flight && <FlightHud f={flight} onExit={toggleFlight} />}
+      {flight && sessionRef.current && <FlightHud f={flight} plane={sessionRef.current.plane} onExit={toggleFlight} />}
 
       <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
@@ -573,33 +536,36 @@ export default function Viewer(props: Source) {
 
       <header className={`hud${hudOpen ? '' : ' folded'}${chromeHidden ? ' hidden' : ''}`} aria-live="polite">
         <div className="brand">
-          <h1><a href="/map" title="National map">Tideline</a></h1>
+          <h1>Tideline</h1>
           <span className="place">{meta?.name ?? 'Loading…'}</span>
-          {meta?.demo && <span className="badge">DEMO DATA</span>}
           {s?.simulated && <span className="badge sim">WHAT-IF</span>}
           <button type="button" className="fold" aria-expanded={hudOpen} aria-label={hudOpen ? 'Fewer details' : 'More details'}
             onClick={() => setHudOpen((o) => !o)}>{hudOpen ? '−' : '+'}</button>
         </div>
-        <dl className="readouts">
-          <div><dt>Tide</dt><dd>{s?.tide ?? '—'}</dd><dd className="sub">{s?.trend}</dd></div>
-          <div><dt>Waves</dt><dd>{s?.waves ?? '—'}</dd><dd className="sub">{s?.swells}</dd><dd className="sub">{s?.buoy}</dd></div>
-          <div><dt>Runup</dt><dd>{s?.runup ?? '—'}</dd><dd className="sub">{s?.reach}</dd></div>
-        </dl>
         <p className="sky-line">{s ? `${s.weather} · ${s.sunText}` : ''}</p>
+        {/* The sea readouts only where there is a tide to read. */}
+        {s?.coastal && (
+          <dl className="readouts">
+            <div><dt>Tide</dt><dd>{s.tide}</dd><dd className="sub">{s.trend}</dd></div>
+            <div><dt>Waves</dt><dd>{s.waves}</dd><dd className="sub">{s.swells}</dd><dd className="sub">{s.buoy}</dd></div>
+            <div><dt>Runup</dt><dd>{s.runup}</dd><dd className="sub">{s.reach}</dd></div>
+          </dl>
+        )}
         {tiles && (
           <p className="explore-line">
             Exploring · {tiles} loaded ·{' '}
             {touch ? 'drag to travel · two fingers to turn' : <><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or drag to travel · Ctrl-drag to turn</>}
           </p>
         )}
-        {meta?.exploreHref && <p className="explore-line"><a href={meta.exploreHref}>Explore along the coast →</a></p>}
         <p className="status" data-tone={s?.status.tone ?? ''}>{s?.status.text}</p>
-        <ul className="legend" aria-label="Map key">
-          <li><i className="sw water" />Sea at this tide</li>
-          <li><i className="sw swash" />Wave runup</li>
-          <li><i className="sw tidal" />Exposed intertidal</li>
-          <li><i className="sw cut" />Low but cut off from the sea</li>
-        </ul>
+        {s?.coastal && (
+          <ul className="legend" aria-label="Map key">
+            <li><i className="sw water" />Sea at this tide</li>
+            <li><i className="sw swash" />Wave runup</li>
+            <li><i className="sw tidal" />Exposed intertidal</li>
+            <li><i className="sw cut" />Low but cut off from the sea</li>
+          </ul>
+        )}
       </header>
 
       <div className={`panels${chromeHidden ? ' hidden' : ''}`}>
@@ -731,7 +697,7 @@ export default function Viewer(props: Source) {
 
       <div className={`overlay${s ? ' done' : ''}`}>
         <p>{error ?? progress}</p>
-        {error && <a className="back" href="/map">← Back to the map</a>}
+        {error && <a className="back" href={exploreHref(DEFAULT_SPOT.lat, DEFAULT_SPOT.lon, DEFAULT_SPOT.name)}>Go to {DEFAULT_SPOT.name} instead →</a>}
       </div>
     </>
   );

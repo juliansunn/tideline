@@ -1,4 +1,4 @@
-// End-to-end guard: loads the main pages in real Chrome (GPU), fails on page
+// End-to-end guard: loads the world at a few places in real Chrome (GPU), fails on page
 // errors, blank canvases, low frame rate or a 3D view that drifts far from its
 // baseline screenshot. Usage:
 //   npm run check                 # starts next dev on :3123 and checks it
@@ -31,12 +31,12 @@ const FIXED = {
 };
 
 const PAGES = [
-  { name: 'map', path: '/map', ready: '.map-time', canvas: '.maplibregl-canvas' },
-  { name: 'spot', path: '/at/36.9517,-122.0275', ready: '.cards, .spot-error' },
   { name: 'home', path: '/', three: true, noBaseline: true }, // redirects into explore
   { name: 'huntington', path: '/explore/33.6553,-118.0050', three: true, noBaseline: true },
   // Streams tiles, so no pixel baseline: errors, contrast and frame rate only.
   { name: 'explore', path: '/explore/36.9600,-122.0200', three: true, noBaseline: true },
+  // Inland, no tide station: the world must open all the same.
+  { name: 'inland', path: '/explore/39.7392,-104.9903', three: true, noBaseline: true },
 ];
 
 let server;

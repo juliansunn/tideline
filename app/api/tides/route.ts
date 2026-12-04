@@ -1,12 +1,11 @@
 import { stationById } from '@/data/catalog';
 import { FetchError } from '@/data/net';
-import { regionFrom } from '@/data/regions';
 import { tideWindow } from '@/data/tides';
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const stationParam = url.searchParams.get('station');
-  const station = stationParam && stationById(stationParam) ? stationParam : regionFrom(url)?.tide_station;
+  const station = stationParam && stationById(stationParam) ? stationParam : null;
   if (!station) return Response.json({ error: 'unknown_station' }, { status: 404, headers: { 'Cache-Control': 'no-store' } });
   try {
     const payload = await tideWindow(station);

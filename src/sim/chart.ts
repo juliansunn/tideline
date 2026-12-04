@@ -22,9 +22,9 @@ export class TideChart {
   minH = 0;
   maxH = 1;
   pad = { l: 40, r: 12, t: 18, b: 22 };
-  private dayFmt: Intl.DateTimeFormat;
-  private weekdayFmt: Intl.DateTimeFormat;
-  private hourOnly: Intl.DateTimeFormat;
+  private dayFmt!: Intl.DateTimeFormat;
+  private weekdayFmt!: Intl.DateTimeFormat;
+  private hourOnly!: Intl.DateTimeFormat;
   private abort = new AbortController();
   /** Size in CSS pixels (observed: reading it per frame could force a layout). */
   private cw = 0;
@@ -44,9 +44,7 @@ export class TideChart {
       this.resize = new ResizeObserver(() => { this.cw = canvas.clientWidth; this.ch = canvas.clientHeight; });
       this.resize.observe(canvas);
     }
-    this.dayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', month: 'short', day: 'numeric' });
-    this.weekdayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' });
-    this.hourOnly = new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', hourCycle: 'h23' });
+    this.setTimeZone(timeZone);
 
     const opts = { signal: this.abort.signal };
     let dragging = false;
@@ -80,6 +78,14 @@ export class TideChart {
   dispose() {
     this.abort.abort();
     this.resize?.disconnect();
+  }
+
+  /** Day and hour labels in this time zone (the place's, once it is known). */
+  setTimeZone(timeZone: string) {
+    this.dayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', month: 'short', day: 'numeric' });
+    this.weekdayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' });
+    this.hourOnly = new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', hourCycle: 'h23' });
+    this.drawn = '';
   }
 
   setData(data: TideWindow, datums: Datums) {

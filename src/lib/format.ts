@@ -14,11 +14,6 @@ export function coordLabel(lat: number, lon: number) {
   return `${Math.abs(lat).toFixed(3)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lon).toFixed(3)}°${lon >= 0 ? 'E' : 'W'}`;
 }
 
-export function spotHref(lat: number, lon: number, name?: string) {
-  const base = `/at/${lat.toFixed(3)},${lon.toFixed(3)}`;
-  return name ? `${base}?name=${encodeURIComponent(name)}` : base;
-}
-
 /** WMO weather interpretation codes, as Open-Meteo reports them. */
 export function sky(code: number | null | undefined, cloud: number | null | undefined): string {
   if (code == null) return cloud == null ? '—' : cloud < 20 ? 'Clear' : cloud < 60 ? 'Partly cloudy' : 'Cloudy';
@@ -33,4 +28,13 @@ export function sky(code: number | null | undefined, cloud: number | null | unde
   if (code >= 85 && code <= 86) return 'Snow showers';
   if (code >= 95) return 'Thunderstorms';
   return '—';
+}
+
+/** A surf report style range: 4.6 ft -> "3–5 ft". */
+export function surfRange(ft: number) {
+  if (ft < 0) return 'No data';
+  if (ft < 1) return 'Flat';
+  if (ft < 2) return '1–2 ft';
+  const hi = Math.round(ft * 1.1);
+  return `${Math.max(1, Math.round(ft * 0.75))}–${hi} ft`;
 }

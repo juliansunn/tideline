@@ -1,5 +1,9 @@
 # Tideline architecture and UX review (2026-12-04)
 
+> **Progress:** steps 1 (cleanup) and 2 (home decoupled from tides) are done.
+> The world opens anywhere in the US, inland included, without a tide station.
+> Steps 3–6 are open.
+
 The goal, as stated: **explore a 3D simulated United States, change its
 settings, and fly through it**, with detail that sharpens smoothly as you get
 closer. This review asks whether the current structure serves that goal, and

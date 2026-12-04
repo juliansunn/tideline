@@ -89,6 +89,16 @@ export class World {
     this.schedule();
   }
 
+  /** The datum offset (NAVD88 above MLLW) changed, e.g. the tide station's
+   *  own figure arrived after first paint: move every height by the difference. */
+  setDatum(navd88: number) {
+    const d = navd88 - this.opts.navd88;
+    if (!Number.isFinite(d) || Math.abs(d) < 0.01) return;
+    (this.opts as { navd88: number }).navd88 = navd88;
+    for (let i = 0; i < this.elev.length; i++) this.elev[i] += d;
+    this.onChange({ elev: true, image: false });
+  }
+
   /** Coarse terrain resolves the promise; the coarse image paints when it lands. */
   private async loadCoarse(i: number, j: number) {
     const k = key(i, j);

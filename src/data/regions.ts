@@ -1,14 +1,6 @@
-// Regions come from the files tideline.build bakes into public/regions, so
-// the Python pipeline stays the single source of truth for station, buoys and datums.
+// Named spots that once had their own baked scenes (/s/<slug>); the old links
+// now open the 3D world there.
 
-import santaCruz from '../../public/regions/santa-cruz/region.json';
-import type { RegionInfo } from '@/sim/types';
-
-export const REGIONS: Record<string, RegionInfo['region']> = {
-  'santa-cruz': (santaCruz as unknown as RegionInfo).region,
+export const REGIONS: Record<string, { name: string; lat: number; lon: number }> = {
+  'santa-cruz': { name: 'Santa Cruz', lat: 36.962, lon: -122.02 },
 };
-
-export function regionFrom(url: URL) {
-  const id = url.searchParams.get('region');
-  return id ? REGIONS[id] ?? null : null;
-}
