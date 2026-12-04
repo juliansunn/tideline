@@ -178,6 +178,14 @@ function attachWorld(engine: Engine, world: World, on: {
   scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
   if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup });
 
+  // What's still loading, for the HUD ('' once everything is in): the
+  // quadtree's wanted tiles, or the window's nine.
+  function progress() {
+    const q = scene.quadTerrain;
+    if (q) return q.pending ? `${q.pending} tiles` : '';
+    const n = world.loadedCount();
+    return n === 9 ? '' : `${n}/9 tiles`;
+  }
   // Tile arrivals: gathered, then handed to the engine at most every 350 ms.
   let pending = { elev: false, image: false };
   const flush = () => {
@@ -186,9 +194,10 @@ function attachWorld(engine: Engine, world: World, on: {
     if (pending.image) engine.imageryChanged();
     pending = { elev: false, image: false };
     scene.setTileReady(world.tileReady());
-    on.tiles(`${world.loadedCount()}/9 tiles`);
+    on.tiles(progress());
   };
   scene.setTileReady(world.tileReady(), true);
+  on.tiles(progress());
   world.onChange = (w) => {
     pending.elev ||= w.elev;
     pending.image ||= w.image;
@@ -214,6 +223,7 @@ function attachWorld(engine: Engine, world: World, on: {
   linkHeights();
   offs.push(engine.every(1000, () => {
     linkHeights();
+    if (heightsFrom) on.tiles(progress());
     // High up, the window stays put and the simulation isn't shown: don't
     // hold its tiles. Coming back down, it asks for them again.
     if (heightsFrom && scene.camera.distance > Scene.STREAM_MAX) { scene.quadTerrain?.setSimArea([]); return; }
@@ -235,7 +245,7 @@ function attachWorld(engine: Engine, world: World, on: {
     scene.setTileReady(world.tileReady(), true, [di, dj]);
     engine.terrainChanged();
     engine.imageryChanged();
-    on.tiles(`${world.loadedCount()}/9 tiles`);
+    on.tiles(progress());
   }));
   // Tide and forecast follow the camera: re-blend stations every few hundred
   // metres, refetch the wave/weather forecast every ~8 km.
@@ -479,7 +489,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       engineRef.current = engine;
       const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); offReady(); } });
       sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
-      setTiles(`${data.world.loadedCount()}/9 tiles`);
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
       // Everything below is optional and arrives after first paint.
       void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
@@ -539,7 +548,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   ];
   // While flying, only the mode switch and the flight instruments show.
   const chrome = !chromeHidden && !flying;
-  const loading = tiles && !tiles.startsWith('9/');
+  const loading = !!tiles;
 
   return (
     <>

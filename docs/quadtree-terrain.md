@@ -63,9 +63,14 @@ shaders, loading).
     time without waiting a round trip per level.
   - Requests nobody wants any more are dropped (shared `loadQueue`).
   - Moving fast, it also queues tiles for where the eye will be 4 s ahead.
-  - Two workers (`terrain/tileWorker.ts`) fetch and decode Terrarium heights
-    and rasterise water masks; the main thread only receives the arrays (it
-    falls back to doing the same itself where there are no workers).
+  - Two to four workers (`terrain/tileWorker.ts`) fetch and decode
+    Terrarium heights and imagery, and rasterise water masks. The main thread
+    only receives the arrays and bitmaps, and falls back to doing the same
+    itself where there are no workers.
+  - **Shapes don't wait for imagery.** A tile draws once its heights (and
+    water mask) are in. Its imagery fades in over the coarser imagery when it
+    lands, about 0.5 s later. Tiles with no heights of their own (z17, and
+    z16 without NOAA) only add imagery, so they still wait for it.
 - **Per-tile GPU resources.** Each tile has a 256² float height texture, an
   imagery texture, and positions computed in double precision relative to its
   own centre. An arrival is one small upload, and nothing else is rebuilt.
@@ -166,6 +171,21 @@ about 20× smaller per frame. That still has to be confirmed on a real GPU.
     confirm.
 - **"Never settled"** was the hidden window grid. It counted as busy until all
   its z14 tiles were in, and with the quadtree on it no longer does.
+- **Second GPU run, after those fixes:** at most one or two pops a run,
+  under 9 px. Frame times are unchanged. The first view took 2.9–4.7 s
+  (window: 0.8 s) and nothing settled.
+  - Both were the imagery. Every tile waited for its imagery before it could
+    draw, the imagery was the one thing still decoded on the main thread, and
+    the first view waited for it down to z9.
+  - Fixed since: imagery decodes in the workers, and shapes no longer wait
+    for it. The first view waits for heights to z9, but imagery only to z7 (a
+    handful of tiles), for at most 3 s.
+  - Under SwiftShader, imagery requests completed in the 40 s low pass went
+    from 63 to 311. A full Santa Cruz load (the view plus the simulation's
+    tiles) went from about 2 minutes to 46 s.
+  - `lod-bench.mjs` now prints what's still busy at the end (`busyAtEnd`,
+    `pendingZ`) and requests by kind (`kinds`). `--soft` runs it without a
+    GPU.
 - **Two to three times the requests and bytes.** Each tile has its own
   height, imagery and water fetch, and the quadtree also loads the sharper
   imagery the window never had. This is the next thing to trim.

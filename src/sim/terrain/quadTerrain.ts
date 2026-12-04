@@ -51,12 +51,16 @@ const NOAA_BELOW_M = 100;
  *  get NOAA's DEM, for the bathymetry the wave refraction runs on. */
 const SIM_Z = 14;
 const SIM_PRIO = 560;
-/** The first view waits for the levels down to this one, in view (at most FIRST_MAX_MS). */
+/** The first view waits for heights down to FIRST_Z and imagery down to
+ *  FIRST_IMG_Z, in view, at most FIRST_MAX_MS. */
 const FIRST_Z = 9;
-const FIRST_MAX_MS = 4000;
+const FIRST_IMG_Z = 7;
+const FIRST_MAX_MS = 3000;
 const ELEV_MAX_Z = 15;
 const IMG_MAX_Z = 17;
 const APPEAR_S = 0.6;
+/** Imagery landing on a tile already drawn fades in over this long. */
+const IMG_FADE_S = 0.5;
 /** Moving, also fetch for where the eye will be this many seconds on. */
 const LEAD_S = 4;
 /** Tiles used within this long are never evicted. */
@@ -185,7 +189,7 @@ uniform float uHasImg;
 uniform sampler2D uPImgT;
 uniform vec3 uPImgR;
 uniform float uHasPImg;
-uniform float uAppear;
+uniform float uImgFade; // the coarser imagery's share: arrival, or its own imagery just landed
 uniform int uMask;
 out highp vec4 fragColor;
 ${SAMPLE}
@@ -224,9 +228,9 @@ void main() {
     vec3 img = vec3(0.0);
     float has = 0.0;
     if (uHasImg > 0.5) { img = texture(uImgT, uImgR.xy + vUV * uImgR.z).rgb; has = 1.0; }
-    if (uHasPImg > 0.5 && uAppear > 0.0) {
+    if (uHasPImg > 0.5 && uImgFade > 0.0) {
       vec3 p = texture(uPImgT, uPImgR.xy + vUV * uPImgR.z).rgb;
-      img = has > 0.5 ? mix(img, p, uAppear) : p;
+      img = has > 0.5 ? mix(img, p, uImgFade) : p;
       has = 1.0;
     }
     // (black imagery: outside the basemap's coverage)
@@ -281,25 +285,31 @@ type Tile = {
   appear: number;
   /** the ancestor (not the parent) it replaced on arrival, while it appears */
   from: Tile | null;
+  imgState: 'none' | 'loading' | 'done';
+  /** when its own imagery landed (it fades in from the coarser one) */
+  imgAt: number;
+  /** the data-source lookups below were made at this epoch */
+  srcEpoch: number;
   /** quadrants drawn this frame (see Selection.draw) */
   mask: number;
 };
 
-async function mainThread(msg: { kind: 'terrarium' | 'water'; url: string; z?: number; x?: number; y?: number }) {
+async function mainThread(msg: { kind: 'terrarium' | 'water' | 'image'; url: string; z?: number; x?: number; y?: number }) {
+  if (msg.kind === 'image') return { img: (await bitmap(msg.url)) ?? undefined };
   if (msg.kind === 'water') return { water: (await waterMask(msg.url, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0)) ?? undefined };
   const b = await bitmap(msg.url);
   return { elev: b ? decodeTerrarium(b) : undefined };
 }
 
-/** Two workers fetch and decode heights and water masks (tileWorker.ts). */
+/** Two to four workers fetch and decode heights, imagery and water masks (tileWorker.ts). */
 class Workers {
   private pool: Worker[] = [];
   private next = 0;
   private id = 0;
-  private waiting = new Map<number, (v: { elev?: Float32Array; water?: WaterMask }) => void>();
-  run(msg: { kind: 'terrarium' | 'water'; url: string; z?: number; x?: number; y?: number }): Promise<{ elev?: Float32Array; water?: WaterMask }> {
+  private waiting = new Map<number, (v: { elev?: Float32Array; water?: WaterMask; img?: ImageBitmap }) => void>();
+  run(msg: { kind: 'terrarium' | 'water' | 'image'; url: string; z?: number; x?: number; y?: number }): Promise<{ elev?: Float32Array; water?: WaterMask; img?: ImageBitmap }> {
     if (typeof Worker === 'undefined') return mainThread(msg); // same code, on this thread
-    if (!this.pool.length) for (let i = 0; i < 2; i++) {
+    if (!this.pool.length) for (let i = 0; i < Math.max(2, Math.min(4, (navigator.hardwareConcurrency ?? 4) >> 1)); i++) {
       const w = new Worker(new URL('./tileWorker.ts', import.meta.url), { type: 'module' });
       w.onmessage = (e: MessageEvent<{ id: number; elev?: Float32Array; water?: WaterMask }>) => {
         const done = this.waiting.get(e.data.id);
@@ -312,7 +322,7 @@ class Workers {
     }
     const id = ++this.id;
     const w = this.pool[this.next++ % this.pool.length];
-    return new Promise<{ elev?: Float32Array; water?: WaterMask }>((res) => { this.waiting.set(id, res); w.postMessage({ id, ...msg }); });
+    return new Promise<{ elev?: Float32Array; water?: WaterMask; img?: ImageBitmap }>((res) => { this.waiting.set(id, res); w.postMessage({ id, ...msg }); });
   }
   dispose() { for (const w of this.pool) w.terminate(); this.pool = []; }
 }
@@ -409,6 +419,9 @@ export class QuadTerrain {
   get tileCount() { return this.tiles.size; }
   get drawnCount() { return this.drawn.length; }
   /** Drawn tiles by zoom (for the bench / debugging). */
+  /** Wanted tiles not in yet, by zoom (for the bench). */
+  pendingLevels() { return { ...this.pendingZ }; }
+  private pendingZ: Record<number, number> = {};
   drawnLevels() { const m: Record<number, number> = {}; for (const t of this.drawn) m[t.z] = (m[t.z] ?? 0) + 1; return m; }
   /** Wanted tiles not in yet. */
   pending = 0;
@@ -423,7 +436,7 @@ export class QuadTerrain {
     const key = keyOf(z, xx, y);
     let t = this.tiles.get(key);
     if (!t && make) {
-      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, water: null, waterTex: null, waterSrc: null, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, from: null, mask: 15 };
+      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, water: null, waterTex: null, waterSrc: null, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, from: null, imgState: 'none', imgAt: -1e9, srcEpoch: -1, mask: 15 };
       this.tiles.set(key, t);
     }
     return t;
@@ -431,19 +444,27 @@ export class QuadTerrain {
   private parentOf(t: Tile) { return t.z > 0 ? this.get(t.z - 1, t.x >> 1, t.y >> 1) : undefined; }
 
   /** The tile (itself or the nearest ancestor) whose heights it draws. */
+  /** Bumped on every arrival: cached data sources (elevOf, imgOf, waterOf) are looked up again. */
+  private epoch = 0;
+  private fresh(t: Tile) {
+    if (t.srcEpoch !== this.epoch) { t.srcEpoch = this.epoch; t.elevSrc = t.imgSrc = t.waterSrc = null; }
+  }
   private elevOf(t: Tile): Tile | null {
+    this.fresh(t);
     if (t.elevSrc?.elev) return t.elevSrc;
     for (let a: Tile | undefined = t; a; a = this.parentOf(a)) if (a.state === 'ready' && a.elev) return (t.elevSrc = a);
     return null;
   }
   private waterOf(t: Tile): Tile | null {
+    this.fresh(t);
     if (t.waterSrc?.water) return t.waterSrc;
     for (let a: Tile | undefined = t; a; a = this.parentOf(a)) if (a.state === 'ready' && a.water) return (t.waterSrc = a);
     return null;
   }
   private imgOf(t: Tile): Tile | null {
+    this.fresh(t);
     if (t.imgSrc?.img) return t.imgSrc;
-    for (let a: Tile | undefined = t; a; a = this.parentOf(a)) if (a.state === 'ready' && a.img) return (t.imgSrc = a);
+    for (let a: Tile | undefined = t; a; a = this.parentOf(a)) if (a.img) return (t.imgSrc = a);
     return null;
   }
 
@@ -495,14 +516,18 @@ export class QuadTerrain {
       for (const w of later.want) if (!have.has(keyOf(w.z, w.x, w.y))) sel.want.push({ ...w, prio: w.prio - 150 });
     }
     this.pending = 0;
+    this.pendingZ = {};
     for (const w of sel.want) {
       const t = this.get(w.z, w.x, w.y, true)!;
       t.wantedAt = now;
       t.prio = w.prio - (w.z > 16 ? 300 : 0); // NAIP last (see IMAGERY)
       if (t.state === 'new') this.load(t);
-      if (t.state !== 'ready') this.pending++;
+      if (t.state !== 'ready' || t.imgState === 'loading') { this.pending++; this.pendingZ[t.z] = (this.pendingZ[t.z] ?? 0) + 1; }
     }
-    if (!this.firstViewReady && (now - this.born > FIRST_MAX_MS || !sel.want.some((w) => w.z <= FIRST_Z && this.get(w.z, w.x, w.y)?.state !== 'ready'))) this.firstViewReady = true;
+    if (!this.firstViewReady && (now - this.born > FIRST_MAX_MS || !sel.want.some((w) => {
+      const t = this.get(w.z, w.x, w.y);
+      return (w.z <= FIRST_Z && t?.state !== 'ready') || (w.z <= FIRST_IMG_Z && t?.imgState !== 'done');
+    }))) this.firstViewReady = true;
     const scaleKey = `${this.far.scale.x.toFixed(6)},${this.far.scale.y.toFixed(6)}`;
     const next: Tile[] = [];
     for (const [z, x, y, mask] of sel.draw) {
@@ -638,6 +663,8 @@ export class QuadTerrain {
     u.uHasPWater.value = pw ? 1 : 0;
     if (pw) { u.uPWaterT.value = pw.waterTex; rectIn(t, pw, u.uPWaterR.value as THREE.Vector3); }
     u.uAppear.value = pe || fe ? t.appear : 0;
+    const f = 1 - Math.min(1, (this.now - t.imgAt) / (IMG_FADE_S * 1000));
+    u.uImgFade.value = Math.max(u.uAppear.value as number, f * f * (3 - 2 * f));
     u.uMask.value = t.mask;
     u.uSkirt.value = Math.max(2, (this.texel0.value / 2 ** t.z * TILE_PX * 2) / this.n) * this.exag;
     t.mesh!.visible = true;
@@ -657,7 +684,7 @@ export class QuadTerrain {
       uParT: { value: this.blankTex }, uParR: { value: new THREE.Vector3(0, 0, 1) }, uHasPar: { value: 0 },
       uImgT: { value: null }, uImgR: { value: new THREE.Vector3(0, 0, 1) }, uHasImg: { value: 0 },
       uPImgT: { value: null }, uPImgR: { value: new THREE.Vector3(0, 0, 1) }, uHasPImg: { value: 0 },
-      uAppear: { value: 0 },
+      uAppear: { value: 0 }, uImgFade: { value: 0 },
       uFrom: { value: 0 }, uFromT: { value: this.blankTex }, uFromR: { value: new THREE.Vector3(0, 0, 1) },
       uFromA: { value: new THREE.Vector3(0, 0, 1) }, uFromWT: { value: this.blankTex },
       uFromWR: { value: new THREE.Vector3(0, 0, 1) }, uHasFromW: { value: 0 }, uN: { value: this.n },
@@ -717,7 +744,7 @@ export class QuadTerrain {
       if (this.disposed || performance.now() - t.wantedAt > 1500) return null;
       return t.prio;
     };
-    const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, () => bitmap(url));
+    const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, () => this.workers.run({ kind: 'image', url }).then((r) => r.img ?? null));
     const tp: Promise<Float32Array | null> = t.z <= ELEV_MAX_Z
       ? loads.add(`qt:t:${t.key}`, 's3.amazonaws.com', prio, () => this.workers.run({ kind: 'terrarium', url: TERRAIN(t.z, t.x, t.y) }).then((r) => r.elev ?? null))
       : Promise.resolve(null);
@@ -735,19 +762,47 @@ export class QuadTerrain {
         return loads.add(`qt:n:${t.key}`, 'local', prio, () => dem(t));
       }).catch(() => null)
       : Promise.resolve(null);
-    const ip = t.z <= IMG_MAX_Z ? q('i', IMAGERY(t.z, t.x, t.y)) : Promise.resolve(null);
+    // Imagery on its own track: the shape draws once the heights are in, and
+    // the imagery fades in over the coarser one when it lands. (Its host is
+    // the slowest; the shapes, the first view and splitting don't wait on it.)
+    let ip: Promise<unknown> = Promise.resolve();
+    if (t.imgState === 'none' && t.z <= IMG_MAX_Z) {
+      t.imgState = 'loading';
+      ip = q('i', IMAGERY(t.z, t.x, t.y)).then((ib) => {
+        if (this.disposed || this.tiles.get(t.key) !== t) { ib?.close(); return; }
+        if (ib) {
+          const tex = new THREE.Texture(ib);
+          tex.colorSpace = THREE.NoColorSpace;
+          tex.flipY = false; // row 0 is the north edge, as the height texture
+          tex.minFilter = THREE.LinearMipmapLinearFilter;
+          tex.anisotropy = 4;
+          tex.needsUpdate = true;
+          t.img = tex;
+          t.imgAt = performance.now();
+          this.epoch++;
+        }
+        t.imgState = 'done';
+      }, (err) => { t.imgState = err instanceof Cancelled ? 'none' : 'done'; });
+    }
     const wp: Promise<WaterMask | null> = MASK_ZOOMS.includes(t.z)
       ? loads.add(`qt:w:${t.key}`, 'tiles.openfreemap.org', prio, async () => (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z: t.z, x: t.x, y: t.y })).water ?? null)
       : Promise.resolve(null);
-    void Promise.allSettled([tp, ip, t.z === SIM_Z ? simNoaa : np, wp]).then(([a, b, c, w]) => {
+    void Promise.allSettled([tp, t.z === SIM_Z ? simNoaa : np, wp]).then(async ([a, c, w]) => {
       const mask = w.status === 'fulfilled' ? w.value : null;
-      const eb = a.status === 'fulfilled' ? a.value : null, ib = b.status === 'fulfilled' ? b.value : null;
+      const eb = a.status === 'fulfilled' ? a.value : null;
       const noaa = c.status === 'fulfilled' ? c.value : null;
-      const cancelled = [a, b, c, w].some((r) => r.status === 'rejected' && r.reason instanceof Cancelled);
-      if (this.disposed || this.tiles.get(t.key) !== t || cancelled) {
-        ib?.close(); mask?.image.close();
-        if (this.tiles.get(t.key) === t) t.state = 'new'; // wanted again later: fetch again
+      const cancelled = [a, c, w].some((r) => r.status === 'rejected' && r.reason instanceof Cancelled);
+      const gone = () => this.disposed || this.tiles.get(t.key) !== t;
+      if (gone() || cancelled) {
+        mask?.image.close();
+        if (!gone()) t.state = 'new'; // wanted again later: fetch again (imagery that's in stays)
         return;
+      }
+      // A tile with no heights of its own only adds imagery: worth drawing once that's in.
+      if (!eb && !noaa) {
+        await ip;
+        if (gone()) { mask?.image.close(); return; }
+        if (t.imgState === 'none') { mask?.image.close(); t.state = 'new'; return; } // imagery cancelled: later
       }
       if (eb) this.setElev(t, eb);
       if (noaa) this.setElev(t, eb ? fillNaN(noaa, eb) : this.fillFromAbove(t, noaa));
@@ -761,17 +816,8 @@ export class QuadTerrain {
         t.water = mask;
         t.waterTex = tex;
       }
-      if (ib) {
-        const tex = new THREE.Texture(ib);
-        tex.colorSpace = THREE.NoColorSpace;
-        tex.flipY = false; // row 0 is the north edge, as the height texture
-        tex.minFilter = THREE.LinearMipmapLinearFilter;
-        tex.anisotropy = 4;
-        tex.needsUpdate = true;
-        t.img = tex;
-      }
       t.state = 'ready';
-      t.elevSrc = t.imgSrc = t.waterSrc = null;
+      this.epoch++;
       stats.note('qt-tile');
     });
   }

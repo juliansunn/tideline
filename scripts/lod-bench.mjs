@@ -2,8 +2,9 @@
 // dev server, reporting frame times, time until everything wanted is loaded,
 // and every visible swap ("pop"): ground that jumps under a fixed point,
 // detail tiles rebuilt in view, horizon rings swapped, window tiles arriving.
-//   node scripts/lod-bench.mjs [--base URL] [--cpu 4] [--only name] [--out file.json] [--profile] [--terrain quad|window]
+//   node scripts/lod-bench.mjs [--base URL] [--cpu 4] [--only name] [--out file.json] [--profile] [--terrain quad|window] [--soft]
 // --terrain: which terrain engine (quad is the quadtree preview); default: the window.
+// --soft: no GPU (bundled Chromium, software GL): for request and loading checks, not frame times.
 // --profile: CPU-profile each run and print the main thread's top functions by self time.
 import { chromium } from 'playwright-core';
 import { writeFile } from 'node:fs/promises';
@@ -69,7 +70,17 @@ async function run(browser, r) {
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => { if (m.text().startsWith('POPS')) console.log(r.name, m.text()); });
   let reqs = 0, bytes = 0;
-  page.on('response', async (res) => { reqs++; bytes += Number(res.headers()['content-length'] ?? 0); });
+  const byHost = {};
+  const kindOf = (u) => u.includes('elevation-tiles') ? 'terrarium' : u.includes('/api/closeup') ? 'naip' : u.includes('/api/dem') ? 'dem'
+    : u.includes('openfreemap') ? 'vector' : u.includes('nationalmap') || u.includes('arcgisonline') ? 'imagery' : u.includes('/api/scene/') ? 'window'
+    : u.includes('/_next/') ? 'app' : 'other';
+  page.on('response', async (res) => {
+    reqs++;
+    const n = Number(res.headers()['content-length'] ?? 0);
+    bytes += n;
+    const k = byHost[kindOf(res.url())] ??= [0, 0, new Set()];
+    k[0]++; k[1] += n / 1e6; k[2].add(res.url());
+  });
   const cdp = await ctx.newCDPSession(page);
   if (CPU > 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
   if (PROFILE) { await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', { interval: 500 }); await cdp.send('Profiler.start'); }
@@ -157,6 +168,8 @@ async function run(browser, r) {
       long50: f.filter((v) => v > 50).length, settleS: settledAt == null ? 'never' : +settledAt.toFixed(1),
       pops: byKind, loads: counts, groundStepMaxPx: +maxStep.toFixed(2),
       gpu: { geometries: info.memory.geometries, textures: info.memory.textures, tris: info.render.triangles },
+      busyAtEnd: Object.fromEntries(Object.entries(st.busy).map(([k, f]) => [k, f()]).filter(([, v]) => v)),
+      pendingZ: s.quadTerrain?.pendingLevels?.(),
       heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null,
     };
   }, { secs: r.secs, hold: r.hold, path: r.path ?? null });
@@ -164,10 +177,14 @@ async function run(browser, r) {
   if (PROFILE) profile = stalls((await cdp.send('Profiler.stop')).profile);
   await ctx.close();
   if (profile) console.log(r.name + ' stalls: ' + profile.stalls + ', ' + profile.stallMs + ' ms, worst ' + profile.worst.join(' ') + '\n inclusive:\n' + profile.incl.map(([ms, k]) => '  ' + ms + '  ' + k).join('\n') + '\n self:\n' + profile.self.map(([ms, k]) => '  ' + ms + '  ' + k).join('\n'));
-  return { run: r.name, firstViewS: +firstView.toFixed(1), ...res, reqs, MB: +(bytes / 1e6).toFixed(1), errors: errors.slice(0, 3) };
+  const kinds = Object.fromEntries(Object.entries(byHost).map(([k, [n, mb, u]]) => [k, `${n}/${mb.toFixed(1)}MB` + (u.size < n ? ` (${n - u.size} repeats)` : '')]));
+  return { run: r.name, firstViewS: +firstView.toFixed(1), ...res, reqs, MB: +(bytes / 1e6).toFixed(1), kinds, errors: errors.slice(0, 3) };
 }
 
-const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-angle=metal', '--enable-precise-memory-info'] });
+// --soft: the bundled Chromium with software GL (no GPU; a few fps, for request and load checks only).
+const browser = argv.includes('--soft')
+  ? await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--enable-precise-memory-info'] })
+  : await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-angle=metal', '--enable-precise-memory-info'] });
 const out = [];
 for (const r of RUNS) {
   if (ONLY && r.name !== ONLY) continue;
