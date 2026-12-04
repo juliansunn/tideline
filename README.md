@@ -29,6 +29,10 @@ npm run dev                       # http://localhost:3000
 - **Time:** drag along the time bar or use the arrow keys; **Play** runs it
   forward and **Now** goes back to live. The sun and moon move for that place
   and date.
+- **New terrain engine (preview):** add `?terrain=quad` to the URL, or tick it
+  under World settings → View. One quadtree of tiles from the continent to
+  street level, sharpening smoothly as you approach
+  (see `docs/quadtree-terrain.md`).
 - **Tap the ground** for its elevation and, near the sea, when the tide or
   waves will reach it in the next 24 hours.
 - Near a coast the panel shows the tide, waves and runup, and the map key:

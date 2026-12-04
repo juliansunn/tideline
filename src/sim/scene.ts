@@ -19,6 +19,7 @@ import { FarField } from './farField';
 import { gridMeshHeight } from './meshHeight';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 import { CameraRig } from './camera';
+import { QuadTerrain } from './terrain/quadTerrain';
 
 export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
@@ -176,6 +177,31 @@ export class Scene {
   get farField() {
     return this.far;
   }
+  /** Quadtree terrain (preview, see terrain/quadTerrain.ts): when on, it
+   *  draws all the ground in place of the window, clipmap, rings and close-up
+   *  imagery; the window's water (the coast simulation) still draws. */
+  private quad: QuadTerrain | null = null;
+  private quadOn = false;
+  get quadTerrain() { return this.quadOn ? this.quad : null; }
+  /** Whether the quadtree preview should start on: ?terrain=quad, or the last choice. */
+  static quadWanted() {
+    if (typeof window === 'undefined') return false;
+    const q = new URLSearchParams(window.location.search).get('terrain');
+    if (q) return q === 'quad';
+    try { return localStorage.getItem('tl-terrain') === 'quad'; } catch { return false; }
+  }
+  setQuadTerrain(on: boolean) {
+    try { localStorage.setItem('tl-terrain', on ? 'quad' : 'window'); } catch { /* private mode */ }
+    if (!this.far) return;
+    if (on && !this.quad) {
+      const small = Math.min(window.innerWidth, window.innerHeight) < 700;
+      this.quad = new QuadTerrain(this.uniforms, this.far, { small });
+      this.scene.add(this.quad.group);
+    }
+    this.quadOn = on && !!this.quad;
+    this.quad?.setVisible(this.quadOn);
+    this.far.group.visible = !this.quadOn;
+  }
   /** Called after each frame's camera update (labels follow the camera). */
   onRender: (() => void) | null = null;
   private projV = new THREE.Vector3();
@@ -196,6 +222,11 @@ export class Scene {
   /** Ground as drawn (the meshes' own triangles) and what draws it there:
    *  'w' for the detailed window, else the ring's zoom. */
   groundWithSource(x: number, z: number): { h: number; src: string } | null {
+    if (this.quadOn && this.quad && this.far) {
+      const [lon, lat] = this.far.lonLat(x, z);
+      const g = this.quad.ground(lon, lat);
+      return g && { h: g.h, src: 'q' + g.z };
+    }
     const u = x / this.extent[0], v = z / this.extent[1];
     if (u >= 0 && v >= 0 && u <= 1 && v <= 1) {
       const i = Math.min(2, Math.floor(v * 3)) * 3 + Math.min(2, Math.floor(u * 3));
@@ -361,7 +392,8 @@ export class Scene {
     this.maxElev = mxe;
     this.camera = { target: [extent[0] / 2, 0, extent[1] / 2], yaw: 0, pitch: 0.55, distance: 4000 };
     stats.busy.window = () => (this.nearOn ? this.tileTarget.filter((v) => v < 1).length : 0);
-    stats.busy.rings = () => this.far?.busy(this.viewRange) ?? 0;
+    stats.busy.rings = () => (this.quadOn ? 0 : this.far?.busy(this.viewRange) ?? 0);
+    stats.busy.quad = () => (this.quadOn && this.quad ? this.quad.pending : 0);
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -648,6 +680,7 @@ export class Scene {
       this.uniforms.uEdgeFade.value = 0;
     }
     this.far.setWindow(bbox, this.extent);
+    if (!this.quad && Scene.quadWanted()) this.setQuadTerrain(true);
   }
 
   /** Explore mode: the window terrain as LOD levels around the eye (clipmap.ts),
@@ -715,7 +748,7 @@ export class Scene {
     const W = this.width - 1, H = this.height - 1, ex = this.extent[0] / W, ez = this.extent[1] / H;
     const y0 = (Math.min(this.minElev, this.level) - 10) * this.exag, y1 = (Math.max(this.maxElev, this.level) + 250) * this.exag;
     this.clipBlocks.forEach((blocks, l) => {
-      const shown = this.nearOn && levelShown(c, l);
+      const shown = this.nearOn && !this.quadOn && levelShown(c, l);
       this.heightWindow!.children[l].visible = shown;
       const s = spacing(c, l), [cx, cy] = c.centres[l];
       const keep = l > 0 && c.hEye < M1 * half(c, l - 1) ? M1 * half(c, l - 1) : 0;
@@ -1053,12 +1086,22 @@ export class Scene {
       // The rings draw under window tiles that aren't in yet (see FarField).
       this.far.exag = this.exag;
       this.far.rise = this.rise;
-      this.far.update(tx, tz, this.viewRange, this.nearOn, (...b) => this.inView(...b));
+      if (!this.quadOn) this.far.update(tx, tz, this.viewRange, this.nearOn, (...b) => this.inView(...b));
+    }
+    if (this.quadOn && this.quad) {
+      const q = this.quad;
+      q.exag = this.exag;
+      q.rise = this.rise;
+      q.level = this.level;
+      q.update(eye, this.cssH, this.view.fov, (b) => this.inView(b.x0, b.y0, b.z0, b.x1, b.y1, b.z1), this.velocity);
     }
     this.updateClip(eye);
     this.placeLabels();
     this.onRender?.();
-    if (this.groundMap && this.ringMap && this.far && this.heightWindow) {
+    if (this.quadOn && this.quad && this.groundMap) {
+      // Buildings and trees stand on the quadtree's triangles.
+      this.groundMap.update(`q|${this.quad.signature()}`, [this.quad.heightGroup]);
+    } else if (this.groundMap && this.ringMap && this.far && this.heightWindow) {
       // Rings only, over the window: what its tiles grow out of. Then
       // everything, over the buildings: what they stand on.
       const ringSig = `${this.far.signature()}|${this.level.toFixed(2)}`;
@@ -1145,6 +1188,7 @@ export class Scene {
     this.labelBox?.remove();
     for (const d of this.disposables) d.dispose();
     this.far?.dispose();
+    this.quad?.dispose();
     this.renderer.dispose();
   }
 }

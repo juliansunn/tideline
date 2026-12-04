@@ -1,0 +1,110 @@
+# Quadtree terrain (preview)
+
+Step 5 of `docs/architecture-review.md`: one tree of terrain tiles for the
+whole view, chosen by screen-space error, in place of the six-layer ground
+stack (coarse sketch, 3×3 window, clipmap, horizon rings, close-up imagery,
+ground maps).
+
+**Try it:** open any place with `?terrain=quad`, or tick *World settings →
+View → New terrain engine (preview)*. The choice is remembered.
+`?terrain=window` goes back.
+
+## How it works
+
+Code: `src/sim/terrain/tiles.ts` (maths and selection, no GPU, unit-tested in
+`tests/quadtree.test.ts`) and `src/sim/terrain/quadTerrain.ts` (meshes,
+shaders, loading).
+
+- **Tiles.** These are Web Mercator z/x/y tiles from z2 down to z17:
+  - Heights: AWS Terrain Tiles (Terrarium) to z15.
+  - Imagery: the USGS imagery basemap to z16, then NAIP to z17 through
+    `/api/closeup`.
+  - A deeper tile reuses its nearest ancestor's height texture (a
+    sub-rectangle). So does a tile whose own fetch failed, for heights and
+    imagery alike.
+- **One metric.** A tile's imagery texel should project to about `px` pixels
+  (1.3). A level's range is the distance at which its texels reach that size,
+  and closer than that its four children draw. Distances are measured in the
+  scene's local frame, which maps degrees linearly. So each level has the same
+  range everywhere, ranges double per level, and neighbouring tiles stay within
+  one level of each other.
+- **No pops: geomorph.** Every vertex carries where it would sit in its
+  parent's mesh: odd vertices slide to the midpoint of the two parent vertices
+  on the edge or b–c diagonal through them. Between 0.70 and 0.95 of the
+  parent's range, a tile slides into exactly its parent's shape. By the time
+  the parent takes over, nothing changes on screen.
+- **No pops: arrival.** A tile that has just arrived starts in its parent's
+  shape and relaxes into its own over 0.6 s, its imagery cross-fading from the
+  parent's.
+- **No holes, no stepping back.**
+  - Children that are in draw themselves. Their parent draws only the
+    quadrants that are still missing (a mask in the shader).
+  - So detail arrives a quarter tile at a time, and the view never drops back
+    to a coarser level while loading.
+  - Skirts hide hairline cracks where neighbouring tiles' edge heights come
+    from different textures.
+- **Loading.**
+  - What the view wants is queued in one go, all the way down to the sharpest
+    level it needs, with coarse tiles first. So the view sharpens a level at a
+    time without waiting a round trip per level.
+  - Requests nobody wants any more are dropped (shared `loadQueue`).
+  - Moving fast, it also queues tiles for where the eye will be 4 s ahead.
+- **Per-tile GPU resources.** Each tile has a 256² float height texture, an
+  imagery texture, and positions computed in double precision relative to its
+  own centre. An arrival is one small upload, and nothing else is rebuilt.
+  Least-recently-used tiles are evicted over a cap. Drawn tiles and their
+  ancestors (the morph and data sources) are never evicted.
+- **Everything else stands on it.**
+  - `Scene.groundAt` and `groundWithSource` answer from the tile drawn there:
+    its own triangles, morph included. Ground following, the aircraft, labels
+    and the bench's pop probe all use it.
+  - Buildings and trees read the ground map, which the tiles draw into with a
+    height pass.
+
+When it's on, the window terrain, clipmap, horizon rings and close-up imagery
+aren't drawn or fetched. The window's **water** (the coast simulation) still
+draws on top of the tiles' plain sea. Making that a local overlay is step 6.
+
+## Measured so far
+
+Headless Chromium with SwiftShader (software GL, about 3 fps, 640×400),
+Santa Cruz, using `scripts/lod-bench.mjs`-style scripted paths and its pop
+probe. A pop is a fixed point's drawn height jumping more than 1 px in one
+frame.
+
+| path (40 s each) | window + rings | quadtree |
+|---|---|---|
+| zoom 60 km → 400 m | 0 pops, max 0.21 px, 155 frames | 0 pops, max 0.27 px, 262 frames |
+| low pass, 450 m | 0 pops, max 0 px, 77 frames | 0 pops, max 0.17 px, 124 frames |
+| cruise, 3 km | 0 pops, max 0.67 px, 74 frames | 13 steps ≤ 4 px*, 122 frames |
+
+Read this with care:
+- **Unequal start.** The window runs started about 4 s after the page
+  opened, before its rings and tiles had finished loading. The quadtree runs
+  started once nothing was pending (about 2 minutes at SwiftShader speeds).
+- **Frame rate.** The quadtree drew about 65% more frames on the same paths.
+  It draws one set of tiles instead of the window, clipmap, rings and close-up
+  layers.
+
+\* At 3 fps the camera moves about 50 m per frame. These steps are the
+geomorph's continuous motion over one long frame, mostly within one tile,
+plus a two-level hand-over inside one frame (`q16>q14`). At 60 fps they'd be
+about 20× smaller per frame. That still has to be confirmed on a real GPU.
+
+Not yet measured: frame times and stalls on a real GPU. Run
+`node scripts/lod-bench.mjs --terrain quad` and `--terrain window` against a
+dev server on a machine with a GPU.
+
+## Not done yet
+
+- **NOAA 3 m DEM as the deepest height level.** Terrarium in the US is
+  mostly 10 m (3DEP 1/3″). The window gets sharper NOAA coastal DEMs through
+  `/api/scene/terrain`. Serving those as z16 height tiles is the data-quality
+  half of the review's 1.1.
+- **Terrarium decode in a worker.** It's about 1 ms per tile on the main
+  thread today.
+- **Retire the old stack** (`world.ts` window terrain, `clipmap.ts`,
+  `farField.ts` rings, `closeup.ts`, the ring map). Do this once the real-GPU
+  bench agrees and step 6 has moved the coast simulation off the window.
+- **Below-sea-level land** (Death Valley, the Salton Sea) draws as sea, as the
+  rings did. That needs a land/water mask rather than a height threshold.

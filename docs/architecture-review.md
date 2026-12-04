@@ -4,8 +4,10 @@
 > settings drawer, Explore/Fly mode switch, slim time bar with the tide chart
 > on request) and 4 (camera rig + frame-loop scheduler) are done. The world
 > opens anywhere in the US without a tide station; one frame loop drives the
-> camera, fly-to, keyboard travel, the aircraft and periodic jobs. Steps 5
-> (quadtree terrain) and 6 (coast sim as a local overlay) are open.
+> camera, fly-to, keyboard travel, the aircraft and periodic jobs. Step 5
+> (quadtree terrain) has a working preview behind `?terrain=quad`; see
+> `docs/quadtree-terrain.md` for the design, measurements and what's left.
+> Step 6 (coast sim as a local overlay) is open.
 
 The goal, as stated: **explore a 3D simulated United States, change its
 settings, and fly through it**, with detail that sharpens smoothly as you get

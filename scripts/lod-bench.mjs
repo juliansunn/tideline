@@ -2,7 +2,8 @@
 // dev server, reporting frame times, time until everything wanted is loaded,
 // and every visible swap ("pop"): ground that jumps under a fixed point,
 // detail tiles rebuilt in view, horizon rings swapped, window tiles arriving.
-//   node scripts/lod-bench.mjs [--base URL] [--cpu 4] [--only name] [--out file.json] [--profile]
+//   node scripts/lod-bench.mjs [--base URL] [--cpu 4] [--only name] [--out file.json] [--profile] [--terrain quad|window]
+// --terrain: which terrain engine (quad is the quadtree preview); default: the window.
 // --profile: CPU-profile each run and print the main thread's top functions by self time.
 import { chromium } from 'playwright-core';
 import { writeFile } from 'node:fs/promises';
@@ -14,6 +15,7 @@ const CPU = Number(opt('--cpu', 1));
 const ONLY = opt('--only', '');
 const OUT = opt('--out', '');
 const PROFILE = argv.includes('--profile');
+const TERRAIN = opt('--terrain', 'window');
 
 // From a CDP CPU profile: busy stretches (no idle sample for > 50 ms) are the
 // stalls; within them, time per function, inclusive (once per sample) and self.
@@ -72,7 +74,7 @@ async function run(browser, r) {
   if (CPU > 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
   if (PROFILE) { await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', { interval: 500 }); await cdp.send('Profiler.start'); }
   const t0 = Date.now();
-  await page.goto(BASE + '/explore/' + r.at, { timeout: 120000 });
+  await page.goto(BASE + '/explore/' + r.at + `?terrain=${TERRAIN}&debug`, { timeout: 120000 });
   await page.waitForFunction(() => window.__tideline?.scene?.farField && window.__tlStats, null, { timeout: 120000 });
   const firstView = (Date.now() - t0) / 1000;
   const res = await page.evaluate(async ({ secs, hold, path }) => {
@@ -131,7 +133,7 @@ async function run(browser, r) {
           // frame; a blend spreads its change over many frames.
           const px = Math.max(1, s.metresPerPixel());
           maxStep = Math.max(maxStep, worst / px);
-          if (worst > px) pops.push({ t: el, kind: 'ground', size: worst, why: why + ' rings:' + far.rings.map((r) => r.z + (r.shown ? 'S' : '') + (r.loaded ? 'L' : '') + r.morph.toFixed(2) + (r.par ? 'p' + r.par.z : '')).join(','), d: Math.round(cam.distance), q: s.quality.terrainStep });
+          if (worst > px) pops.push({ t: el, kind: 'ground', size: worst, why: why + (s.quadTerrain ? ' quad:' + JSON.stringify(s.quadTerrain.drawnLevels()) : ' rings:' + far.rings.map((r) => r.z + (r.shown ? 'S' : '') + (r.loaded ? 'L' : '') + r.morph.toFixed(2) + (r.par ? 'p' + r.par.z : '')).join(',')), d: Math.round(cam.distance), q: s.quality.terrainStep });
         }
         const settled = st.settled();
         if (el > secs) { if (settled && settledAt == null) settledAt = el - secs; if (!settled) settledAt = null; }
@@ -173,4 +175,4 @@ for (const r of RUNS) {
   console.log(JSON.stringify(res));
 }
 await browser.close();
-if (OUT) await writeFile(OUT, JSON.stringify({ base: BASE, cpu: CPU, date: new Date().toISOString(), runs: out }, null, 2));
+if (OUT) await writeFile(OUT, JSON.stringify({ base: BASE, cpu: CPU, terrain: TERRAIN, date: new Date().toISOString(), runs: out }, null, 2));

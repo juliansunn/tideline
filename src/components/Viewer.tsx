@@ -18,6 +18,7 @@ import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
 import { stats } from '@/sim/stats';
+import { loads } from '@/sim/loadQueue';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 import { approxMhhw } from '@/data/coops';
@@ -386,6 +387,9 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const [progress, setProgress] = useState('Loading…');
   /** The World settings drawer (sea, weather, layers, view). */
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // Quadtree terrain preview: read after mount (the URL / storage aren't there on the server).
+  const [quadTerrain, setQuadTerrain] = useState(false);
+  useEffect(() => setQuadTerrain(Scene.quadWanted()), []);
   const [tiles, setTiles] = useState<string | null>(null);
   const [touch, setTouch] = useState(false);
   // Phones: details, the tide chart and the panels start folded so the scene
@@ -455,7 +459,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       engineRef.current = engine;
       sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
       setTiles(`${data.world.loadedCount()}/9 tiles`);
-      if (process.env.NODE_ENV !== 'production') Object.assign(window, { __tideline: engine, __tlStats: stats });
+      if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
       // Everything below is optional and arrives after first paint.
       void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
         if (m && !cancelled) setMeta((prev) => (prev ? { ...prev, sources: sources(data.tides.method, m.datum_source) } : prev));
@@ -696,6 +700,10 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
               </select>
               <span className="fine">{s ? `${s.quality.fps} fps` : ''}</span>
             </div>
+            <label className="check">
+              <input type="checkbox" checked={quadTerrain} onChange={(e) => { setQuadTerrain(e.target.checked); engine()?.scene.setQuadTerrain(e.target.checked); }} />
+              New terrain engine (preview)
+            </label>
             <p className="fine">{meta?.sources} Weather: Open-Meteo (CC BY 4.0). Sun and moon computed for this place and time.</p>
           </div>
         </details>

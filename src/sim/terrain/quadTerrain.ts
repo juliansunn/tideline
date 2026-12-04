@@ -1,0 +1,638 @@
+// Quadtree terrain (preview, behind a flag): one tree of Web Mercator tiles
+// for the whole view, from the continent down to ~2 m imagery, replacing the
+// detailed window + horizon rings + clipmap + close-up imagery stack.
+//
+//  - Which tiles: screen-space error (tiles.ts). A tile's imagery texel
+//    should be about `px` pixels; nearer than that, its four children draw.
+//  - No pops: every vertex knows where it would be in its parent's mesh.
+//    Approaching the distance where a tile hands over to its parent, it
+//    slides into exactly the parent's shape (CDLOD geomorph), so the swap
+//    changes nothing on screen. A tile that has just arrived starts in its
+//    parent's shape and relaxes into its own over APPEAR_S, its imagery
+//    cross-fading from the parent's.
+//  - Per-tile GPU resources: an arrival is one small upload; nothing else
+//    is rebuilt.
+//  - Data: AWS Terrain Tiles (Terrarium) for heights to z15, USGS imagery to
+//    z16. Deeper tiles reuse an ancestor's heights (a sub-rectangle of its
+//    texture), as does a tile whose own data failed.
+//
+// Positions are in the scene's local frame (FarField.toLocal), each tile's
+// vertices relative to its own centre so float precision stays local.
+
+import * as THREE from 'three';
+import { COMMON } from '../shaders';
+import { GDRAW_GLSL } from '../groundMap';
+import { hostOf, loads, Cancelled } from '../loadQueue';
+import { budget } from '../budget';
+import { gridMeshHeight } from '../meshHeight';
+import { stats } from '../stats';
+import type { FarField } from '../farField';
+import {
+  TILE_PX, type Box, horizonM, keyOf, latOfY, lodK, lonOfX, selectTiles, tileGrid, xOfLon, yOfLat,
+} from './tiles';
+
+const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+// USGS imagery basemap to z16 (~2 m); z17 is NAIP (~0.5 m, 512 px) through
+// /api/closeup, slow when cold, so it's fetched last and the z16 tile fills
+// in meanwhile (and where NAIP has nothing).
+const IMAGERY = (z: number, x: number, y: number) =>
+  z <= 16 ? `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}` : `/api/closeup?x=${x}&y=${y}`;
+const ROOT_Z = 2;
+const ELEV_MAX_Z = 15;
+const IMG_MAX_Z = 17;
+const APPEAR_S = 0.6;
+/** Moving, also fetch for where the eye will be this many seconds on. */
+const LEAD_S = 4;
+const SEA = 1.5; // as SEA in the shaders: ground up to here (+ the what-if rise) is sea
+/** Morph to the parent's shape between these fractions of the parent's range. */
+const MORPH0 = 0.7, MORPH1 = 0.95;
+
+// A tile whose children are partly in draws only the quadrants they don't cover.
+const MASK = /* glsl */ `
+bool masked(vec2 uv) {
+  int q = (uv.x >= 0.5 ? 1 : 0) + (uv.y >= 0.5 ? 2 : 0);
+  return ((uMask >> q) & 1) == 0;
+}`;
+
+const SAMPLE = /* glsl */ `
+const float SEA = ${SEA.toFixed(1)};
+uniform float uLevel;
+uniform float uRise;
+uniform sampler2D uElevT;
+uniform vec3 uElevR;   // this tile's uv -> its height texture's uv: offset.xy, scale
+// Bilinear between texel centres (as texture() would), from a 256² float texture.
+float texE(sampler2D t, vec2 uv) {
+  vec2 f = clamp(uv * ${TILE_PX.toFixed(1)} - 0.5, vec2(0.0), vec2(${(TILE_PX - 1).toFixed(1)}));
+  ivec2 i = ivec2(floor(f));
+  vec2 k = fract(f);
+  ivec2 m = ivec2(${TILE_PX - 1});
+  float a = texelFetch(t, i, 0).r, b = texelFetch(t, min(i + ivec2(1, 0), m), 0).r;
+  float c = texelFetch(t, min(i + ivec2(0, 1), m), 0).r, d = texelFetch(t, min(i + ivec2(1, 1), m), 0).r;
+  return mix(mix(a, b, k.x), mix(c, d, k.x), k.y);
+}
+float ownE(vec2 uv) { return texE(uElevT, uElevR.xy + uv * uElevR.z); }
+float seaClamp(float e) { return e > SEA + uRise ? e : uLevel; }
+`;
+
+const tileVS = (height: boolean) => /* glsl */ `${COMMON}${GDRAW_GLSL}
+in vec2 aPos;   // local x, z from the tile's centre (m)
+in vec2 aPar;   // where it sits in the parent's mesh
+in vec2 aUV;
+in vec4 aEnds;  // uv of the two parent vertices it morphs between
+in float aSkirt;
+uniform mat4 projectionMatrix;
+uniform mat4 modelViewMatrix;
+uniform vec3 uCentre;
+uniform float uZ;
+uniform float uLodK;
+uniform float uTexel0; // width of a z0 texel in the local frame (tiles.ts rangeOf)
+uniform float uSkirt;
+uniform sampler2D uParT;
+uniform vec3 uParR;
+uniform float uHasPar;
+uniform float uAppear;
+out vec2 vUV;
+out vec3 vPos;
+out float vH;
+${SAMPLE}
+float parE(vec2 uv) { return texE(uParT, uParR.xy + uv * uParR.z); }
+void main() {
+  float own = seaClamp(ownE(aUV));
+  float y = own;
+  vec2 xz = aPos;
+  if (uHasPar > 0.5) {
+    float d = distance(uCentre + vec3(aPos.x, own * uExag, aPos.y), uEye);
+    float R = 2.0 * uTexel0 / exp2(uZ) * uLodK; // the parent's range
+    float m = max(clamp((d - ${MORPH0} * R) / (${(MORPH1 - MORPH0).toFixed(2)} * R), 0.0, 1.0), uAppear);
+    float tgt = 0.5 * (seaClamp(parE(aEnds.xy)) + seaClamp(parE(aEnds.zw)));
+    y = mix(own, tgt, m);
+    xz = mix(aPos, aPar, m);
+  }
+  vH = y;
+  vUV = aUV;
+  vec3 p = uCentre + vec3(xz.x, y * uExag - aSkirt * uSkirt, xz.y);
+  vec2 dd = p.xz - uEye.xz;
+  float drop = dot(dd, dd) / (2.0 * 6371000.0); // the Earth's curvature
+  vPos = p - vec3(0.0, drop, 0.0);
+  ${height ? 'gl_Position = mapClip(p.xz);' : 'gl_Position = projectionMatrix * modelViewMatrix * vec4(xz.x, y * uExag - aSkirt * uSkirt - drop, xz.y, 1.0);'}
+}`;
+
+const FS = /* glsl */ `${COMMON}
+in vec2 vUV;
+in vec3 vPos;
+in float vH;
+uniform vec2 uCell;      // local metres per height texel, east and south
+uniform sampler2D uImgT;
+uniform vec3 uImgR;
+uniform float uHasImg;
+uniform sampler2D uPImgT;
+uniform vec3 uPImgR;
+uniform float uHasPImg;
+uniform float uAppear;
+uniform int uMask;
+out highp vec4 fragColor;
+${SAMPLE}
+${MASK}
+vec3 ramp(float e) {
+  if (e < 3.0) return vec3(0.74, 0.69, 0.56);
+  return mix(vec3(0.40, 0.46, 0.32), vec3(0.52, 0.48, 0.40), clamp((e - 50.0) / 900.0, 0.0, 1.0));
+}
+float lum(vec3 c) { return max(c.r, max(c.g, c.b)); }
+void main() {
+  if (masked(vUV)) discard;
+  vec3 view = uEye - vPos;
+  float dist = length(view);
+  vec3 V = view / dist;
+  vec2 euv = uElevR.xy + vUV * uElevR.z;
+  float e = texE(uElevT, euv);
+  vec3 col;
+  if (e <= SEA + uRise) {
+    // Open sea away from the coast simulation: sky reflection, glint, slow ripples.
+    vec2 q = vPos.xz * 0.004 + uTime * vec2(0.01, 0.006);
+    vec3 n = normalize(vec3((vnoise(q) - 0.5) * 0.04, 1.0, (vnoise(q + 9.1) - 0.5) * 0.04));
+    vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
+    float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
+    vec3 R = reflect(-V, n);
+    col = mix(body, skyColor(R), fres * 0.7);
+    float rs = max(dot(R, uSun), 0.0);
+    col += uSunColor * (pow(rs, 400.0) * 3.0 + pow(rs, 60.0) * 0.15) * (1.0 - 0.85 * uCloud);
+  } else {
+    float s = 1.0 / ${TILE_PX.toFixed(1)};
+    float dx = (texE(uElevT, euv + vec2(s, 0.0)) - texE(uElevT, euv - vec2(s, 0.0))) * uExag / (2.0 * uCell.x);
+    float dz = (texE(uElevT, euv + vec2(0.0, s)) - texE(uElevT, euv - vec2(0.0, s))) * uExag / (2.0 * uCell.y);
+    vec3 n = normalize(vec3(-dx, 1.0, -dz));
+    vec3 albedo = ramp(e);
+    vec3 img = vec3(0.0);
+    float has = 0.0;
+    if (uHasImg > 0.5) { img = texture(uImgT, uImgR.xy + vUV * uImgR.z).rgb; has = 1.0; }
+    if (uHasPImg > 0.5 && uAppear > 0.0) {
+      vec3 p = texture(uPImgT, uPImgR.xy + vUV * uPImgR.z).rgb;
+      img = has > 0.5 ? mix(img, p, uAppear) : p;
+      has = 1.0;
+    }
+    // (black imagery: outside the basemap's coverage)
+    if (has > 0.5) albedo = mix(albedo, img, smoothstep(0.015, 0.05, lum(img)));
+    float slope = 1.0 - n.y;
+    albedo = mix(albedo, vec3(0.50, 0.46, 0.40), smoothstep(0.45, 0.8, slope) * 0.4);
+    float lambert = max(dot(n, uSun), 0.0);
+    vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
+    col = albedo * light * 1.1;
+  }
+  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+}`;
+
+// Height pass for the ground map (what buildings and trees stand on).
+const HEIGHT_FS = /* glsl */ `
+precision highp float;
+precision highp int;
+in float vH;
+in vec2 vUV;
+uniform int uMask;
+out highp vec4 fragColor;
+${MASK}
+void main() {
+  if (masked(vUV)) discard;
+  fragColor = vec4(vH, 0.0, 0.0, 1.0);
+}`;
+
+type Src = { tile: Tile; rect: THREE.Vector3 };
+
+type Tile = {
+  z: number; x: number; y: number; key: string;
+  state: 'new' | 'loading' | 'ready';
+  elev: Float32Array | null;
+  elevTex: THREE.DataTexture | null;
+  img: THREE.Texture | null;
+  minE: number; maxE: number;
+  elevSrc: Tile | null;
+  imgSrc: Tile | null;
+  mesh: THREE.Mesh | null;
+  hMesh: THREE.Mesh | null;
+  mat: THREE.RawShaderMaterial | null;
+  hMat: THREE.RawShaderMaterial | null;
+  /** the local frame's scale its geometry was built for */
+  built: string;
+  prio: number;
+  wantedAt: number;
+  drawnFrame: number;
+  appearAt: number;
+  appear: number;
+  /** quadrants drawn this frame (see Selection.draw) */
+  mask: number;
+};
+
+async function bitmap(url: string): Promise<ImageBitmap | null> {
+  try {
+    const r = await fetch(url);
+    if (!r.ok) return null;
+    return await createImageBitmap(await r.blob());
+  } catch {
+    return null;
+  }
+}
+
+/** Where a tile's uv lands in an ancestor's (or its own) texture: offset x, y and scale. */
+function rectIn(t: { z: number; x: number; y: number }, a: { z: number; x: number; y: number }, out = new THREE.Vector3()) {
+  const k = 2 ** (t.z - a.z), s = 1 / k;
+  return out.set((t.x - a.x * k) * s, (t.y - a.y * k) * s, s);
+}
+
+function bilinear(e: Float32Array, u: number, v: number) {
+  const n = TILE_PX;
+  const fx = Math.min(n - 1, Math.max(0, u * n - 0.5)), fy = Math.min(n - 1, Math.max(0, v * n - 0.5));
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(n - 1, x0 + 1), y1 = Math.min(n - 1, y0 + 1);
+  const tx = fx - x0, ty = fy - y0;
+  return (e[y0 * n + x0] * (1 - tx) + e[y0 * n + x1] * tx) * (1 - ty) + (e[y1 * n + x0] * (1 - tx) + e[y1 * n + x1] * tx) * ty;
+}
+
+export type QuadOpts = {
+  small: boolean;
+  /** Download priority boost for a local box (Scene.viewPriority). */
+  priority?: (x0: number, z0: number, x1: number, z1: number) => number;
+};
+
+export class QuadTerrain {
+  readonly group = new THREE.Group();
+  /** The drawn tiles with the height-pass material (see groundMap.ts). */
+  readonly heightGroup = new THREE.Group();
+  /** Target size of an imagery texel on screen (px): the one LOD knob. */
+  px = 1.3;
+  /** vertical exaggeration, set by the scene */
+  exag = 2;
+  /** sea level what-if (m), set by the scene */
+  rise = 0;
+  level = 0;
+  private tiles = new Map<string, Tile>();
+  private drawn: Tile[] = [];
+  private frame = 0;
+  private k = 1;
+  private eye: [number, number, number] = [0, 0, 0];
+  private readonly n: number;
+  private readonly cap: number;
+  private grid: ReturnType<typeof tileGrid>;
+  private attrs: { uv: THREE.BufferAttribute; ends: THREE.BufferAttribute; skirt: THREE.BufferAttribute; index: THREE.BufferAttribute };
+  private lodK = { value: 1 };
+  private texel0 = { value: 1 };
+  private blankTex: THREE.DataTexture;
+  private scratch = new OffscreenCanvas(TILE_PX, TILE_PX);
+  private sctx = this.scratch.getContext('2d', { willReadFrequently: true })!;
+  private disposed = false;
+  private sig = '';
+
+  constructor(private shared: Record<string, THREE.IUniform>, private far: FarField, private opts: QuadOpts) {
+    this.n = opts.small ? 32 : 64;
+    this.cap = Math.round(budget.farTiles * 0.75);
+    this.grid = tileGrid(this.n);
+    this.attrs = {
+      uv: new THREE.BufferAttribute(this.grid.uv, 2),
+      ends: new THREE.BufferAttribute(this.grid.ends, 4),
+      skirt: new THREE.BufferAttribute(this.grid.skirt, 1),
+      index: new THREE.BufferAttribute(this.grid.index, 1),
+    };
+    this.blankTex = new THREE.DataTexture(new Float32Array(4), 2, 2, THREE.RedFormat, THREE.FloatType);
+    this.blankTex.needsUpdate = true;
+  }
+
+  get tileCount() { return this.tiles.size; }
+  get drawnCount() { return this.drawn.length; }
+  /** Drawn tiles by zoom (for the bench / debugging). */
+  drawnLevels() { const m: Record<number, number> = {}; for (const t of this.drawn) m[t.z] = (m[t.z] ?? 0) + 1; return m; }
+  /** Wanted tiles not in yet. */
+  pending = 0;
+
+  private get(z: number, x: number, y: number, make = false): Tile | undefined {
+    const n = 2 ** z;
+    const xx = ((x % n) + n) % n;
+    const key = keyOf(z, xx, y);
+    let t = this.tiles.get(key);
+    if (!t && make) {
+      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, mask: 15 };
+      this.tiles.set(key, t);
+    }
+    return t;
+  }
+  private parentOf(t: Tile) { return t.z > 0 ? this.get(t.z - 1, t.x >> 1, t.y >> 1) : undefined; }
+
+  /** The tile (itself or the nearest ancestor) whose heights it draws. */
+  private elevOf(t: Tile): Tile | null {
+    if (t.elevSrc?.elev) return t.elevSrc;
+    for (let a: Tile | undefined = t; a; a = this.parentOf(a)) if (a.state === 'ready' && a.elev) return (t.elevSrc = a);
+    return null;
+  }
+  private imgOf(t: Tile): Tile | null {
+    if (t.imgSrc?.img) return t.imgSrc;
+    for (let a: Tile | undefined = t; a; a = this.parentOf(a)) if (a.state === 'ready' && a.img) return (t.imgSrc = a);
+    return null;
+  }
+
+  // ---- TileSource (tiles.ts)
+  box(z: number, x: number, y: number): Box {
+    const [x0, z0] = this.far.toLocal(lonOfX(x, z), latOfY(y, z));
+    const [x1, z1] = this.far.toLocal(lonOfX(x + 1, z), latOfY(y + 1, z));
+    let lo = -100, hi = 4500;
+    for (let a = this.get(z, x, y); a; a = this.parentOf(a)) {
+      if (a.state === 'ready' && a.elev) { lo = a.minE; hi = a.maxE; break; }
+    }
+    return { x0, z0, x1, z1, y0: (Math.min(lo, this.level) - 20) * this.exag, y1: (Math.max(hi, this.level) + 20) * this.exag };
+  }
+  visible: (b: Box) => boolean = () => true;
+  ready(z: number, x: number, y: number) {
+    const t = this.get(z, x, y);
+    if (!t || t.state !== 'ready' || !this.elevOf(t)) return false;
+    t.wantedAt = this.now; // in use: the walk looked at it (keeps it from eviction)
+    return true;
+  }
+  private now = 0;
+
+  /** Per frame: choose tiles, queue what's missing, place and show what's drawn.
+   *  velocity (m/s, local x, z): moving fast, also queue what the view will
+   *  want a few seconds ahead. */
+  update(eye: [number, number, number], screenH: number, fovDeg: number, inView: (b: Box) => boolean, velocity: readonly [number, number] = [0, 0]) {
+    this.frame++;
+    this.eye = eye;
+    this.visible = inView;
+    this.k = lodK(screenH, fovDeg, this.px);
+    this.lodK.value = this.k;
+    this.texel0.value = (this.far.scale.x * 360) / TILE_PX;
+    const now = (this.now = performance.now());
+    const sel = selectTiles(this, {
+      eye, k: this.k, texel0: this.texel0.value, rootZ: ROOT_Z, maxZ: IMG_MAX_Z,
+      horizon: horizonM(Math.max(eye[1], 1)) + horizonM(4500 * this.exag),
+      ahead: 16, // the whole chain down to what the view wants, coarse first
+    });
+    const ahead = LEAD_S * Math.hypot(velocity[0], velocity[1]);
+    if (ahead > 300) {
+      // Where the eye will be: wanted after what's needed now. (Not culled
+      // to the current view: you may be turning towards it.)
+      const lead: [number, number, number] = [eye[0] + velocity[0] * LEAD_S, eye[1], eye[2] + velocity[1] * LEAD_S];
+      const later = selectTiles({ box: (z, x, y) => this.box(z, x, y), visible: () => true, ready: (z, x, y) => this.ready(z, x, y) }, {
+        eye: lead, k: this.k, texel0: this.texel0.value, rootZ: ROOT_Z, maxZ: IMG_MAX_Z,
+        horizon: Math.min(horizonM(Math.max(eye[1], 1)), 20_000), ahead: 16,
+      });
+      const have = new Set(sel.want.map((w) => keyOf(w.z, w.x, w.y)));
+      for (const w of later.want) if (!have.has(keyOf(w.z, w.x, w.y))) sel.want.push({ ...w, prio: w.prio - 150 });
+    }
+    this.pending = 0;
+    for (const w of sel.want) {
+      const t = this.get(w.z, w.x, w.y, true)!;
+      t.wantedAt = now;
+      t.prio = w.prio - (w.z > 16 ? 300 : 0); // NAIP last (see IMAGERY)
+      if (t.state === 'new') this.load(t);
+      if (t.state !== 'ready') this.pending++;
+    }
+    const scaleKey = `${this.far.scale.x.toFixed(6)},${this.far.scale.y.toFixed(6)}`;
+    const next: Tile[] = [];
+    for (const [z, x, y, mask] of sel.draw) {
+      const t = this.get(z, x, y)!;
+      t.mask = mask;
+      // Replacing an ancestor drawn last frame: start in the parent's shape.
+      if (t.drawnFrame !== this.frame - 1) {
+        let replaced = false;
+        for (let a = this.parentOf(t); a; a = this.parentOf(a)) if (a.drawnFrame === this.frame - 1) { replaced = true; break; }
+        t.appearAt = replaced ? now : -1e9;
+        if (replaced) stats.note('qt-split');
+      }
+      t.drawnFrame = this.frame;
+      t.wantedAt = now;
+      t.appear = 1 - Math.min(1, (now - t.appearAt) / (APPEAR_S * 1000));
+      t.appear = t.appear * t.appear * (3 - 2 * t.appear);
+      this.place(t, scaleKey);
+      next.push(t);
+    }
+    for (const t of this.drawn) if (t.drawnFrame !== this.frame && t.mesh) { t.mesh.visible = false; t.hMesh!.visible = false; }
+    this.drawn = next;
+    this.evict();
+    // The ground map redraws when the drawn set, a blend or the eye (morphs) moves.
+    const q = Math.max(4, eye[1] * 0.02);
+    this.sig = next.map((t) => t.key + (t.mask !== 15 ? '/' + t.mask : '') + (t.appear > 0 ? ':' + Math.round(t.appear * 10) : '')).join(',') + `|${Math.round(eye[0] / q)},${Math.round(eye[1] / q)},${Math.round(eye[2] / q)}|${this.level.toFixed(2)}|${this.rise}`;
+  }
+
+  /** Changes whenever what's drawn changes (for the ground map). */
+  signature() { return this.sig; }
+
+  private place(t: Tile, scaleKey: string) {
+    if (!t.mesh) this.makeMesh(t);
+    if (t.built !== scaleKey) this.build(t, scaleKey);
+    const lonC = lonOfX(t.x + 0.5, t.z), latC = latOfY(t.y + 0.5, t.z);
+    const [cx, cz] = this.far.toLocal(lonC, latC);
+    t.mesh!.position.set(cx, 0, cz);
+    t.hMesh!.position.set(cx, 0, cz);
+    const u = t.mat!.uniforms;
+    (u.uCentre.value as THREE.Vector3).set(cx, 0, cz);
+    const es = this.elevOf(t)!;
+    u.uElevT.value = es.elevTex;
+    rectIn(t, es, u.uElevR.value as THREE.Vector3);
+    // east: the frame's linear degrees; south: Mercator rows shrink with cos(lat)
+    (u.uCell.value as THREE.Vector2).set(this.texel0.value / 2 ** es.z, (360 / 2 ** es.z / TILE_PX) * Math.cos((latC * Math.PI) / 180) * this.far.scale.y);
+    const p = this.parentOf(t);
+    const pe = p && this.elevOf(p);
+    u.uHasPar.value = pe ? 1 : 0;
+    if (pe) { u.uParT.value = pe.elevTex; rectIn(t, pe, u.uParR.value as THREE.Vector3); }
+    const is = this.imgOf(t);
+    u.uHasImg.value = is ? 1 : 0;
+    if (is) { u.uImgT.value = is.img; rectIn(t, is, u.uImgR.value as THREE.Vector3); }
+    const pi = p && this.imgOf(p);
+    u.uHasPImg.value = pi && pi !== is ? 1 : 0;
+    if (pi) { u.uPImgT.value = pi.img; rectIn(t, pi, u.uPImgR.value as THREE.Vector3); }
+    u.uAppear.value = pe ? t.appear : 0;
+    u.uMask.value = t.mask;
+    u.uSkirt.value = Math.max(2, (this.texel0.value / 2 ** t.z * TILE_PX * 2) / this.n) * this.exag;
+    t.mesh!.visible = true;
+    t.hMesh!.visible = true;
+  }
+
+  private makeMesh(t: Tile) {
+    const uniforms: Record<string, THREE.IUniform> = {
+      ...this.shared,
+      uLodK: this.lodK,
+      uTexel0: this.texel0,
+      uCentre: { value: new THREE.Vector3() },
+      uZ: { value: t.z },
+      uSkirt: { value: 10 },
+      uElevT: { value: this.blankTex }, uElevR: { value: new THREE.Vector3(0, 0, 1) },
+      uParT: { value: this.blankTex }, uParR: { value: new THREE.Vector3(0, 0, 1) }, uHasPar: { value: 0 },
+      uImgT: { value: null }, uImgR: { value: new THREE.Vector3(0, 0, 1) }, uHasImg: { value: 0 },
+      uPImgT: { value: null }, uPImgR: { value: new THREE.Vector3(0, 0, 1) }, uHasPImg: { value: 0 },
+      uAppear: { value: 0 },
+      uMask: { value: 15 },
+      uCell: { value: new THREE.Vector2(10, 10) },
+    };
+    const mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: tileVS(false), fragmentShader: FS, uniforms });
+    // A hair behind the coast simulation's water where the two overlap.
+    mat.polygonOffset = true;
+    mat.polygonOffsetFactor = 1;
+    mat.polygonOffsetUnits = 4;
+    const hMat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: tileVS(true), fragmentShader: HEIGHT_FS, uniforms, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('aUV', this.attrs.uv);
+    g.setAttribute('aEnds', this.attrs.ends);
+    g.setAttribute('aSkirt', this.attrs.skirt);
+    g.setIndex(this.attrs.index);
+    t.mesh = new THREE.Mesh(g, mat);
+    t.hMesh = new THREE.Mesh(g, hMat);
+    t.mesh.frustumCulled = t.hMesh.frustumCulled = false; // culled per tile in update()
+    t.hMesh.renderOrder = t.z; // (tiles don't overlap; finer last anyway)
+    t.mat = mat;
+    t.hMat = hMat;
+    this.group.add(t.mesh);
+    this.heightGroup.add(t.hMesh);
+  }
+
+  /** Vertex positions in the local frame, relative to the tile centre, in double precision. */
+  private build(t: Tile, scaleKey: string) {
+    const g = t.mesh!.geometry, { uv, ends, count } = this.grid;
+    const sx = this.far.scale.x, sy = this.far.scale.y;
+    const lonC = lonOfX(t.x + 0.5, t.z), latC = latOfY(t.y + 0.5, t.z);
+    const px = (u: number) => (lonOfX(t.x + u, t.z) - lonC) * sx;
+    const pz = (v: number) => (latC - latOfY(t.y + v, t.z)) * sy;
+    const reuse = (name: string, size: number) => {
+      const a = g.getAttribute(name) as THREE.BufferAttribute | undefined;
+      if (a) { a.needsUpdate = true; return a.array as Float32Array; }
+      const arr = new Float32Array(count * size);
+      g.setAttribute(name, new THREE.BufferAttribute(arr, size));
+      return arr;
+    };
+    const pos = reuse('aPos', 2), par = reuse('aPar', 2);
+    for (let k = 0; k < count; k++) {
+      const u = uv[k * 2], v = uv[k * 2 + 1];
+      pos[k * 2] = px(u); pos[k * 2 + 1] = pz(v);
+      par[k * 2] = (px(ends[k * 4]) + px(ends[k * 4 + 2])) / 2;
+      par[k * 2 + 1] = (pz(ends[k * 4 + 1]) + pz(ends[k * 4 + 3])) / 2;
+    }
+    t.built = scaleKey;
+  }
+
+  private load(t: Tile) {
+    t.state = 'loading';
+    const prio = () => {
+      if (this.disposed || performance.now() - t.wantedAt > 1500) return null;
+      return t.prio;
+    };
+    const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, () => bitmap(url));
+    const tp = t.z <= ELEV_MAX_Z ? q('t', TERRAIN(t.z, t.x, t.y)) : Promise.resolve(null);
+    const ip = t.z <= IMG_MAX_Z ? q('i', IMAGERY(t.z, t.x, t.y)) : Promise.resolve(null);
+    void Promise.allSettled([tp, ip]).then(([a, b]) => {
+      const eb = a.status === 'fulfilled' ? a.value : null, ib = b.status === 'fulfilled' ? b.value : null;
+      const cancelled = (a.status === 'rejected' && a.reason instanceof Cancelled) || (b.status === 'rejected' && b.reason instanceof Cancelled);
+      if (this.disposed || this.tiles.get(t.key) !== t || cancelled) {
+        eb?.close(); ib?.close();
+        if (this.tiles.get(t.key) === t) t.state = 'new'; // wanted again later: fetch again
+        return;
+      }
+      if (eb) {
+        this.sctx.clearRect(0, 0, TILE_PX, TILE_PX);
+        this.sctx.drawImage(eb, 0, 0);
+        const d = this.sctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
+        const e = new Float32Array(TILE_PX * TILE_PX);
+        let lo = Infinity, hi = -Infinity;
+        for (let i = 0; i < e.length; i++) {
+          const h = d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768;
+          e[i] = h;
+          if (h < lo) lo = h;
+          if (h > hi) hi = h;
+        }
+        eb.close();
+        t.elev = e;
+        t.minE = lo; t.maxE = hi;
+        const tex = new THREE.DataTexture(e, TILE_PX, TILE_PX, THREE.RedFormat, THREE.FloatType);
+        tex.minFilter = tex.magFilter = THREE.NearestFilter;
+        tex.needsUpdate = true;
+        t.elevTex = tex;
+      }
+      if (ib) {
+        const tex = new THREE.Texture(ib);
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.flipY = false; // row 0 is the north edge, as the height texture
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.anisotropy = 4;
+        tex.needsUpdate = true;
+        t.img = tex;
+      }
+      t.state = 'ready';
+      t.elevSrc = t.imgSrc = null;
+      stats.note('qt-tile');
+    });
+  }
+
+  /** Over the cap: drop the tiles drawn or wanted longest ago, never one
+   *  that's drawn or whose data a drawn tile uses. */
+  private evict() {
+    if (this.tiles.size <= this.cap) return;
+    const keep = new Set<Tile>();
+    for (const t of this.drawn) {
+      keep.add(t);
+      for (let a = this.parentOf(t); a; a = this.parentOf(a)) keep.add(a); // morph and data sources
+    }
+    const old = [...this.tiles.values()].filter((t) => !keep.has(t) && t.state !== 'loading').sort((a, b) => a.wantedAt - b.wantedAt);
+    for (const t of old.slice(0, Math.min(16, this.tiles.size - this.cap))) this.drop(t);
+  }
+
+  private drop(t: Tile) {
+    this.tiles.delete(t.key);
+    t.elevTex?.dispose();
+    t.img?.dispose();
+    (t.img?.image as ImageBitmap | undefined)?.close?.();
+    t.elev = null; t.img = null; t.elevTex = null;
+    if (t.mesh) {
+      this.group.remove(t.mesh);
+      this.heightGroup.remove(t.hMesh!);
+      // The uv, ends, skirt and index buffers are shared by every tile: take
+      // them off first so disposing frees only this tile's own.
+      const g = t.mesh.geometry;
+      for (const k of ['aUV', 'aEnds', 'aSkirt']) g.deleteAttribute(k);
+      g.setIndex(null);
+      g.dispose();
+      t.mat!.dispose();
+      t.hMat!.dispose();
+    }
+  }
+
+  /** Ground height (m) as drawn — the tile's own triangles, morph included —
+   *  at a lon/lat, and the zoom of the tile drawing it; null where nothing is. */
+  ground(lon: number, lat: number): { h: number; z: number } | null {
+    let t: Tile | undefined;
+    for (let z = IMG_MAX_Z; z >= ROOT_Z && !t; z--) {
+      const fx = xOfLon(lon, z), fy = yOfLat(lat, z);
+      const c = this.get(z, Math.floor(fx), Math.floor(fy));
+      if (!c || c.drawnFrame !== this.frame || c.state !== 'ready') continue;
+      const q = (fx - Math.floor(fx) >= 0.5 ? 1 : 0) + (fy - Math.floor(fy) >= 0.5 ? 2 : 0);
+      if (c.mask & (1 << q)) t = c;
+    }
+    if (!t) return null;
+    const es = this.elevOf(t);
+    if (!es) return null;
+    const n = this.n, r = rectIn(t, es), sea = SEA + this.rise;
+    const own = (src: Tile, rr: THREE.Vector3, u: number, v: number) => { const h = bilinear(src.elev!, rr.x + u * rr.z, rr.y + v * rr.z); return h > sea ? h : this.level; };
+    const p = this.parentOf(t), pe = p && this.elevOf(p), pr = pe ? rectIn(t, pe) : null;
+    const appear = pe ? t.appear : 0;
+    const vert = (i: number, j: number) => {
+      const u = i / n, v = j / n;
+      const h = own(es, r, u, v);
+      if (!pe || !pr) return h;
+      const vlat = latOfY(t.y + v, t.z);
+      const [x, zz] = this.far.toLocal(lonOfX(t.x + u, t.z), vlat);
+      const d = Math.hypot(x - this.eye[0], h * this.exag - this.eye[1], zz - this.eye[2]);
+      const R = (2 * this.texel0.value / 2 ** t.z) * this.k;
+      const m = Math.max(Math.min(1, Math.max(0, (d - MORPH0 * R) / ((MORPH1 - MORPH0) * R))), appear);
+      if (m <= 0) return h;
+      const oi = i % 2 === 1, oj = j % 2 === 1;
+      let a: [number, number] = [i, j], b: [number, number] = [i, j];
+      if (oi && !oj) { a = [i - 1, j]; b = [i + 1, j]; } else if (!oi && oj) { a = [i, j - 1]; b = [i, j + 1]; } else if (oi && oj) { a = [i + 1, j - 1]; b = [i - 1, j + 1]; }
+      const tgt = (own(pe, pr, a[0] / n, a[1] / n) + own(pe, pr, b[0] / n, b[1] / n)) / 2;
+      return h + (tgt - h) * m;
+    };
+    const u = xOfLon(lon, t.z) - t.x, v = yOfLat(lat, t.z) - t.y;
+    return { h: gridMeshHeight(u, v, n + 1, n + 1, vert), z: t.z };
+  }
+
+  setVisible(on: boolean) {
+    this.group.visible = on;
+    this.heightGroup.visible = on;
+  }
+
+  dispose() {
+    this.disposed = true;
+    for (const t of [...this.tiles.values()]) this.drop(t);
+    this.blankTex.dispose();
+  }
+}
