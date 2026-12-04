@@ -99,10 +99,15 @@ on, that grid is only the simulation's:
 - **It fetches nothing of its own** but the one coarse sketch that frames the
   first view: no `/api/scene/terrain` or imagery tiles. The tiles it needs are
   queued after what the view needs and kept while the window covers them.
-- **Refining.** Until its z14 tiles are in, the grid is filled from the
-  nearest coarser tile, then the coarse sketch. A couple of window tiles are
-  re-sampled per second as better heights arrive (about 10 ms each), and the
-  simulation re-floods as it does when a server tile lands.
+- **Once per window tile.** Each sample re-floods the simulation and starts
+  a new wave bake, so a window tile is sampled once its z14 tiles are all in
+  (20–50 ms on the test machine), not as they trickle in. Until then the
+  coarse sketch stands. A tile still short after 20 s takes what's there and
+  samples again when it completes. On the Santa Cruz load this cut terrain
+  hand-offs to the simulation from 44 to 13 (the server window: 2, one per
+  batch of tiles).
+- **Not while high up.** Above the streaming height the window stays put and
+  its tiles aren't held.
 
 ## Measured so far
 
@@ -136,10 +141,13 @@ dev server on a machine with a GPU.
 
 ## Not done yet
 
-- **A smaller, lazier simulation.** The grid is still the window's size and
-  shape, and it runs wherever the camera is, inland and high up too. It
-  could shrink to a few km around the camera when it's low over water, which
-  would also make it cheaper.
+- **A smaller simulation: probably not.** Measured, its cost on the tiles
+  was the re-sampling churn above, not its size. Floods follow the tide
+  (one per 4 mm of level) at the same rate in both modes, and wave bakes
+  already wait until the camera is low and the window complete. Shrinking it
+  would cut the refraction's offshore reach (a 15 s swell feels the bottom
+  many km out), and the camera would cross tiles, each a re-flood and
+  re-bake, more often.
 - **Retire the old stack** (`world.ts` window terrain, `clipmap.ts`,
   `farField.ts` rings, `closeup.ts`, the ring map). Do this once the real-GPU
   bench agrees and step 6 has moved the coast simulation off the window.

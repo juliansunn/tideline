@@ -209,10 +209,16 @@ function attachWorld(engine: Engine, world: World, on: {
     const q = scene.quadTerrain;
     if (q === heightsFrom) return;
     heightsFrom = q;
-    world.setSource(q && { version: () => q.heightVersion, want: (b) => q.setSimArea(b), sample: (b, w, h) => q.sampleHeights(b, w, h) });
+    world.setSource(q && { ready: (b) => q.simReady(b), want: (b) => q.setSimArea(b), sample: (b, w, h) => q.sampleHeights(b, w, h) });
   };
   linkHeights();
-  offs.push(engine.every(1000, () => { linkHeights(); world.schedule(); }));
+  offs.push(engine.every(1000, () => {
+    linkHeights();
+    // High up, the window stays put and the simulation isn't shown: don't
+    // hold its tiles. Coming back down, it asks for them again.
+    if (heightsFrom && scene.camera.distance > Scene.STREAM_MAX) { scene.quadTerrain?.setSimArea([]); return; }
+    world.schedule();
+  }));
   offs.push(engine.every(250, () => {
     // High up the window stays put (the horizon rings carry the view); once
     // back down it jumps to wherever the camera is now, however far.

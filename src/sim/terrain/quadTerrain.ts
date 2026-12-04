@@ -383,8 +383,6 @@ export class QuadTerrain {
   drawnLevels() { const m: Record<number, number> = {}; for (const t of this.drawn) m[t.z] = (m[t.z] ?? 0) + 1; return m; }
   /** Wanted tiles not in yet. */
   pending = 0;
-  /** Bumped whenever heights at the simulation's level or coarser arrive. */
-  heightVersion = 0;
   private simArea: Array<[number, number, number, number]> = [];
 
   private get(z: number, x: number, y: number, make = false): Tile | undefined {
@@ -513,6 +511,17 @@ export class QuadTerrain {
   /** Where the coast simulation runs (lon/lat boxes, w s e n): its tiles at
    *  the simulation's level are fetched and kept while it's set. */
   setSimArea(boxes: Array<[number, number, number, number]>) { this.simArea = boxes; }
+
+  /** Whether every simulation-level tile over a lon/lat box has its heights in. */
+  simReady([w, s, e, n]: [number, number, number, number]) {
+    const x0 = Math.floor(xOfLon(w, SIM_Z)), x1 = Math.floor(xOfLon(e, SIM_Z) - 1e-9);
+    const y0 = Math.floor(yOfLat(n, SIM_Z)), y1 = Math.floor(yOfLat(s, SIM_Z) - 1e-9);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const t = this.get(SIM_Z, x, y);
+      if (!t || t.state !== 'ready' || !t.elev) return false;
+    }
+    return true;
+  }
 
   /**
    * Heights (m, NAVD88) at the centres of a cols × rows grid over a lon/lat
@@ -693,7 +702,6 @@ export class QuadTerrain {
       }
       if (eb) this.setElev(t, eb);
       if (noaa) this.setElev(t, eb ? fillNaN(noaa, eb) : this.fillFromAbove(t, noaa));
-      if ((eb || noaa) && t.z <= SIM_Z) this.heightVersion++;
       if (mask) {
         const tex = new THREE.Texture(mask.image);
         tex.colorSpace = THREE.NoColorSpace;

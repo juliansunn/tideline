@@ -11,13 +11,15 @@ import { budget } from './budget';
 export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
 const COARSE = { w: 360, h: 240 }; // the 3×3 block at 1/8 resolution
 const MAX_TILES = budget.worldTiles;
+/** With a height source: how long a window tile waits for all its heights before it takes what's in. */
+const SAMPLE_WAIT_MS = 20_000;
 
 /** Heights for the window from somewhere other than /api/scene/terrain: the
  *  quadtree terrain's tiles (see Scene.quadTerrain). Then the window is only
  *  the coast simulation's grid: it fetches no terrain or imagery of its own. */
 export interface HeightSource {
-  /** Changes when heights that sample() reads arrive. */
-  version(): number;
+  /** Whether a box's full-detail heights are all in (sampling it now gives the final heights). */
+  ready(box: [number, number, number, number]): boolean;
   /** The lon/lat boxes (w s e n) the window will sample: fetch and keep them. */
   want(boxes: Array<[number, number, number, number]>): void;
   /** NAVD88 heights at cell centres of a cols × rows grid, row 0 north; NaN
@@ -52,7 +54,9 @@ export class World {
   private failed = new Set<string>();
   private src: HeightSource | null = null;
   /** With a height source: each tile's samples (window resolution), and the source version they're from. */
-  private sampled = new Map<Key, { e: Float32Array; complete: boolean; ver: number }>();
+  private sampled = new Map<Key, { e: Float32Array; complete: boolean }>();
+  /** With a height source: when each window tile was first wanted (ms). */
+  private wantedSince = new Map<Key, number>();
   private queue: string[] = [];
   private inflight = new Set<string>();
   private disposed = false;
@@ -123,6 +127,7 @@ export class World {
     this.src = src;
     this.queue = []; // the server's tiles: not wanted while a source is set
     this.sampled.clear();
+    this.wantedSince.clear();
     this.rebuild();
     this.onChange({ elev: true, image: !src });
     this.schedule();
@@ -236,22 +241,28 @@ export class World {
     return [i * dLon, j * dLat, (i + 1) * dLon, (j + 1) * dLat];
   }
 
-  /** With a height source: (re)sample the window's tiles whose heights
-   *  aren't final, centre first, a couple per call (each is ~10 ms). */
+  /** With a height source: sample a window tile once its full-detail
+   *  heights are all in, not while they trickle in. Every sample re-floods
+   *  and re-bakes the simulation, so until then the coarse sketch stands.
+   *  A tile that's still short after a while is sampled from what there
+   *  is, and again when it completes. */
   private sampleWindow() {
     const src = this.src!;
     const slots: Array<[number, number]> = [];
     for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) slots.push([this.ci + di, this.cj + dj]);
     slots.sort((a, b) => Math.hypot(a[0] - this.ci, a[1] - this.cj) - Math.hypot(b[0] - this.ci, b[1] - this.cj));
     src.want(slots.map(([i, j]) => this.box(i, j)));
-    const ver = src.version();
+    const now = performance.now();
     let done = 0;
     for (const [i, j] of slots) {
-      if (done >= 2) break;
+      if (done >= 2) break; // each is tens of ms
       const k = key(i, j), had = this.sampled.get(k);
-      if (had && (had.complete || had.ver === ver)) continue;
+      if (had?.complete) continue;
+      if (!this.wantedSince.has(k)) this.wantedSince.set(k, now);
+      const ready = src.ready(this.box(i, j));
+      if (!ready && (had || now - this.wantedSince.get(k)! < SAMPLE_WAIT_MS)) continue;
       const r = src.sample(this.box(i, j), this.tw, this.th);
-      this.sampled.set(k, { ...r, ver });
+      this.sampled.set(k, r);
       this.trim(this.sampled);
       this.place(i, j, true, false);
       done++;
