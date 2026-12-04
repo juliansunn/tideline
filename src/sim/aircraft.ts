@@ -135,6 +135,7 @@ export class Aircraft {
     this.mesh.matrixAutoUpdate = false;
     this.mesh.visible = false;
     scene.layers.add(this.mesh);
+    scene.warm(this.mesh);
   }
 
   get active() {
@@ -159,6 +160,9 @@ export class Aircraft {
     this.camPitch = 0.2;
     this.prevDistance = cam.distance;
     cam.distance = 38;
+    // Swoop from the explore view into the chase view instead of cutting to it.
+    s.rig.cancelMove();
+    s.rig.easeFromHere(1600);
     s.flying = true;
     this.mesh.visible = true;
     const opts = { signal: this.abort.signal };
@@ -179,6 +183,8 @@ export class Aircraft {
     const cam = s.camera;
     cam.distance = Math.max(2500, Math.min(this.prevDistance || 4000, 8000));
     cam.pitch = 0.6;
+    // Pull back out to the explore view from where the chase camera was.
+    s.rig.easeFromHere(1400);
   }
 
   private down = (e: KeyboardEvent) => {

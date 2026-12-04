@@ -1,8 +1,9 @@
 # Tideline architecture and UX review (2026-12-04)
 
-> **Progress:** steps 1 (cleanup) and 2 (home decoupled from tides) are done.
-> The world opens anywhere in the US, inland included, without a tide station.
-> Steps 3–6 are open.
+> **Progress:** steps 1 (cleanup), 2 (home decoupled from tides) and 4
+> (camera rig + frame-loop scheduler) are done. The world opens anywhere in
+> the US without a tide station; one frame loop drives the camera, fly-to,
+> keyboard travel, the aircraft and periodic jobs. Steps 3, 5 and 6 are open.
 
 The goal, as stated: **explore a 3D simulated United States, change its
 settings, and fly through it**, with detail that sharpens smoothly as you get

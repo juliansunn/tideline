@@ -18,6 +18,7 @@ import type { Focus } from './focus';
 import { FarField } from './farField';
 import { gridMeshHeight } from './meshHeight';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
+import { CameraRig } from './camera';
 
 export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
@@ -611,6 +612,16 @@ export class Scene {
     return Promise.race([done, new Promise<void>((r) => setTimeout(r, maxMs))]);
   }
 
+  /** Compile a hidden object's shaders now (compile skips what isn't visible),
+   *  so showing it later, e.g. the plane on take-off, doesn't stall a frame. */
+  warm(object: THREE.Object3D) {
+    const was = object.visible;
+    object.visible = true;
+    // The traversal (which reads visibility) runs synchronously inside the call.
+    void this.renderer.compileAsync(object, this.view, this.scene).catch(() => undefined);
+    object.visible = was;
+  }
+
   /** Explore mode: no cut-away walls; the world's edge dissolves into haze. */
   setExplore(on: boolean) {
     this.explore = on;
@@ -820,8 +831,20 @@ export class Scene {
     return [((lon - w) / (e - w)) * extent[0], ((n - lat) / (n - s)) * extent[1]];
   }
 
+  /** The camera as drawn this frame (see camera.ts); the logical camera until the rig has run. */
+  pose: OrbitCamera | null = null;
+  readonly rig = new CameraRig(this);
+  private get drawn(): OrbitCamera {
+    return this.pose ?? this.camera;
+  }
+
+  /** The drawn eye position (local metres). */
   eye(): [number, number, number] {
-    const c = this.camera;
+    return Scene.eyeOf(this.drawn);
+  }
+
+  /** The eye of any orbit camera (e.g. the logical one, before the rig). */
+  static eyeOf(c: OrbitCamera): [number, number, number] {
     const cp = Math.cos(c.pitch);
     return [
       c.target[0] + c.distance * cp * Math.sin(c.yaw),
@@ -839,7 +862,7 @@ export class Scene {
     const h = (this.cssH = this.canvas.clientHeight);
     const size = this.renderer.getSize(new THREE.Vector2());
     if (size.x !== w || size.y !== h) this.renderer.setSize(w, h, false);
-    const d = this.camera.distance;
+    const d = this.drawn.distance;
     const v = this.view;
     v.aspect = w / Math.max(1, h);
     v.near = Math.max(0.5, d / 800);
@@ -847,7 +870,7 @@ export class Scene {
     v.updateProjectionMatrix();
     const eye = this.eye();
     v.position.set(...eye);
-    v.lookAt(...this.camera.target);
+    v.lookAt(...this.drawn.target);
     v.updateMatrixWorld();
     return eye;
   }
@@ -898,7 +921,7 @@ export class Scene {
     this.frustumM.multiplyMatrices(this.view.projectionMatrix, this.view.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.frustumM);
     {
-      const fx = this.camera.target[0] - eye[0], fz = this.camera.target[2] - eye[2], fl = Math.hypot(fx, fz) || 1;
+      const fx = this.drawn.target[0] - eye[0], fz = this.drawn.target[2] - eye[2], fl = Math.hypot(fx, fz) || 1;
       this.forwardXZ = [fx / fl, fz / fl];
       const t = this.camera.target, nowS = performance.now() / 1000, dts = this.lastRender ? Math.min(0.1, nowS - this.lastRender) : 0;
       if (this.lastTarget && dts > 0) {

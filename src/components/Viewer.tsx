@@ -143,65 +143,70 @@ type Session = {
 };
 
 /** Keeps the tile window centred on the camera, streams tiles into the
- *  engine and wires up the world's layers. */
-function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void, onPlace: (name: string) => void, layerOn: Record<LayerKey, boolean>): Session {
-  let cancelFlight: (() => void) | null = null;
-  const flyCam = (lat: number, lon: number, kind: string) => {
-    cancelFlight?.();
-    cancelFlight = flyTo(engine.scene, lon, lat, FRAME_M[kind] ?? 3500);
-  };
-  const labels = new Labels(engine.scene, engine.scene.canvas.parentElement ?? document.body, (l) => { onPlace(l.name); flyCam(l.lat, l.lon, l.kind); });
-  const clouds = new Clouds(engine.scene);
-  const currents = new Currents(engine.scene);
-  const detail = new Detail(engine.scene, tilesUrl());
-  const closeup = new CloseUp(engine.scene, Math.min(window.innerWidth, window.innerHeight) < 700);
+ *  engine and wires up the world's layers. Everything periodic runs from the
+ *  engine's frame loop (Engine.every / addFrameHook), not from timers. */
+function attachWorld(engine: Engine, world: World, on: {
+  tiles: (s: string) => void;
+  place: (name: string) => void;
+  /** Where the camera looks now, every couple of seconds. */
+  moved: (lat: number, lon: number) => void;
+}, layerOn: Record<LayerKey, boolean>): Session {
+  const scene = engine.scene, rig = scene.rig;
+  const flyCam = (lat: number, lon: number, kind: string) => rig.start(flyTo(scene, lon, lat, FRAME_M[kind] ?? 3500));
+  const labels = new Labels(scene, scene.canvas.parentElement ?? document.body, (l) => { on.place(l.name); flyCam(l.lat, l.lon, l.kind); });
+  const clouds = new Clouds(scene);
+  const currents = new Currents(scene);
+  const detail = new Detail(scene, tilesUrl());
+  const closeup = new CloseUp(scene, Math.min(window.innerWidth, window.innerHeight) < 700);
   const layers: Session['layers'] = { labels, clouds, currents, detail };
-  const plane = new Aircraft(engine.scene);
-  engine.onFrame = (dt) => plane.update(dt);
+  const plane = new Aircraft(scene);
+  const offs: Array<() => void> = [];
+  offs.push(engine.addFrameHook((dt) => plane.update(dt)));
   for (const k of Object.keys(layerOn) as LayerKey[]) layers[k].enabled = layerOn[k];
-  engine.scene.onRender = () => {
+  scene.onRender = () => {
     labels.place();
     clouds.update();
     currents.update();
     detail.update();
     closeup.update();
   };
-  // Grabbing the view stops a flight.
-  const stopFlight = () => { cancelFlight?.(); cancelFlight = null; };
-  engine.scene.canvas.addEventListener('pointerdown', stopFlight);
-  engine.scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
+  // Grabbing the view stops a fly-to.
+  const stopFlight = () => rig.cancelMove();
+  scene.canvas.addEventListener('pointerdown', stopFlight);
+  scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
   if (process.env.NODE_ENV !== 'production') Object.assign(window, { __world: world, __closeup: closeup });
+
+  // Tile arrivals: gathered, then handed to the engine at most every 350 ms.
   let pending = { elev: false, image: false };
-  let timer = 0;
   const flush = () => {
-    timer = 0;
+    if (!pending.elev && !pending.image) return;
     if (pending.elev) engine.terrainChanged();
     if (pending.image) engine.imageryChanged();
     pending = { elev: false, image: false };
-    engine.scene.setTileReady(world.tileReady());
-    onTiles(`${world.loadedCount()}/9 tiles`);
+    scene.setTileReady(world.tileReady());
+    on.tiles(`${world.loadedCount()}/9 tiles`);
   };
-  engine.scene.setTileReady(world.tileReady(), true);
+  scene.setTileReady(world.tileReady(), true);
   world.onChange = (w) => {
     pending.elev ||= w.elev;
     pending.image ||= w.image;
-    if (!timer) timer = window.setTimeout(flush, 350);
   };
+  offs.push(engine.every(350, flush));
   // Window tiles: fetch the way the camera looks and moves first (re-sorted each second).
   world.bias = (di, dj) => {
-    const s = engine.scene, f = s.forwardXZ, v = s.velocity, sp = Math.hypot(v[0], v[1]);
+    const f = scene.forwardXZ, v = scene.velocity, sp = Math.hypot(v[0], v[1]);
     const len = Math.hypot(di, dj), x = di / len, z = -dj / len; // north is -z
     const look = (x * f[0] + z * f[1] + 1) / 2;
     const move = sp > 20 ? (x * v[0] + z * v[1]) / sp : 0;
     return Math.max(0, Math.min(1, 0.6 * look + 0.4 * Math.max(0, move)));
   };
-  const resort = window.setInterval(() => world.schedule(), 1000);
-  const check = window.setInterval(() => {
+  offs.push(engine.every(1000, () => world.schedule()));
+  offs.push(engine.every(250, () => {
     // High up the window stays put (the horizon rings carry the view); once
     // back down it jumps to wherever the camera is now, however far.
-    if (engine.scene.camera.distance > Scene.STREAM_MAX) return;
-    const t = engine.scene.camera.target;
-    const ext = engine.scene.extent;
+    if (scene.camera.distance > Scene.STREAM_MAX) return;
+    const t = scene.camera.target;
+    const ext = scene.extent;
     const fx = t[0] / ext[0], fz = t[2] / ext[1];
     const m = 0.08; // hysteresis: go a little past the tile edge before shifting
     const tiles = (f: number) => (f < 1 / 3 - m || f > 2 / 3 + m ? Math.floor(f * 3) - 1 : 0);
@@ -209,22 +214,22 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     const dj = -tiles(fz);
     if (!world.shift(di, dj)) return;
     engine.shiftWorld(di, dj, world.tileM, world.bbox());
-    engine.scene.setTileReady(world.tileReady(), true, [di, dj]);
+    scene.setTileReady(world.tileReady(), true, [di, dj]);
     engine.terrainChanged();
     engine.imageryChanged();
-    onTiles(`${world.loadedCount()}/9 tiles`);
-  }, 250);
+    on.tiles(`${world.loadedCount()}/9 tiles`);
+  }));
   // Tide and forecast follow the camera: re-blend stations every few hundred
   // metres, refetch the wave/weather forecast every ~8 km.
   const geo = () => {
-    const t = engine.scene.camera.target, ext = engine.scene.extent, [w, s, e, n] = world.bbox();
+    const t = scene.camera.target, ext = scene.extent, [w, s, e, n] = world.bbox();
     return { lat: n - (t[2] / ext[1]) * (n - s), lon: w + (t[0] / ext[0]) * (e - w) };
   };
   let lastTide = geo(), lastFc = geo();
   const kmBetween = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) =>
     Math.hypot((a.lat - b.lat) * 111.3, (a.lon - b.lon) * 111.3 * Math.cos((a.lat * Math.PI) / 180));
-  const follow = window.setInterval(async () => {
-    if (engine.scene.camera.distance > Scene.STREAM_MAX) return; // not while flying high
+  offs.push(engine.every(500, async () => {
+    if (scene.camera.distance > Scene.STREAM_MAX) return; // not while flying high
     const p = geo();
     if (kmBetween(p, lastTide) > 0.3) {
       lastTide = p;
@@ -243,52 +248,53 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
         })
         .catch(() => {});
     }
-  }, 500);
-  // WASD / arrow-free travel: glide the camera target along the view.
+  }));
+  offs.push(engine.every(2000, () => {
+    const far = scene.farField;
+    if (!far) return;
+    const [lon, lat] = far.lonLat(scene.camera.target[0], scene.camera.target[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lon)) on.moved(lat, lon);
+  }));
+  // W A S D: glide the camera target along the view (in the frame loop).
   const keys = new Set<string>();
-  let raf = 0, prev = 0;
-  const step = (now: number) => {
-    const dt = Math.min(0.05, (now - prev) / 1000);
-    prev = now;
-    const cam = engine.scene.camera;
+  offs.push(engine.addFrameHook((dt) => {
+    if (!keys.size) return;
+    if (scene.flying) { keys.clear(); return; } // the aircraft has the keys
+    const cam = scene.camera;
     const f = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
     const r = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
-    if (f || r) {
-      const v = cam.distance * 0.45 * dt * (keys.has('ShiftLeft') ? 3 : 1);
-      cam.target[0] += (Math.cos(cam.yaw) * r - Math.sin(cam.yaw) * f) * v;
-      cam.target[2] += (-Math.sin(cam.yaw) * r - Math.cos(cam.yaw) * f) * v;
-    }
-    raf = keys.size ? requestAnimationFrame(step) : 0;
-  };
+    if (!f && !r) return;
+    const v = cam.distance * 0.45 * Math.min(0.05, dt) * (keys.has('ShiftLeft') ? 3 : 1);
+    cam.target[0] += (Math.cos(cam.yaw) * r - Math.sin(cam.yaw) * f) * v;
+    cam.target[2] += (-Math.sin(cam.yaw) * r - Math.cos(cam.yaw) * f) * v;
+  }));
   const down = (e: KeyboardEvent) => {
     if ((e.target as HTMLElement).closest('input, select, textarea')) return;
-    if (engine.scene.flying) return; // the aircraft has the keys
+    if (scene.flying) return;
     if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft'].includes(e.code)) return;
+    rig.cancelMove();
     keys.add(e.code);
-    if (!raf) { prev = performance.now(); raf = requestAnimationFrame(step); }
   };
   const up = (e: KeyboardEvent) => keys.delete(e.code);
+  const blur = () => keys.clear();
   window.addEventListener('keydown', down);
   window.addEventListener('keyup', up);
+  window.addEventListener('blur', blur);
   const detach = () => {
-    window.clearInterval(check);
-    window.clearInterval(follow);
-    window.clearTimeout(timer);
-    cancelAnimationFrame(raf);
+    for (const off of offs) off();
     window.removeEventListener('keydown', down);
     window.removeEventListener('keyup', up);
+    window.removeEventListener('blur', blur);
     stopFlight();
-    engine.scene.canvas.removeEventListener('pointerdown', stopFlight);
-    engine.scene.canvas.removeEventListener('wheel', stopFlight);
-    engine.scene.onRender = null;
-    engine.onFrame = null;
+    scene.canvas.removeEventListener('pointerdown', stopFlight);
+    scene.canvas.removeEventListener('wheel', stopFlight);
+    scene.onRender = null;
     plane.dispose();
     labels.dispose();
     clouds.dispose();
     currents.dispose();
     detail.dispose();
     closeup.dispose();
-    window.clearInterval(resort);
     world.dispose();
   };
   return { layers, plane, flyTo: flyCam, stopFlight, detach };
@@ -419,21 +425,14 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   // The address bar and the remembered spot follow where you look.
   const metaName = useRef<string | undefined>(undefined);
   metaName.current = meta?.name;
-  useEffect(() => {
-    let lastHref = '';
-    const id = window.setInterval(() => {
-      const s = engineRef.current?.scene, far = s?.farField;
-      if (!s || !far) return;
-      const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
-      const href = exploreHref(lat, lon, metaName.current);
-      if (href === lastHref) return;
-      lastHref = href;
-      window.history.replaceState(window.history.state, '', href);
-      document.cookie = lastSpotCookie(lat, lon, metaName.current);
-    }, 2000);
-    return () => window.clearInterval(id);
-  }, []);
+  const lastHref = useRef('');
+  const moved = (lat: number, lon: number) => {
+    const href = exploreHref(lat, lon, metaName.current);
+    if (href === lastHref.current) return;
+    lastHref.current = href;
+    window.history.replaceState(window.history.state, '', href);
+    document.cookie = lastSpotCookie(lat, lon, metaName.current);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -455,7 +454,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         imagery: data.world.canvas, explore: { waveFactor: data.waveFactor },
       }, onSnap);
       engineRef.current = engine;
-      sessionRef.current = attachWorld(engine, data.world, setTiles, (n) => setMeta((m) => (m ? { ...m, name: n } : m)), layerOnRef.current);
+      sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
       setTiles(`${data.world.loadedCount()}/9 tiles`);
       if (process.env.NODE_ENV !== 'production') Object.assign(window, { __tideline: engine, __tlStats: stats });
       // Everything below is optional and arrives after first paint.

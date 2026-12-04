@@ -15,6 +15,7 @@ import { moonPhase } from './astro';
 import { CLEAR, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import { Governor } from './governor';
+import { Jobs } from './jobs';
 import { stats } from './stats';
 import {
   bakeWaveField, combinedHs, downsample, peakPeriod, swellsAt, travelVector,
@@ -972,8 +973,20 @@ export class Engine {
     });
   }
 
-  /** Called each frame before the camera is settled (the aircraft flies here). */
-  onFrame: ((dt: number) => void) | null = null;
+  /** Per-frame work before the camera settles (the aircraft, keyboard travel). */
+  private hooks: Array<(dt: number) => void> = [];
+  /** Run fn every frame, before the camera settles. Returns a remover. */
+  addFrameHook(fn: (dt: number) => void) {
+    this.hooks.push(fn);
+    return () => { this.hooks = this.hooks.filter((h) => h !== fn); };
+  }
+
+  /** Periodic jobs, run from the frame loop instead of timers (see jobs.ts). */
+  private jobs = new Jobs();
+  /** Run fn about every ms milliseconds, from the frame loop. Returns a remover. */
+  every(ms: number, run: () => void) {
+    return this.jobs.every(ms, run);
+  }
   private camGround: number | null = null;
   private camFloor: number | null = null;
 
@@ -981,7 +994,9 @@ export class Engine {
    *  the target height follows the ground averaged over a patch that grows
    *  with the camera distance (from high up, bumps don't move the view), and
    *  eases there instead of snapping. The eye's floor rises quickly and
-   *  sinks slowly, so crossing a ridge doesn't make the view bob. */
+   *  sinks slowly, so crossing a ridge doesn't make the view bob. The floor
+   *  lifts the drawn pitch (CameraRig.lift), never the pitch you chose, so
+   *  the view settles back once the ground falls away. */
   private followGround(dt: number) {
     const scene = this.scene, cam = scene.camera, exag = scene.exag;
     const at = (x: number, z: number) => Math.max(scene.groundAt(x, z) ?? 0, this.level);
@@ -992,11 +1007,12 @@ export class Engine {
     this.camGround = ease(this.camGround, g * exag, 0.3);
     if (!scene.flying) cam.target[1] = this.camGround;
     // The eye: the highest ground near it, plus a margin.
-    const [ex, ey, ez] = scene.eye();
+    const [ex, ey, ez] = Scene.eyeOf(cam);
     const m = 80;
     const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + (scene.flying ? 4 : 60);
     this.camFloor = ease(this.camFloor, under, this.camFloor !== null && under > this.camFloor ? 0.12 : 0.8);
-    if (ey < this.camFloor) cam.pitch = Math.min(1.45, Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)));
+    const need = ey < this.camFloor ? Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)) : -Infinity;
+    scene.rig.lift = Math.max(0, need - cam.pitch);
   }
 
   private frame = (nowMs: number) => {
@@ -1033,8 +1049,11 @@ export class Engine {
     this.updateSky();
     this.requestLight(false);
     this.govern(nowMs);
-    this.onFrame?.(dt);
+    this.jobs.tick(nowMs);
+    for (const h of this.hooks) h(dt);
+    scene.rig.stepMove(nowMs);
     this.followGround(dt);
+    scene.rig.apply(nowMs);
 
     this.updateFlood();
     this.updateFocus(nowMs);
