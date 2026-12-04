@@ -245,7 +245,7 @@ function attachWorld(engine: Engine, world: World, onTiles: (s: string) => void,
     const dj = -tiles(fz);
     if (!world.shift(di, dj)) return;
     engine.shiftWorld(di, dj, world.tileM, world.bbox());
-    engine.scene.setTileReady(world.tileReady(), true);
+    engine.scene.setTileReady(world.tileReady(), true, [di, dj]);
     engine.terrainChanged();
     engine.imageryChanged();
     onTiles(`${world.loadedCount()}/9 tiles`);
@@ -490,6 +490,9 @@ export default function Viewer(props: Source) {
       if (cancelled || !sceneRef.current || !chartRef.current) return;
       // The engine reports 5×/s; re-render only when something shown changed.
       const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
+      // Let the loading screen paint before the engine's setup (one long task otherwise).
+      await new Promise((r) => setTimeout(r, 0));
+      if (cancelled || !sceneRef.current || !chartRef.current) return;
       const engine = new Engine(sceneRef.current, chartRef.current, { ...data, fineWaves }, onSnap);
       engineRef.current = engine;
       if (data.world) {

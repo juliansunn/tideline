@@ -436,7 +436,7 @@ export class FarField {
 
   /** Changes whenever what the rings draw changes (for the ground map). */
   signature() {
-    return this.rings.map((r) => (r.shown ? `${r.loadedKey}:${r.morph.toFixed(3)}` : '-')).join('|') + `|${this.origin.x},${this.origin.y}|${this.rise}`;
+    return this.rings.map((r) => (r.shown ? `${r.loadedKey}:${Math.round(r.morph * 20)}` : '-')).join('|') + `|${this.origin.x},${this.origin.y}|${this.rise}`;
   }
 
   /** Whether the sharpest ring is drawn and not still appearing: window

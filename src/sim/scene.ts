@@ -273,8 +273,17 @@ export class Scene {
   static readonly WAVES_FAR = 1600;
   /** Seconds a window tile takes to blend in (and the window as a whole). */
   static readonly TILE_FADE_S = 1.5;
+  /** A window tile this far from the eye (m, 3D) fades over TILE_FADE_FAR_S. */
+  static readonly TILE_FADE_FAR_S = 5;
+  static readonly TILE_NEAR_M = 1500;
+  static readonly TILE_FAR_M = 6000;
+  /** Coming this much closer to a fading tile finishes it. */
+  static readonly TILE_APPROACH_M = 1500;
   /** Explore: the window's water turns into the rings' flat sea over its outer this-many metres. */
-  static readonly WATER_EDGE_M = 500;
+  static readonly WATER_EDGE_M = 1500;
+  /** The ground maps redraw when a blend moves by 1/MAP_STEPS (not every frame of it):
+   *  what stands on them lags the blend by at most that much. */
+  static readonly MAP_STEPS = 20;
   /** 0..1: how much of the waves to draw at the current height. */
   waveFade = 1;
   /** Set by the quality governor: distance (m) trees start thinning at, and
@@ -292,6 +301,15 @@ export class Scene {
   private tileTarget = new Array(9).fill(1);
   /** Per window tile: 0..1 dissolve/morph progress (the uniform is this × winFade). */
   private tileProg = new Array(9).fill(1);
+  /** Eye's distance to each window tile last frame (for the approach term). */
+  private tileD = new Array(9).fill(Infinity);
+  /** Distance (m) from the eye to the nearest point of window tile i (row-major from the north-west). */
+  private tileDist(i: number, eye: [number, number, number]) {
+    const w = this.extent[0] / 3, h = this.extent[1] / 3, tx = (i % 3) * w, tz = Math.floor(i / 3) * h;
+    const dx = Math.max(tx - eye[0], 0, eye[0] - tx - w), dz = Math.max(tz - eye[2], 0, eye[2] - tz - h);
+    const dy = Math.max(0, eye[1] - Math.max(this.level, 0) * this.exag);
+    return Math.hypot(dx, dz, dy);
+  }
   /** Explore mode: the whole window blends in (and out) as the camera comes near (goes far). */
   private winFade = 1;
   /** Ground as drawn, for buildings and trees (explore mode). */
@@ -308,10 +326,21 @@ export class Scene {
     this.elev[Math.min(this.height - 1, Math.max(0, Math.round(y))) * this.width + Math.min(this.width - 1, Math.max(0, Math.round(x)))];
   /** Explore mode: which window tiles are loaded (see World.tileReady). With
    *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
-  setTileReady(ready: number[], snap = false) {
+  setTileReady(ready: number[], snap = false, shift?: [number, number]) {
     if (!snap) ready.forEach((v, i) => { if (v >= 1 && this.tileTarget[i] < 1 && this.nearOn) stats.note('window-tile'); });
     this.tileTarget = ready.slice();
-    if (snap) this.tileProg.splice(0, 9, ...ready);
+    if (snap) {
+      // After a window shift by (di, dj) tiles, a tile still fading keeps its progress
+      // in its new slot (else it would jump to done: a ground step under you).
+      const [di, dj] = shift ?? [9, 9];
+      const prog = this.tileProg.slice(), dist = this.tileD.slice();
+      for (let i = 0; i < 9; i++) {
+        const oc = (i % 3) + di, or = Math.floor(i / 3) - dj;
+        const inside = oc >= 0 && oc < 3 && or >= 0 && or < 3;
+        this.tileProg[i] = inside ? Math.min(ready[i], prog[or * 3 + oc]) : ready[i];
+        this.tileD[i] = inside ? dist[or * 3 + oc] : Infinity;
+      }
+    }
   }
 
   constructor(canvas: HTMLCanvasElement, opts: {
@@ -572,6 +601,14 @@ export class Scene {
     this.lightTex = tex;
     this.disposables.push(tex);
     this.uniforms.uLight.value = tex;
+  }
+
+  /** Compile and link the shaders for what's in the scene now, in parallel where
+   *  the browser allows (KHR_parallel_shader_compile), so the first frame doesn't
+   *  stall on them. Resolves after at most maxMs either way. */
+  precompile(maxMs = 1500): Promise<void> {
+    const done = this.renderer.compileAsync(this.scene, this.view).then(() => undefined, () => undefined);
+    return Promise.race([done, new Promise<void>((r) => setTimeout(r, maxMs))]);
   }
 
   /** Explore mode: no cut-away walls; the world's edge dissolves into haze. */
@@ -962,8 +999,21 @@ export class Scene {
     const canGrow = !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
     for (let i = 0; i < 9; i++) {
       const g = this.tileTarget[i];
-      if (g > this.tileProg[i]) { if (canGrow || this.tileProg[i] > 0) this.tileProg[i] = Math.min(g, this.tileProg[i] + bdt / Scene.TILE_FADE_S); }
-      else this.tileProg[i] = g;
+      const d = this.tileDist(i, eye);
+      const closing = Number.isFinite(this.tileD[i]) ? Math.max(0, this.tileD[i] - d) : 0;
+      this.tileD[i] = d;
+      if (g > this.tileProg[i]) {
+        if (canGrow || this.tileProg[i] > 0) {
+          // Distance-based: a tile near the eye dissolves in over TILE_FADE_S;
+          // a far one over up to TILE_FADE_FAR_S, but coming closer advances
+          // it too, so it sharpens as you approach rather than on a timer.
+          const s = THREE.MathUtils.smoothstep(d, Scene.TILE_NEAR_M, Scene.TILE_FAR_M);
+          const rate = 1 / (Scene.TILE_FADE_S + (Scene.TILE_FADE_FAR_S - Scene.TILE_FADE_S) * s);
+          // Approach adds at most the near rate again, so a fast pass can't step the morph.
+          const approach = Math.min(closing / Scene.TILE_APPROACH_M, bdt / Scene.TILE_FADE_S);
+          this.tileProg[i] = Math.min(g, this.tileProg[i] + bdt * rate + approach);
+        }
+      } else this.tileProg[i] = g;
     }
     if (this.far) {
       const [tx, , tz] = this.camera.target;
@@ -995,7 +1045,7 @@ export class Scene {
       // The LOD surface shifts a little as the eye moves: redraw in steps.
       const c = this.clip;
       const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
-      this.groundMap.update(`${ringSig}|${fades.map((f) => f.toFixed(3)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
+      this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
     }
     this.renderer.render(this.scene, this.view);
     if (sk.rain > 0.01) {

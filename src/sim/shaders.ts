@@ -670,7 +670,11 @@ void main() {
   // Same spacing as the vertices, so shading matches the geometry.
   Surf s = waves(vUV, xz, depth, gridAt(vec3(xz.x, uLevel * uExag, xz.y)));
   vec3 n = normalize(cross(s.tz, s.tx));
-  if (!gl_FrontFacing) n = -n; // underside of an overturning lip
+  // Underside of an overturning lip: face the viewer. (Not gl_FrontFacing: the
+  // screen-projected grid's winding makes every triangle back-facing, which
+  // flipped all normals and, where they're flattened toward +y far off, drew
+  // a sharp ring on the sea.)
+  if (dot(n, V) < 0.0) n = -n;
 
   vec2 drift = uWind * 0.03 + vec2(0.12, 0.08);
   vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
