@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { gridMeshHeight } from '../src/sim/meshHeight';
+import { isSea } from '../src/sim/terrain/waterMask';
 import {
   boxDistance, latOfY, lodK, lonOfX, rangeOf, selectTiles, tileGrid, xOfLon, yOfLat, type Box, type TileSource,
 } from '../src/sim/terrain/tiles';
@@ -123,5 +124,17 @@ describe('tile selection', () => {
   it('box distance is zero inside the box', () => {
     expect(boxDistance([5, 5, 5], { x0: 0, z0: 0, x1: 10, z1: 10, y0: 0, y1: 10 })).toBe(0);
     expect(boxDistance([13, 5, 14], { x0: 0, z0: 0, x1: 10, z1: 10, y0: 0, y1: 10 })).toBeCloseTo(5, 9);
+  });
+});
+
+describe('land and water', () => {
+  it('needs the mask to tell the sea from dry land below sea level', () => {
+    expect(isSea(-80, -1, 1.5, 0)).toBe(true); // no mask: by height (the old rule)
+    expect(isSea(-80, 0, 1.5, 0)).toBe(false); // Death Valley: land
+    expect(isSea(-30, 1, 1.5, 0)).toBe(true); // seafloor
+    expect(isSea(5, 1, 1.5, 0)).toBe(true); // soft DEM shoreline inside the ocean polygon
+    expect(isSea(40, 1, 1.5, 0)).toBe(false); // a cliff the polygon overlaps
+    expect(isSea(1, 0, 1.5, 0)).toBe(true); // low land near sea level
+    expect(isSea(2.5, 0, 1.5, 2)).toBe(true); // ...floods with a sea level rise
   });
 });

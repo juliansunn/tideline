@@ -119,6 +119,9 @@ export class Scene {
   level = 0;
   runup = 0;
   mhhw = 1.6;
+  /** Metres from NAVD88 up to the tide datum heights are drawn in (the
+   *  window's own heights already include it; the quadtree adds it). */
+  datum = 0;
   /** Sea level what-if (m): the horizon rings flood ground up to it (the window floods via the mask). */
   rise = 0;
   showIntertidal = true;
@@ -1093,6 +1096,7 @@ export class Scene {
       q.exag = this.exag;
       q.rise = this.rise;
       q.level = this.level;
+      q.datum = this.datum;
       q.update(eye, this.cssH, this.view.fov, (b) => this.inView(b.x0, b.y0, b.z0, b.x1, b.y1, b.z1), this.velocity);
     }
     this.updateClip(eye);

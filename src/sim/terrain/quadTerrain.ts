@@ -23,10 +23,12 @@ import * as THREE from 'three';
 import { COMMON } from '../shaders';
 import { GDRAW_GLSL } from '../groundMap';
 import { hostOf, loads, Cancelled } from '../loadQueue';
-import { budget } from '../budget';
+import { lowMemory } from '../budget';
 import { gridMeshHeight } from '../meshHeight';
 import { stats } from '../stats';
 import type { FarField } from '../farField';
+import { tilesUrl } from '../labels';
+import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, maskAt, waterMask, type WaterMask } from './waterMask';
 import {
   TILE_PX, type Box, horizonM, keyOf, latOfY, lodK, lonOfX, selectTiles, tileGrid, xOfLon, yOfLat,
 } from './tiles';
@@ -38,11 +40,18 @@ const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/e
 const IMAGERY = (z: number, x: number, y: number) =>
   z <= 16 ? `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}` : `/api/closeup?x=${x}&y=${y}`;
 const ROOT_Z = 2;
+// NOAA coastal DEMs (CUDEM 1/9", ~3 m, land and seafloor) as z16 heights,
+// through /api/dem; asked for only where the z15 tile has low ground (they
+// cover the coast). Cells NOAA lacks are filled from the z15 tile.
+const NOAA_Z = 16;
+const NOAA_BELOW_M = 100;
 const ELEV_MAX_Z = 15;
 const IMG_MAX_Z = 17;
 const APPEAR_S = 0.6;
 /** Moving, also fetch for where the eye will be this many seconds on. */
 const LEAD_S = 4;
+/** Tiles used within this long are never evicted. */
+const KEEP_MS = 8000;
 const SEA = 1.5; // as SEA in the shaders: ground up to here (+ the what-if rise) is sea
 /** Morph to the parent's shape between these fractions of the parent's range. */
 const MORPH0 = 0.7, MORPH1 = 0.95;
@@ -58,6 +67,7 @@ const SAMPLE = /* glsl */ `
 const float SEA = ${SEA.toFixed(1)};
 uniform float uLevel;
 uniform float uRise;
+uniform float uDatum;  // added to every height: NAVD88 -> the scene's tide datum
 uniform sampler2D uElevT;
 uniform vec3 uElevR;   // this tile's uv -> its height texture's uv: offset.xy, scale
 // Bilinear between texel centres (as texture() would), from a 256² float texture.
@@ -68,10 +78,20 @@ float texE(sampler2D t, vec2 uv) {
   ivec2 m = ivec2(${TILE_PX - 1});
   float a = texelFetch(t, i, 0).r, b = texelFetch(t, min(i + ivec2(1, 0), m), 0).r;
   float c = texelFetch(t, min(i + ivec2(0, 1), m), 0).r, d = texelFetch(t, min(i + ivec2(1, 1), m), 0).r;
-  return mix(mix(a, b, k.x), mix(c, d, k.x), k.y);
+  return mix(mix(a, b, k.x), mix(c, d, k.x), k.y) + uDatum;
 }
 float ownE(vec2 uv) { return texE(uElevT, uElevR.xy + uv * uElevR.z); }
-float seaClamp(float e) { return e > SEA + uRise ? e : uLevel; }
+// Land / water (waterMask.ts): r ocean, g lake; -1 where no mask is in.
+uniform sampler2D uWaterT;
+uniform vec3 uWaterR;
+uniform float uHasWater;
+vec2 waterAt(vec2 uv) { return uHasWater > 0.5 ? texture(uWaterT, uWaterR.xy + uv * uWaterR.z).rg : vec2(-1.0); }
+bool isSea(float e, float ocean) {
+  if (ocean < 0.0) return e <= SEA + uRise;
+  if (ocean > 0.5) return e <= ${OCEAN_SHORE_M.toFixed(1)} + uRise;
+  return e <= SEA + uRise && e > ${LAND_FLOOR_M.toFixed(1)};
+}
+float seaClamp(float e, float ocean) { return isSea(e, ocean) ? uLevel : e; }
 `;
 
 const tileVS = (height: boolean) => /* glsl */ `${COMMON}${GDRAW_GLSL}
@@ -91,20 +111,24 @@ uniform sampler2D uParT;
 uniform vec3 uParR;
 uniform float uHasPar;
 uniform float uAppear;
+uniform sampler2D uPWaterT;
+uniform vec3 uPWaterR;
+uniform float uHasPWater;
 out vec2 vUV;
 out vec3 vPos;
 out float vH;
 ${SAMPLE}
 float parE(vec2 uv) { return texE(uParT, uParR.xy + uv * uParR.z); }
+float pOcean(vec2 uv) { return uHasPWater > 0.5 ? texture(uPWaterT, uPWaterR.xy + uv * uPWaterR.z).r : -1.0; }
 void main() {
-  float own = seaClamp(ownE(aUV));
+  float own = seaClamp(ownE(aUV), waterAt(aUV).r);
   float y = own;
   vec2 xz = aPos;
   if (uHasPar > 0.5) {
     float d = distance(uCentre + vec3(aPos.x, own * uExag, aPos.y), uEye);
     float R = 2.0 * uTexel0 / exp2(uZ) * uLodK; // the parent's range
     float m = max(clamp((d - ${MORPH0} * R) / (${(MORPH1 - MORPH0).toFixed(2)} * R), 0.0, 1.0), uAppear);
-    float tgt = 0.5 * (seaClamp(parE(aEnds.xy)) + seaClamp(parE(aEnds.zw)));
+    float tgt = 0.5 * (seaClamp(parE(aEnds.xy), pOcean(aEnds.xy)) + seaClamp(parE(aEnds.zw), pOcean(aEnds.zw)));
     y = mix(own, tgt, m);
     xz = mix(aPos, aPar, m);
   }
@@ -145,9 +169,11 @@ void main() {
   vec3 V = view / dist;
   vec2 euv = uElevR.xy + vUV * uElevR.z;
   float e = texE(uElevT, euv);
+  vec2 w = waterAt(vUV);
   vec3 col;
-  if (e <= SEA + uRise) {
-    // Open sea away from the coast simulation: sky reflection, glint, slow ripples.
+  if (isSea(e, w.r) || w.g > 0.5) {
+    // Open sea away from the coast simulation, or a lake at its own height:
+    // sky reflection, glint, slow ripples.
     vec2 q = vPos.xz * 0.004 + uTime * vec2(0.01, 0.006);
     vec3 n = normalize(vec3((vnoise(q) - 0.5) * 0.04, 1.0, (vnoise(q + 9.1) - 0.5) * 0.04));
     vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
@@ -203,6 +229,9 @@ type Tile = {
   elev: Float32Array | null;
   elevTex: THREE.DataTexture | null;
   img: THREE.Texture | null;
+  water: WaterMask | null;
+  waterTex: THREE.Texture | null;
+  waterSrc: Tile | null;
   minE: number; maxE: number;
   elevSrc: Tile | null;
   imgSrc: Tile | null;
@@ -261,6 +290,10 @@ export class QuadTerrain {
   exag = 2;
   /** sea level what-if (m), set by the scene */
   rise = 0;
+  /** metres added to every height (NAVD88 -> the scene's tide datum), set by the scene */
+  get datum() { return this.datumU.value; }
+  set datum(v: number) { this.datumU.value = v; }
+  private datumU = { value: 0 };
   level = 0;
   private tiles = new Map<string, Tile>();
   private drawn: Tile[] = [];
@@ -277,11 +310,15 @@ export class QuadTerrain {
   private scratch = new OffscreenCanvas(TILE_PX, TILE_PX);
   private sctx = this.scratch.getContext('2d', { willReadFrequently: true })!;
   private disposed = false;
+  /** OpenFreeMap's vector tile URL template (for the water masks) */
+  private vectorTiles = tilesUrl();
   private sig = '';
 
   constructor(private shared: Record<string, THREE.IUniform>, private far: FarField, private opts: QuadOpts) {
     this.n = opts.small ? 32 : 64;
-    this.cap = Math.round(budget.farTiles * 0.75);
+    // ~0.7 MB a tile on the GPU (heights, imagery + mips, mask, mesh). A view
+    // uses ~150-200; the cap is a soft limit above that (see evict).
+    this.cap = lowMemory ? 220 : 450;
     this.grid = tileGrid(this.n);
     this.attrs = {
       uv: new THREE.BufferAttribute(this.grid.uv, 2),
@@ -306,7 +343,7 @@ export class QuadTerrain {
     const key = keyOf(z, xx, y);
     let t = this.tiles.get(key);
     if (!t && make) {
-      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, mask: 15 };
+      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, water: null, waterTex: null, waterSrc: null, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, mask: 15 };
       this.tiles.set(key, t);
     }
     return t;
@@ -317,6 +354,11 @@ export class QuadTerrain {
   private elevOf(t: Tile): Tile | null {
     if (t.elevSrc?.elev) return t.elevSrc;
     for (let a: Tile | undefined = t; a; a = this.parentOf(a)) if (a.state === 'ready' && a.elev) return (t.elevSrc = a);
+    return null;
+  }
+  private waterOf(t: Tile): Tile | null {
+    if (t.waterSrc?.water) return t.waterSrc;
+    for (let a: Tile | undefined = t; a; a = this.parentOf(a)) if (a.state === 'ready' && a.water) return (t.waterSrc = a);
     return null;
   }
   private imgOf(t: Tile): Tile | null {
@@ -331,7 +373,7 @@ export class QuadTerrain {
     const [x1, z1] = this.far.toLocal(lonOfX(x + 1, z), latOfY(y + 1, z));
     let lo = -100, hi = 4500;
     for (let a = this.get(z, x, y); a; a = this.parentOf(a)) {
-      if (a.state === 'ready' && a.elev) { lo = a.minE; hi = a.maxE; break; }
+      if (a.state === 'ready' && a.elev) { lo = a.minE + this.datum; hi = a.maxE + this.datum; break; }
     }
     return { x0, z0, x1, z1, y0: (Math.min(lo, this.level) - 20) * this.exag, y1: (Math.max(hi, this.level) + 20) * this.exag };
   }
@@ -434,6 +476,12 @@ export class QuadTerrain {
     const pi = p && this.imgOf(p);
     u.uHasPImg.value = pi && pi !== is ? 1 : 0;
     if (pi) { u.uPImgT.value = pi.img; rectIn(t, pi, u.uPImgR.value as THREE.Vector3); }
+    const ws = this.waterOf(t);
+    u.uHasWater.value = ws ? 1 : 0;
+    if (ws) { u.uWaterT.value = ws.waterTex; rectIn(t, ws, u.uWaterR.value as THREE.Vector3); }
+    const pw = p && this.waterOf(p);
+    u.uHasPWater.value = pw ? 1 : 0;
+    if (pw) { u.uPWaterT.value = pw.waterTex; rectIn(t, pw, u.uPWaterR.value as THREE.Vector3); }
     u.uAppear.value = pe ? t.appear : 0;
     u.uMask.value = t.mask;
     u.uSkirt.value = Math.max(2, (this.texel0.value / 2 ** t.z * TILE_PX * 2) / this.n) * this.exag;
@@ -446,6 +494,7 @@ export class QuadTerrain {
       ...this.shared,
       uLodK: this.lodK,
       uTexel0: this.texel0,
+      uDatum: this.datumU,
       uCentre: { value: new THREE.Vector3() },
       uZ: { value: t.z },
       uSkirt: { value: 10 },
@@ -455,6 +504,8 @@ export class QuadTerrain {
       uPImgT: { value: null }, uPImgR: { value: new THREE.Vector3(0, 0, 1) }, uHasPImg: { value: 0 },
       uAppear: { value: 0 },
       uMask: { value: 15 },
+      uWaterT: { value: null }, uWaterR: { value: new THREE.Vector3(0, 0, 1) }, uHasWater: { value: 0 },
+      uPWaterT: { value: null }, uPWaterR: { value: new THREE.Vector3(0, 0, 1) }, uHasPWater: { value: 0 },
       uCell: { value: new THREE.Vector2(10, 10) },
     };
     const mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: tileVS(false), fragmentShader: FS, uniforms });
@@ -510,12 +561,25 @@ export class QuadTerrain {
     };
     const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, () => bitmap(url));
     const tp = t.z <= ELEV_MAX_Z ? q('t', TERRAIN(t.z, t.x, t.y)) : Promise.resolve(null);
+    const np: Promise<Float32Array | null> = t.z === NOAA_Z
+      ? loads.add(`qt:n:${t.key}`, 'local', prio, () => {
+        // Decided when it starts, by when the z15 heights are usually in.
+        const up = this.get(ELEV_MAX_Z, t.x >> (t.z - ELEV_MAX_Z), t.y >> (t.z - ELEV_MAX_Z));
+        if (up?.elev && up.minE > NOAA_BELOW_M) return Promise.resolve(null);
+        return fetch(`/api/dem?z=${t.z}&x=${t.x}&y=${t.y}`).then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => (b && b.byteLength === TILE_PX * TILE_PX * 4 ? new Float32Array(b) : null)).catch(() => null);
+      })
+      : Promise.resolve(null);
     const ip = t.z <= IMG_MAX_Z ? q('i', IMAGERY(t.z, t.x, t.y)) : Promise.resolve(null);
-    void Promise.allSettled([tp, ip]).then(([a, b]) => {
+    const wp: Promise<WaterMask | null> = MASK_ZOOMS.includes(t.z)
+      ? loads.add(`qt:w:${t.key}`, 'tiles.openfreemap.org', prio, async () => waterMask(await this.vectorTiles, t.z, t.x, t.y))
+      : Promise.resolve(null);
+    void Promise.allSettled([tp, ip, np, wp]).then(([a, b, c, w]) => {
+      const mask = w.status === 'fulfilled' ? w.value : null;
       const eb = a.status === 'fulfilled' ? a.value : null, ib = b.status === 'fulfilled' ? b.value : null;
-      const cancelled = (a.status === 'rejected' && a.reason instanceof Cancelled) || (b.status === 'rejected' && b.reason instanceof Cancelled);
+      const noaa = c.status === 'fulfilled' ? c.value : null;
+      const cancelled = [a, b, c, w].some((r) => r.status === 'rejected' && r.reason instanceof Cancelled);
       if (this.disposed || this.tiles.get(t.key) !== t || cancelled) {
-        eb?.close(); ib?.close();
+        eb?.close(); ib?.close(); mask?.image.close();
         if (this.tiles.get(t.key) === t) t.state = 'new'; // wanted again later: fetch again
         return;
       }
@@ -524,20 +588,20 @@ export class QuadTerrain {
         this.sctx.drawImage(eb, 0, 0);
         const d = this.sctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
         const e = new Float32Array(TILE_PX * TILE_PX);
-        let lo = Infinity, hi = -Infinity;
-        for (let i = 0; i < e.length; i++) {
-          const h = d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768;
-          e[i] = h;
-          if (h < lo) lo = h;
-          if (h > hi) hi = h;
-        }
+        for (let i = 0; i < e.length; i++) e[i] = d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768;
         eb.close();
-        t.elev = e;
-        t.minE = lo; t.maxE = hi;
-        const tex = new THREE.DataTexture(e, TILE_PX, TILE_PX, THREE.RedFormat, THREE.FloatType);
-        tex.minFilter = tex.magFilter = THREE.NearestFilter;
+        this.setElev(t, e);
+      }
+      if (noaa) this.setElev(t, this.fillFromAbove(t, noaa));
+      if (mask) {
+        const tex = new THREE.Texture(mask.image);
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.flipY = false;
+        tex.generateMipmaps = false;
+        tex.minFilter = tex.magFilter = THREE.LinearFilter;
         tex.needsUpdate = true;
-        t.elevTex = tex;
+        t.water = mask;
+        t.waterTex = tex;
       }
       if (ib) {
         const tex = new THREE.Texture(ib);
@@ -549,9 +613,35 @@ export class QuadTerrain {
         t.img = tex;
       }
       t.state = 'ready';
-      t.elevSrc = t.imgSrc = null;
+      t.elevSrc = t.imgSrc = t.waterSrc = null;
       stats.note('qt-tile');
     });
+  }
+
+  private setElev(t: Tile, e: Float32Array) {
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < e.length; i++) { const h = e[i]; if (h < lo) lo = h; if (h > hi) hi = h; }
+    t.elevTex?.dispose();
+    t.elev = e;
+    t.minE = lo; t.maxE = hi;
+    const tex = new THREE.DataTexture(e, TILE_PX, TILE_PX, THREE.RedFormat, THREE.FloatType);
+    tex.minFilter = tex.magFilter = THREE.NearestFilter;
+    tex.needsUpdate = true;
+    t.elevTex = tex;
+  }
+
+  /** NOAA heights with the cells it lacks (NaN) taken from the coarser tile
+   *  above (bilinear, as drawn), or 0 if none is in. */
+  private fillFromAbove(t: Tile, e: Float32Array): Float32Array {
+    let up: Tile | undefined;
+    for (let a = this.parentOf(t); a; a = this.parentOf(a)) if (a.state === 'ready' && a.elev) { up = a; break; }
+    const r = up ? rectIn(t, up) : null;
+    for (let j = 0; j < TILE_PX; j++) for (let i = 0; i < TILE_PX; i++) {
+      const k = j * TILE_PX + i;
+      if (!Number.isNaN(e[k])) continue;
+      e[k] = up && r ? bilinear(up.elev!, r.x + ((i + 0.5) / TILE_PX) * r.z, r.y + ((j + 0.5) / TILE_PX) * r.z) : 0;
+    }
+    return e;
   }
 
   /** Over the cap: drop the tiles drawn or wanted longest ago, never one
@@ -563,7 +653,10 @@ export class QuadTerrain {
       keep.add(t);
       for (let a = this.parentOf(t); a; a = this.parentOf(a)) keep.add(a); // morph and data sources
     }
-    const old = [...this.tiles.values()].filter((t) => !keep.has(t) && t.state !== 'loading').sort((a, b) => a.wantedAt - b.wantedAt);
+    // Never what the view used in the last few seconds: over the cap for a
+    // while beats fetching the same tiles again and again.
+    const stale = this.now - KEEP_MS;
+    const old = [...this.tiles.values()].filter((t) => !keep.has(t) && t.state !== 'loading' && t.wantedAt < stale).sort((a, b) => a.wantedAt - b.wantedAt);
     for (const t of old.slice(0, Math.min(16, this.tiles.size - this.cap))) this.drop(t);
   }
 
@@ -572,7 +665,9 @@ export class QuadTerrain {
     t.elevTex?.dispose();
     t.img?.dispose();
     (t.img?.image as ImageBitmap | undefined)?.close?.();
-    t.elev = null; t.img = null; t.elevTex = null;
+    t.waterTex?.dispose();
+    t.water?.image.close();
+    t.elev = null; t.img = null; t.elevTex = null; t.water = null; t.waterTex = null;
     if (t.mesh) {
       this.group.remove(t.mesh);
       this.heightGroup.remove(t.hMesh!);
@@ -601,13 +696,21 @@ export class QuadTerrain {
     if (!t) return null;
     const es = this.elevOf(t);
     if (!es) return null;
-    const n = this.n, r = rectIn(t, es), sea = SEA + this.rise;
-    const own = (src: Tile, rr: THREE.Vector3, u: number, v: number) => { const h = bilinear(src.elev!, rr.x + u * rr.z, rr.y + v * rr.z); return h > sea ? h : this.level; };
+    const n = this.n, r = rectIn(t, es);
+    // Heights as the vertex shader has them: datum added, sea (by the water mask) at the sea level.
+    type Water = { src: Tile; r: THREE.Vector3 } | null;
+    const waterFor = (tile: Tile | undefined): Water => { const w = tile && this.waterOf(tile); return w ? { src: w, r: rectIn(t, w) } : null; };
+    const own = (src: Tile, rr: THREE.Vector3, wt: Water, u: number, v: number) => {
+      const h = bilinear(src.elev!, rr.x + u * rr.z, rr.y + v * rr.z) + this.datum;
+      const ocean = wt ? maskAt(wt.src.water!.ocean, wt.r.x + u * wt.r.z, wt.r.y + v * wt.r.z) : -1;
+      return isSea(h, ocean, SEA, this.rise) ? this.level : h;
+    };
     const p = this.parentOf(t), pe = p && this.elevOf(p), pr = pe ? rectIn(t, pe) : null;
+    const wOwn = waterFor(t), wPar = waterFor(p);
     const appear = pe ? t.appear : 0;
     const vert = (i: number, j: number) => {
       const u = i / n, v = j / n;
-      const h = own(es, r, u, v);
+      const h = own(es, r, wOwn, u, v);
       if (!pe || !pr) return h;
       const vlat = latOfY(t.y + v, t.z);
       const [x, zz] = this.far.toLocal(lonOfX(t.x + u, t.z), vlat);
@@ -618,7 +721,7 @@ export class QuadTerrain {
       const oi = i % 2 === 1, oj = j % 2 === 1;
       let a: [number, number] = [i, j], b: [number, number] = [i, j];
       if (oi && !oj) { a = [i - 1, j]; b = [i + 1, j]; } else if (!oi && oj) { a = [i, j - 1]; b = [i, j + 1]; } else if (oi && oj) { a = [i + 1, j - 1]; b = [i - 1, j + 1]; }
-      const tgt = (own(pe, pr, a[0] / n, a[1] / n) + own(pe, pr, b[0] / n, b[1] / n)) / 2;
+      const tgt = (own(pe, pr, wPar, a[0] / n, a[1] / n) + own(pe, pr, wPar, b[0] / n, b[1] / n)) / 2;
       return h + (tgt - h) * m;
     };
     const u = xOfLon(lon, t.z) - t.x, v = yOfLat(lat, t.z) - t.y;

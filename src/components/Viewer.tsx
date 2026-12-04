@@ -115,6 +115,7 @@ async function refinePlace(engine: Engine, world: World, lat: number, lon: numbe
   const m = await getJSON<SceneManifest>(`/api/scene?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`).catch(() => null);
   if (!m || isCancelled()) return null;
   world.setDatum(m.datums.navd88);
+  engine.scene.datum = m.datums.navd88;
   engine.setPlace({ time_zone: m.time_zone, datums: m.datums, datum_source: m.datum_source, buoys: m.buoys });
   if (m.buoys.length)
     getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}`)
@@ -456,6 +457,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         info: data.info, elev: data.world.elev, tides: data.tides, waves: { error: 'pending' },
         imagery: data.world.canvas, explore: { waveFactor: data.waveFactor },
       }, onSnap);
+      engine.scene.datum = data.info.region.datums.navd88; // the quadtree's heights are NAVD88
       engineRef.current = engine;
       sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
       setTiles(`${data.world.loadedCount()}/9 tiles`);

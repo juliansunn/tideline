@@ -16,7 +16,21 @@ Code: `src/sim/terrain/tiles.ts` (maths and selection, no GPU, unit-tested in
 shaders, loading).
 
 - **Tiles.** These are Web Mercator z/x/y tiles from z2 down to z17:
-  - Heights: AWS Terrain Tiles (Terrarium) to z15.
+  - Heights: AWS Terrain Tiles (Terrarium) to z15. On the coast, z16 adds
+    NOAA's coastal DEMs (CUDEM 1/9″, about 3 m, land and seafloor) through
+    `/api/dem`, with cells NOAA lacks filled from z15.
+    - Checked against Terrarium on four Santa Cruz tiles: zero offset fits
+      best, the mean difference is under 0.5 m (both are NAVD88), and the RMS
+      difference of 0.3–2 m is the added detail.
+    - A datum uniform puts every height on the scene's tide datum.
+  - Land and water: the OpenMapTiles `water` layer (OpenFreeMap, the label
+    tiles), rasterised per tile at z8/10/12/14 into ocean and lake masks
+    (`terrain/waterMask.ts`).
+    - Ocean: low ground draws as sea.
+    - Land: stays land even below sea level (Death Valley), and floods only
+      near sea level under the what-if.
+    - Lakes draw as water at their own height (the Salton Sea at −69 m,
+      Lake Tahoe at 1,898 m).
   - Imagery: the USGS imagery basemap to z16, then NAIP to z17 through
     `/api/closeup`.
   - A deeper tile reuses its nearest ancestor's height texture (a
@@ -97,14 +111,8 @@ dev server on a machine with a GPU.
 
 ## Not done yet
 
-- **NOAA 3 m DEM as the deepest height level.** Terrarium in the US is
-  mostly 10 m (3DEP 1/3″). The window gets sharper NOAA coastal DEMs through
-  `/api/scene/terrain`. Serving those as z16 height tiles is the data-quality
-  half of the review's 1.1.
 - **Terrarium decode in a worker.** It's about 1 ms per tile on the main
   thread today.
 - **Retire the old stack** (`world.ts` window terrain, `clipmap.ts`,
   `farField.ts` rings, `closeup.ts`, the ring map). Do this once the real-GPU
   bench agrees and step 6 has moved the coast simulation off the window.
-- **Below-sea-level land** (Death Valley, the Salton Sea) draws as sea, as the
-  rings did. That needs a land/water mask rather than a height threshold.
