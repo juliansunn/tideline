@@ -3,7 +3,7 @@
 // snapshot this emits and calls its setters.
 
 import { TideChart } from './chart';
-import { findOceanSeeds, flood, markIntertidal, reachMask, MAX_SWASH_M, type FloodScratch } from './flood';
+import { findOceanSeeds, flood, markIntertidal, reachMask, MAX_SWASH_M, WATER, type FloodScratch } from './flood';
 import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
 import { surfFocus, type Focus } from './focus';
@@ -252,7 +252,8 @@ export class Engine {
 
     this.seeds = findOceanSeeds(elev, width, height);
     this.mask = new Uint8Array(width * height * 2);
-    this.reachMhhw = reachMask(elev, width, height, this.seeds, region.datums.mhhw);
+    // The high-tide reach is a full flood: the worker does it (below) when there is one.
+    this.reachMhhw = new Uint8Array(width * height);
 
     this.chart = new TideChart(chartCanvas, {
       timeZone: tz,
@@ -277,11 +278,28 @@ export class Engine {
     this.level = this.computeLevel();
     this.updateSwells();
     this.recomputeRunup();
-    this.updateFlood(true, true); // first paint: flood now rather than wait for the worker
+    if (this.worker) this.quickMask(); // first paint: everything low is sea until the worker's flood (~0.1 s) lands
+    else {
+      this.reachMhhw = reachMask(elev, width, height, this.seeds, region.datums.mhhw);
+      this.updateFlood(true, true);
+    }
     this.updateSky();
     this.requestLight();
-    this.prev = performance.now();
-    this.raf = requestAnimationFrame(this.frame);
+    // Link the shaders off the first frame's critical path, then start.
+    scene.precompile().then(() => {
+      if (this.disposed) return;
+      this.prev = performance.now();
+      this.raf = requestAnimationFrame(this.frame);
+    });
+  }
+
+  private disposed = false;
+
+  /** A cheap stand-in for the first flood: every cell below the level is sea. */
+  private quickMask() {
+    const m = this.mask, e = this.elev, L = this.level;
+    for (let i = 0; i < e.length; i++) { m[i * 2] = e[i] < L ? WATER : 0; m[i * 2 + 1] = 0; }
+    this.scene.setMask(m);
   }
 
   // --- explore mode ---
@@ -460,6 +478,7 @@ export class Engine {
   }
 
   dispose() {
+    this.disposed = true;
     cancelAnimationFrame(this.raf);
     clearTimeout(this.lightTimer);
     this.worker?.terminate();

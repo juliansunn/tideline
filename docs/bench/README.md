@@ -187,3 +187,26 @@ Bench (rise 0, desktop / --cpu 4): p95 19–22 / 21–24 ms, 0 / 0–2 frames ov
 
 Bench desktop / --cpu 4: p95 19–21 / 21–24 ms, 0–1 / 0–16 frames over 50 ms
 (machine under outside load for the 4× run; base A/B in the same conditions 14–19).
+
+## Wave line, startup stall, distance tile fade (2026-12-04)
+
+- Sea "line" when low over water: the screen-projected water grid draws
+  back-facing, so `if (!gl_FrontFacing) n = -n` (meant for the underside of a
+  curling lip) flipped every wave normal; far off, normals blend toward +y and
+  the blend of -y and +y passes through zero, so the normal snapped at one
+  distance: a sharp ring on the sea. Now flips only when the normal faces away
+  from the eye. The wave field itself was clean (checked offline). The window
+  water's ring-sea blend widened to 1.5 km.
+- Startup: yield before engine setup; first paint uses a bathtub mask while
+  the worker floods (no 60 ms sync flood, no main-thread MHHW reach); shaders
+  linked with compileAsync before the first frame; placeCoarse columns
+  precomputed (39 → 17 ms). Interleaved cold starts: worst stall 163–174 ms
+  vs 412–750 ms on main.
+- Ground maps redraw per 1/20 of a blend (tile fade, ring morph) instead of every
+  frame. With that, the distance-based window tile fade lands: near tiles 1.5 s,
+  tiles 6 km+ away 5 s, and closing in advances them (capped at the near rate,
+  so a fast pass can't step the morph). A window shift carries a fading tile's
+  progress to its new slot (it used to snap to done: a ground step).
+- Bench (machine capped at 30 fps during these runs): cruise long frames
+  cur 6/20 vs main 8/15 (--cpu 4); low-pass ground step 1.3 m vs main 2.8 m;
+  cruise no ground steps.

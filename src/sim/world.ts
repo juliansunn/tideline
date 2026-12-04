@@ -293,15 +293,22 @@ export class World {
     const ox = (i - (bi - 1)) * (COARSE.w / 3), oy = (bj + 1 - j) * (COARSE.h / 3);
     const sx = COARSE.w / 3 / tw, sy = COARSE.h / 3 / th;
     const off = this.opts.navd88;
+    // Columns are the same on every row: work them out once.
+    const xs = new Int32Array(tw), txs = new Float32Array(tw);
+    for (let x = 0; x < tw; x++) {
+      const fx = Math.min(COARSE.w - 1.001, Math.max(0, ox + (x + 0.5) * sx - 0.5));
+      xs[x] = Math.floor(fx);
+      txs[x] = fx - xs[x];
+    }
+    const elev = this.elev, cw = COARSE.w;
     for (let y = 0; y < th; y++) {
       const fy = Math.min(COARSE.h - 1.001, Math.max(0, oy + (y + 0.5) * sy - 0.5));
-      const y0 = Math.floor(fy), ty = fy - y0;
+      const y0 = Math.floor(fy), ty = fy - y0, uy = 1 - ty;
+      const r0 = y0 * cw, r1 = r0 + cw;
       const o = (row * th + y) * W + col * tw;
       for (let x = 0; x < tw; x++) {
-        const fx = Math.min(COARSE.w - 1.001, Math.max(0, ox + (x + 0.5) * sx - 0.5));
-        const x0 = Math.floor(fx), tx = fx - x0;
-        const a = g[y0 * COARSE.w + x0], b = g[y0 * COARSE.w + x0 + 1], c2 = g[(y0 + 1) * COARSE.w + x0], d = g[(y0 + 1) * COARSE.w + x0 + 1];
-        this.elev[o + x] = (a * (1 - tx) + b * tx) * (1 - ty) + (c2 * (1 - tx) + d * tx) * ty + off;
+        const x0 = xs[x], tx = txs[x], ux = 1 - tx;
+        elev[o + x] = (g[r0 + x0] * ux + g[r0 + x0 + 1] * tx) * uy + (g[r1 + x0] * ux + g[r1 + x0 + 1] * tx) * ty + off;
       }
     }
   }
