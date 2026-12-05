@@ -12,7 +12,7 @@ import * as THREE from 'three';
 import { COMMON } from './shaders';
 import { overtureTile } from './overture';
 import { fetchCanopy } from './canopy';
-import { buildTile, GROUND_N, type BuildInput, type BuildOutput } from './detailBuild';
+import { buildTile, decodeImage, GROUND_N, type BuildInput, type BuildOutput } from './detailBuild';
 import type { Scene } from './scene';
 import { stats } from './stats';
 import { Cancelled, hostOf, loads } from './loadQueue';
@@ -55,9 +55,17 @@ function buildOffThread(input: BuildInput): Promise<BuildOutput> {
       };
     } catch { worker = null; }
   }
-  if (!worker) return Promise.resolve(buildTile(input));
+  if (!worker) return (input.roofJpg ? decodeImage(input.roofJpg) : Promise.resolve(null)).then((roofImg) => buildTile({ ...input, roofJpg: null, roofImg }));
   const id = nextId++;
-  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }); });
+  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }, input.roofJpg ? [input.roofJpg] : []); });
+}
+
+/** USGS aerial photo of a z14 tile (US only; ~1.9 m/px), for roof colours. */
+const ROOF_PX = 1024;
+function roofPhotoUrl(x: number, y: number) {
+  const M = 40075016.686, w = M / 2 ** Z;
+  const bbox = [x * w - M / 2, M / 2 - (y + 1) * w, (x + 1) * w - M / 2, M / 2 - y * w].map((v) => v.toFixed(2)).join(',');
+  return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export?bbox=${bbox}&bboxSR=3857&imageSR=3857&size=${ROOF_PX},${ROOF_PX}&format=jpg&f=image`;
 }
 
 // Positions are (x, height above the ground, z) in metres from the tile's
@@ -89,12 +97,15 @@ void main() {
   float g = mapGround(a.xz, aGround);
   // A building under ~1.5 px across dissolves (the imagery shows its roof).
   float dist = max(1.0, length(vec3(a.x, g * uExag, a.z) - uEye));
-  vKeep = smoothstep(1.0, 2.0, aSize / (uPixelAngle * dist));
+  vKeep = smoothstep(1.0, 2.0, abs(aSize) / (uPixelAngle * dist));
   // Out towards the edge of what's loaded, buildings thin out by distance
   // (not tile by tile), so the block's edge never shows.
   vKeep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, length(a.xz - uEye.xz));
   if (vKeep <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
-  vec4 w = modelMatrix * vec4(position.x, g * uExag + position.y, position.z, 1.0);
+  vec4 w = modelMatrix * vec4(position.x, 0.0, position.z, 1.0);
+  // Bridges (aSize < 0): each vertex at its own deck height, never under the drawn ground.
+  if (aSize < 0.0) g = max(aGround, mapGround(w.xz, -1.0e4) + 0.25);
+  w.y = g * uExag + position.y;
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
   vPos = w.xyz;
@@ -135,7 +146,7 @@ void main() {
   if (!gl_FrontFacing) n = -n;
   vec3 albedo = vCol;
   vec3 glowC = vec3(0.0);
-  if (vFacade.x >= 0.0 && vFacade.y > 3.0) {
+  if (vFacade.x >= 0.0 && vFacade.y > 0.6) {
     vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
     vec2 f = fract(cell);
     float win = step(0.18, f.x) * step(f.x, 0.82) * step(0.25, f.y) * step(f.y, 0.85);
@@ -275,6 +286,7 @@ export class Detail {
   private bufs = new Map<string, Promise<ArrayBuffer | null>>();
   private extra = new Map<string, Promise<ArrayBuffer | null>>();
   private canopy = new Map<string, Promise<Uint8Array | null>>();
+  private photos = new Map<string, Promise<ArrayBuffer | null>>();
   private pending = new Set<string>();
   private frame = 0;
   private last = 0;
@@ -296,8 +308,8 @@ export class Detail {
     return 200 - 25 * ring + this.scene.viewPriority(ax, az, bx, bz, 600);
   }
   /** Fetch through the shared queue. */
-  private queued<T>(kind: string, x: number, y: number, url: string, get: () => Promise<T>) {
-    return loads.add(`detail:${kind}:${x}/${y}`, hostOf(url), () => this.prio(x, y), get);
+  private queued<T>(kind: string, x: number, y: number, url: string, get: () => Promise<T>, host = hostOf(url), bias = 0) {
+    return loads.add(`detail:${kind}:${x}/${y}`, host, () => { const p = this.prio(x, y); return p == null ? null : p + bias; }, get);
   }
 
   private fetchTile(x: number, y: number) {
@@ -365,10 +377,15 @@ export class Detail {
   }
 
   private async build(x: number, y: number, withTrees: boolean): Promise<Tile | null> {
-    const [buf, extraBuf, cover] = await Promise.all([
+    const [buf, extraBuf, cover, photo] = await Promise.all([
       this.fetchTile(x, y),
       this.cached(this.extra, x, y, () => this.queued('overture', x, y, 'https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/', () => overtureTile(x, y))),
       withTrees ? this.cached(this.canopy, x, y, () => this.queued('canopy', x, y, '/api/canopy', () => fetchCanopy(x, y))) : null,
+      this.cached(this.photos, x, y, () => {
+        const url = roofPhotoUrl(x, y);
+        // Slow (a rendered export): its own slots, after the ground imagery from the same server.
+        return this.queued('photo', x, y, url, () => fetch(url).then((r) => (r.ok && (r.headers.get('content-type') ?? '').includes('image') ? r.arrayBuffer() : null)).catch(() => null), 'usgs-export', -60);
+      }),
     ]);
     const far = this.scene.farField;
     if (!far) return null;
@@ -388,7 +405,8 @@ export class Detail {
     if (!buf && !extraBuf && !(withTrees && cover)) return tile;
     // Parsing, triangulating and placing run in a worker; the ground it needs
     // is sampled here on a grid.
-    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground: this.groundGrid(x, y) });
+    // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
+    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground: this.groundGrid(x, y), roofJpg: photo ? photo.slice(0) : null });
     if (!this.scene.farField) return null;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
     const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;

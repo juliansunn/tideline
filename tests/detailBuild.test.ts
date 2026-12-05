@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildTile, GROUND_N, MAX_TREES } from '../src/sim/detailBuild';
+import { buildTile, GROUND_N, MAX_TREES, minRect, pitchedRoof, roofColour } from '../src/sim/detailBuild';
 import { CANOPY_PX } from '../src/sim/canopy';
 
 // Santa Cruz z14 tile; metres per degree as the local frame has them.
@@ -44,5 +44,44 @@ describe('buildTile', () => {
     const cover = new Uint8Array(CANOPY_PX * CANOPY_PX).fill(60);
     const o = buildTile({ ...base, cover, ground: grid(() => NaN) });
     expect(o.trees).toEqual([]);
+  });
+});
+
+describe('house roofs', () => {
+  // A 20 × 10 m rectangle turned 30°.
+  const c = Math.cos(Math.PI / 6), s = Math.sin(Math.PI / 6);
+  const rect = [[-10, -5], [10, -5], [10, 5], [-10, 5], [-10, -5]].map(([x, z]) => ({ x: 50 + x * c - z * s, z: 80 + x * s + z * c }));
+
+  it('finds the rectangle a footprint fills, long side first', () => {
+    const r = minRect(rect);
+    expect(r.a).toBeCloseTo(10, 6);
+    expect(r.b).toBeCloseTo(5, 6);
+    expect(r.cx).toBeCloseTo(50, 6);
+    expect(r.cz).toBeCloseTo(80, 6);
+    expect(Math.abs(r.ux * c + r.uz * s)).toBeCloseTo(1, 6);
+  });
+
+  it('pitches the roof from the eaves to a ridge along the long side', () => {
+    const r = minRect(rect);
+    for (const hip of [true, false]) {
+      const { roof, gable } = pitchedRoof(r, 3, 0.5, hip, 0);
+      const ys = roof.filter((_, k) => k % 3 === 1);
+      expect(Math.min(...ys)).toBeCloseTo(3, 6);
+      expect(Math.max(...ys)).toBeCloseTo(3 + 5 * 0.5, 6); // half the width × slope
+      expect(roof.length % 9).toBe(0);
+      expect(gable.length).toBe(hip ? 0 : 18);
+    }
+  });
+
+  it('colours a roof from the photo inside its footprint, not the yard round it', () => {
+    const w = 64, data = new Uint8ClampedArray(w * w * 4);
+    for (let j = 0; j < w; j++) for (let i = 0; i < w; i++) {
+      const roof = i >= 16 && i < 48 && j >= 16 && j < 48;
+      data.set(roof ? [180, 60, 40, 255] : [40, 120, 40, 255], (j * w + i) * 4);
+    }
+    const ring = [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75], [0.25, 0.25]].map(([x, y]) => ({ x, y }));
+    const col = roofColour({ data, w, h: w }, ring)!;
+    expect(col[0]).toBeGreaterThan(col[1] * 4); // red tile, not green lawn
+    expect(roofColour({ data: new Uint8ClampedArray(w * w * 4), w, h: w }, ring)).toBeNull(); // no photo
   });
 });

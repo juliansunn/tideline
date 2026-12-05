@@ -9,6 +9,7 @@ import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import { ShapeUtils, Vector2 } from 'three';
 import { CANOPY_PX, canopySpots } from './canopy';
+import { offsetLine, roadStyle } from './roads';
 
 const Z = 14;
 const D = Math.PI / 180;
@@ -26,7 +27,106 @@ const hex = (c: string): [number, number, number] => { const n = parseInt(c.slic
 // sRGB hex → linear, as THREE.Color.set does with colour management on.
 const lin = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
 const colour = (c: string) => hex(c).map(lin) as [number, number, number];
-const WALLS = ['#d9d2c5', '#cfc6b6', '#e3ddd2', '#c2b8a8', '#d6cbbb', '#bfb6ab', '#e8e2d8'].map(colour);
+// Painted walls: stucco, siding and brick-ish neutrals (walls barely show from above, so no data for them).
+const WALLS = ['#e6e1d6', '#d9d2c5', '#cfc6b6', '#c9bda8', '#bfb6ab', '#d8d4cc', '#b9c0c4', '#c8cfc4', '#e8dcc4', '#a89f94', '#ece9e2'].map(colour);
+const CONCRETE = colour('#b4b0a8');
+/** Roof photo colour → albedo: the photo already has the sun in it, the shader lights it again. */
+const ROOF_GAIN = 1.1;
+
+/** A decoded aerial photo of the whole tile (RGBA rows from the north-west, Web Mercator so tile fractions map linearly). */
+export type Img = { data: Uint8ClampedArray; w: number; h: number };
+
+/** Decode a JPEG/PNG to pixels (worker or main thread). */
+export async function decodeImage(buf: ArrayBuffer): Promise<Img | null> {
+  try {
+    const bmp = await createImageBitmap(new Blob([buf]));
+    const c = new OffscreenCanvas(bmp.width, bmp.height);
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    ctx.drawImage(bmp, 0, 0);
+    bmp.close();
+    return { data: ctx.getImageData(0, 0, c.width, c.height).data, w: c.width, h: c.height };
+  } catch {
+    return null;
+  }
+}
+
+/** A roof's colour (linear) from the photo: the middle half by brightness of
+ *  the pixels inside the footprint shrunk towards its centre (keeps off eaves,
+ *  shadows and the yard). Ring in tile fractions. Null where the photo has nothing. */
+export function roofColour(img: Img, ring: Pt[]): [number, number, number] | null {
+  let cx = 0, cy = 0;
+  const n = ring.length > 1 && ring[0].x === ring[ring.length - 1].x && ring[0].y === ring[ring.length - 1].y ? ring.length - 1 : ring.length;
+  for (let k = 0; k < n; k++) { cx += ring[k].x; cy += ring[k].y; }
+  cx /= n; cy /= n;
+  const s = ring.map((p) => ({ x: (cx + (p.x - cx) * 0.7) * img.w, y: (cy + (p.y - cy) * 0.7) * img.h }));
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of s) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
+  const i0 = Math.max(0, Math.floor(x0)), j0 = Math.max(0, Math.floor(y0)), i1 = Math.min(img.w - 1, Math.floor(x1)), j1 = Math.min(img.h - 1, Math.floor(y1));
+  const step = Math.max(1, Math.ceil(Math.sqrt(((i1 - i0 + 1) * (j1 - j0 + 1)) / 600)));
+  const px: number[][] = [];
+  const take = (i: number, j: number) => {
+    const o = (j * img.w + i) * 4, r = img.data[o], g = img.data[o + 1], b = img.data[o + 2];
+    if (Math.max(r, g, b) < 10) return; // no photo here
+    px.push([0.3 * r + 0.59 * g + 0.11 * b, r, g, b]);
+  };
+  for (let j = j0; j <= j1; j += step) for (let i = i0; i <= i1; i += step) if (insideRing(i + 0.5, j + 0.5, s)) take(i, j);
+  if (px.length < 3) {
+    const i = Math.floor(cx * img.w), j = Math.floor(cy * img.h);
+    if (i < 0 || j < 0 || i >= img.w || j >= img.h) return null;
+    take(i, j);
+  }
+  if (!px.length) return null;
+  px.sort((a, b) => a[0] - b[0]);
+  const a = Math.floor(px.length * 0.25), b = Math.max(a + 1, Math.ceil(px.length * 0.75));
+  const out: [number, number, number] = [0, 0, 0];
+  for (let k = a; k < b; k++) for (let c = 0; c < 3; c++) out[c] += lin(px[k][c + 1] / 255);
+  return out.map((v) => (v / (b - a)) * ROOF_GAIN) as [number, number, number];
+}
+
+/** Smallest rectangle around points (x, z): centre, unit axis u (the long side), half-lengths a ≥ b. */
+export type Rect = { cx: number; cz: number; ux: number; uz: number; a: number; b: number };
+export function minRect(pts: Array<{ x: number; z: number }>): Rect {
+  let best: Rect | null = null, bestA = Infinity;
+  for (let k = 0; k < pts.length - 1; k++) {
+    let ux = pts[k + 1].x - pts[k].x, uz = pts[k + 1].z - pts[k].z;
+    const l = Math.hypot(ux, uz);
+    if (l < 1e-6) continue;
+    ux /= l; uz /= l;
+    let s0 = Infinity, s1 = -Infinity, t0 = Infinity, t1 = -Infinity;
+    for (const p of pts) {
+      const s = p.x * ux + p.z * uz, t = -p.x * uz + p.z * ux;
+      s0 = Math.min(s0, s); s1 = Math.max(s1, s); t0 = Math.min(t0, t); t1 = Math.max(t1, t);
+    }
+    const area = (s1 - s0) * (t1 - t0);
+    if (area < bestA) {
+      bestA = area;
+      const sm = (s0 + s1) / 2, tm = (t0 + t1) / 2;
+      const r = { cx: sm * ux - tm * uz, cz: sm * uz + tm * ux, ux, uz, a: (s1 - s0) / 2, b: (t1 - t0) / 2 };
+      // Long side first.
+      best = r.a >= r.b ? r : { cx: r.cx, cz: r.cz, ux: -uz, uz: ux, a: r.b, b: r.a };
+    }
+  }
+  return best ?? { cx: pts[0]?.x ?? 0, cz: pts[0]?.z ?? 0, ux: 1, uz: 0, a: 0, b: 0 };
+}
+
+/** A pitched roof over a rectangle: eaves at height eave (overhanging by over),
+ *  ridge along the long side, slope tan. Hipped (four slopes) or gabled (two
+ *  slopes and two wall-coloured gable ends). Triangles as x, y, z lists. */
+export function pitchedRoof(r: Rect, eave: number, tan: number, hip: boolean, over = 0.35) {
+  const vx = -r.uz, vz = r.ux;
+  const P = (s: number, t: number, y: number) => [r.cx + r.ux * s + vx * t, y, r.cz + r.uz * s + vz * t];
+  const A = r.a + over, B = r.b + over, ye = eave - over * tan, yr = eave + r.b * tan;
+  const roof: number[] = [], gable: number[] = [];
+  const tri = (out: number[], ...p: number[][]) => { for (const q of p) out.push(...q); };
+  const quad = (out: number[], a: number[], b: number[], c: number[], d: number[]) => { tri(out, a, b, c); tri(out, a, c, d); };
+  const L = hip ? Math.max(0, A - B) : A;
+  for (const sd of [1, -1]) quad(roof, P(-A, sd * B, ye), P(A, sd * B, ye), P(L, 0, yr), P(-L, 0, yr));
+  for (const e of [1, -1]) {
+    if (hip) tri(roof, P(e * A, B, ye), P(e * A, -B, ye), P(e * L, 0, yr));
+    else tri(gable, P(e * r.a, r.b, eave), P(e * r.a, -r.b, eave), P(e * r.a, 0, yr));
+  }
+  return { roof, gable };
+}
 
 /** Overture features worth adding next to the OpenStreetMap ones: footprints from other sources. */
 export function isExtraBuilding(props: Record<string, unknown>) {
@@ -92,6 +192,9 @@ export type BuildInput = {
   exag: number;
   /** ground height (m) on a GROUND_N² grid over the tile (u east, v south as tile fractions); NaN where unknown */
   ground: Float32Array;
+  /** aerial photo of the tile, for roof colours: encoded (decoded in the worker) or decoded */
+  roofJpg?: ArrayBuffer | null;
+  roofImg?: Img | null;
 };
 export type Buildings = { position: Float32Array; normal: Float32Array; color: Float32Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array };
 export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32Array; aRank: Float32Array };
@@ -107,6 +210,91 @@ function hsl(h: number, s: number, l: number): [number, number, number] {
   const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
   const f = (t: number) => { t = (t + 1) % 1; return t < 1 / 6 ? p + (q - p) * 6 * t : t < 0.5 ? q : t < 2 / 3 ? p + (q - p) * (2 / 3 - t) * 6 : p; };
   return [lin(f(h + 1 / 3)), lin(f(h)), lin(f(h - 1 / 3))];
+}
+
+type Sink = {
+  ext: number;
+  mx: (px: number, ext: number) => number; mz: (py: number, ext: number) => number;
+  ground: (px: number, py: number, ext: number) => number | null;
+  exag: number;
+  pos: number[]; col: number[]; fac: number[]; gnd: number[]; anc: number[]; siz: number[];
+};
+
+/** Bridges from the OpenMapTiles transportation layer as decks in the air:
+ *  a deck as wide as the road (roads.ts), parapets, and piers where it's high
+ *  over the ground or water. The deck runs straight between the heights of the
+ *  ground at its two ends (one end in the next tile: level with the other).
+ *  Vertices are absolute (aGround = deck height, aSize < 0: see BUILDING_VS),
+ *  never below the drawn ground. */
+function addBridges(vt: VectorTile | null, k: Sink) {
+  const tl = vt?.layers.transportation;
+  if (!tl) return;
+  const { ext, mx, mz, ground, exag } = k;
+  const add = (x: number, y: number, z: number, deck: number, c: readonly number[], ax: number, az: number, size: number) => {
+    k.pos.push(x, y, z); k.col.push(c[0], c[1], c[2]); k.fac.push(-1, -1); k.gnd.push(deck); k.anc.push(ax, az); k.siz.push(-size);
+  };
+  const inside = (q: Pt) => q.x > 8 && q.y > 8 && q.x < ext - 8 && q.y < ext - 8;
+  for (let i = 0; i < tl.length; i++) {
+    const f = tl.feature(i);
+    if (f.type !== 2) continue;
+    const p = f.properties as Record<string, unknown>;
+    if (p.brunnel !== 'bridge') continue;
+    const st = roadStyle({ ...p, brunnel: undefined });
+    if (!st) continue;
+    // Decks read lighter than the road: weathered asphalt over concrete, seen from the side.
+    const top = st.rgb[0] < 100 ? colour('#8d8c87') : st.rgb.map((v) => lin(v / 255) * 0.9);
+    const half = st.w / 2 + 0.5;
+    for (const line of f.loadGeometry() as Pt[][]) {
+      if (line.length < 2) continue;
+      const g = (q: Pt) => ground(q.x, q.y, ext);
+      const end = (q: Pt) => (inside(q) ? Math.max(0.5, g(q) ?? 0.5) + 0.3 : null);
+      let h0 = end(line[0]), h1 = end(line[line.length - 1]);
+      h0 ??= h1 ?? 6; h1 ??= h0;
+      const M = line.map((q) => ({ x: mx(q.x, ext), y: mz(q.y, ext) }));
+      const at = [0];
+      for (let j = 1; j < M.length; j++) at.push(at[j - 1] + Math.hypot(M[j].x - M[j - 1].x, M[j].y - M[j - 1].y));
+      const len = at[at.length - 1] || 1;
+      const deck = M.map((_, j) => Math.max(h0 + ((h1 - h0) * at[j]) / len, (g(line[j]) ?? -Infinity) + 0.3));
+      const Lf = offsetLine(M, half), Rt = offsetLine(M, -half);
+      const mid = M[Math.floor(M.length / 2)];
+      const size = Math.max(15, Math.min(len, 200) * 0.5);
+      for (let j = 0; j < M.length - 1; j++) {
+        const qx = (line[j].x + line[j + 1].x) / 2, qy = (line[j].y + line[j + 1].y) / 2;
+        if (qx < 0 || qy < 0 || qx >= ext || qy >= ext) continue; // the neighbouring tile draws it
+        const d0 = deck[j], d1 = deck[j + 1];
+        const A = Lf[j], B = Lf[j + 1], C = Rt[j + 1], E = Rt[j];
+        // deck
+        add(A.x, 0, A.y, d0, top, mid.x, mid.y, size); add(B.x, 0, B.y, d1, top, mid.x, mid.y, size); add(C.x, 0, C.y, d1, top, mid.x, mid.y, size);
+        add(A.x, 0, A.y, d0, top, mid.x, mid.y, size); add(C.x, 0, C.y, d1, top, mid.x, mid.y, size); add(E.x, 0, E.y, d0, top, mid.x, mid.y, size);
+        // edges: the deck's side and a parapet in one
+        for (const [S, T] of [[A, B], [E, C]]) {
+          add(S.x, -1.4, S.y, d0, CONCRETE, mid.x, mid.y, size); add(T.x, -1.4, T.y, d1, CONCRETE, mid.x, mid.y, size); add(T.x, 0.9, T.y, d1, CONCRETE, mid.x, mid.y, size);
+          add(S.x, -1.4, S.y, d0, CONCRETE, mid.x, mid.y, size); add(T.x, 0.9, T.y, d1, CONCRETE, mid.x, mid.y, size); add(S.x, 0.9, S.y, d0, CONCRETE, mid.x, mid.y, size);
+        }
+      }
+      // piers every ~35 m where the deck is well above what's under it
+      for (let s = 17; s < len - 5; s += 35) {
+        let j = 0;
+        while (j < at.length - 2 && at[j + 1] < s) j++;
+        const t = (s - at[j]) / (at[j + 1] - at[j] || 1);
+        const px = line[j].x + (line[j + 1].x - line[j].x) * t, py = line[j].y + (line[j + 1].y - line[j].y) * t;
+        if (px < 0 || py < 0 || px >= ext || py >= ext) continue;
+        const d = deck[j] + (deck[j + 1] - deck[j]) * t;
+        const under = Math.max(-8, g({ x: px, y: py }) ?? 0);
+        if (d - Math.max(0, under) < 2.5) continue;
+        let ux = M[j + 1].x - M[j].x, uz = M[j + 1].y - M[j].y;
+        const l = Math.hypot(ux, uz) || 1;
+        ux /= l; uz /= l;
+        const cx = mx(px, ext), cz = mz(py, ext), a = 0.8, b = half * 0.6, y0 = -(d - under) * exag - 1;
+        const cs = [[a, b], [a, -b], [-a, -b], [-a, b]].map(([s1, t1]) => ({ x: cx + ux * s1 - uz * t1, z: cz + uz * s1 + ux * t1 }));
+        for (let m = 0; m < 4; m++) {
+          const S = cs[m], T = cs[(m + 1) % 4];
+          add(S.x, y0, S.z, d, CONCRETE, mid.x, mid.y, size); add(T.x, y0, T.z, d, CONCRETE, mid.x, mid.y, size); add(T.x, -1.4, T.z, d, CONCRETE, mid.x, mid.y, size);
+          add(S.x, y0, S.z, d, CONCRETE, mid.x, mid.y, size); add(T.x, -1.4, T.z, d, CONCRETE, mid.x, mid.y, size); add(S.x, -1.4, S.z, d, CONCRETE, mid.x, mid.y, size);
+        }
+      }
+    }
+  }
 }
 
 export function buildTile(inp: BuildInput): BuildOutput {
@@ -137,7 +325,12 @@ export function buildTile(inp: BuildInput): BuildOutput {
   };
   const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
   let nb = 0;
-  type Pick = { top: number; minH: number; colour?: unknown };
+  /** known: the height was mapped (not a default); flat: mapped as a flat roof */
+  type Pick = { top: number; minH: number; colour?: unknown; roofColour?: unknown; known: boolean; flat?: boolean };
+  const img = inp.roofImg ?? null;
+  const push = (tris: number[], c: readonly number[], base: number, ax0: number, az0: number, size: number) => {
+    for (let k = 0; k < tris.length; k += 3) { pos.push(tris[k], tris[k + 1], tris[k + 2]); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(base); anc.push(ax0, az0); siz.push(size); }
+  };
   const addLayer = (bl: VectorTile['layers'][string] | undefined, pick: (p: Record<string, unknown>) => Pick | null) => {
     if (!bl) return;
     const ext = bl.extent;
@@ -167,9 +360,24 @@ export function buildTile(inp: BuildInput): BuildOutput {
         let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity;
         for (const p of ring) { bx0 = Math.min(bx0, mx(p.x, ext)); bx1 = Math.max(bx1, mx(p.x, ext)); bz0 = Math.min(bz0, mz(p.y, ext)); bz1 = Math.max(bz1, mz(p.y, ext)); }
         const size = Math.max(Math.hypot(bx1 - bx0, bz1 - bz0) * 0.7, top * inp.exag * 0.7);
-        const wall = typeof pk.colour === 'string' && pk.colour.startsWith('#') ? colour(pk.colour) : WALLS[Math.floor(hash(nb + i * 0.37) * WALLS.length)];
-        const roof = wall.map((v) => v * 0.78);
-        const y0 = minH ? minH : -4, y1 = Math.max(top, minH + 2);
+        const seed = nb + i * 0.37;
+        const wall = typeof pk.colour === 'string' && pk.colour.startsWith('#') ? colour(pk.colour) : WALLS[Math.floor(hash(seed) * WALLS.length)];
+        const mapped = typeof pk.roofColour === 'string' && pk.roofColour.startsWith('#') ? colour(pk.roofColour) : null;
+        const roof = mapped ?? (img && roofColour(img, frac)) ?? wall.map((v) => v * 0.78);
+        // Houses: small, plain, about rectangular, height not mapped as tall →
+        // a pitched roof (hipped or gabled) over walls one or two storeys high.
+        const M = ring.map((p) => ({ x: mx(p.x, ext), z: mz(p.y, ext) }));
+        const area = Math.abs(ringArea(M.map((p) => ({ x: p.x, y: p.z }))));
+        let pitched: { roof: number[]; gable: number[] } | null = null, eave = 0;
+        if (!pk.flat && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= 600 && (!pk.known || top <= 14)) {
+          const r = minRect(M);
+          if (area / (4 * r.a * r.b) > 0.8 && r.b > 2) {
+            const tan = Math.tan((20 + 14 * hash(seed * 3.3)) * D);
+            eave = pk.known ? Math.max(2.6, top - r.b * tan) : hash(seed * 1.9) < 0.3 ? 5.8 : 3.1;
+            pitched = pitchedRoof(r, eave, tan, hash(seed * 2.7) < 0.6);
+          }
+        }
+        const y0 = minH ? minH : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
         let along = 0;
         for (let k = 0; k < ring.length - 1; k++) {
           const ax = mx(ring[k].x, ext), az = mz(ring[k].y, ext), bx = mx(ring[k + 1].x, ext), bz = mz(ring[k + 1].y, ext);
@@ -179,6 +387,11 @@ export function buildTile(inp: BuildInput): BuildOutput {
           along += len;
           const shade = 0.85 + 0.15 * hash(nb * 7 + k);
           for (let v = 0; v < 6; v++) { col.push(wall[0] * shade, wall[1] * shade, wall[2] * shade); gnd.push(base); anc.push(ax0, az0); siz.push(size); }
+        }
+        if (pitched) {
+          push(pitched.roof, roof, base, ax0, az0, size);
+          push(pitched.gable, wall, base, ax0, az0, size);
+          continue;
         }
         const contour = ring.map((p) => new Vector2(p.x, p.y));
         const holes = poly.holes.map((h) => h.map((p) => new Vector2(p.x, p.y)));
@@ -195,8 +408,12 @@ export function buildTile(inp: BuildInput): BuildOutput {
       }
     }
   };
-  addLayer(vt?.layers.building, (p) => (p.hide_3d ? null : { top: Number(p.render_height ?? 6), minH: Number(p.render_min_height ?? 0), colour: p.colour }));
-  addLayer(ov?.layers.building, (p) => (isExtraBuilding(p) ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0 } : null));
+  // OpenMapTiles' render_height is 5 when nothing is mapped.
+  addLayer(vt?.layers.building, (p) => (p.hide_3d ? null : { top: Number(p.render_height ?? 6), minH: Number(p.render_min_height ?? 0), colour: p.colour, known: p.render_height != null && Number(p.render_height) !== 5 }));
+  addLayer(ov?.layers.building, (p) => (isExtraBuilding(p)
+    ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0, colour: p.facade_color, roofColour: p.roof_color, known: Number(p.height) > 0 || Number(p.num_floors) > 0, flat: p.roof_shape === 'flat' }
+    : null));
+  addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz });
   if (pos.length) {
     const position = new Float32Array(pos);
     out.buildings = {
