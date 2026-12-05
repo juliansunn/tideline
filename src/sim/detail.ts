@@ -305,7 +305,7 @@ function mergeTree(trunk: THREE.BufferGeometry, crown: THREE.BufferGeometry) {
   const colours = [new THREE.Color(0x5a4636).multiplyScalar(0.5), new THREE.Color(1, 1, 1)];
   const pos: number[] = [], nrm: number[] = [], col: number[] = [];
   parts.forEach((g, i) => {
-    g.computeVertexNormals();
+    if (!g.attributes.normal) g.computeVertexNormals(); // the shapes' own normals are smooth: soft, leafy shading
     pos.push(...(g.attributes.position.array as Float32Array));
     nrm.push(...(g.attributes.normal.array as Float32Array));
     for (let k = 0; k < g.attributes.position.count; k++) col.push(colours[i].r, colours[i].g, colours[i].b);
@@ -316,13 +316,46 @@ function mergeTree(trunk: THREE.BufferGeometry, crown: THREE.BufferGeometry) {
   out.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   return out;
 }
+/** Push vertices in or out by a little noise of their position (shared corners move together), normals left round. */
+function lumpy(g: THREE.BufferGeometry, amount: number, seed: number) {
+  const p = g.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const n = Math.sin(x * 37.1 + y * 17.3 + z * 29.7 + seed * 5.1) * 43758.5453;
+    const k = 1 + amount * ((n - Math.floor(n)) * 2 - 1);
+    p.setXYZ(i, x * k, y * k, z * k);
+  }
+  return g;
+}
+/** Non-indexed copies of several geometries (positions and normals) as one. */
+function mergeGeoms(gs: THREE.BufferGeometry[]) {
+  const pos: number[] = [], nrm: number[] = [];
+  for (const g0 of gs) {
+    const g = g0.index ? g0.toNonIndexed() : g0;
+    pos.push(...(g.attributes.position.array as Float32Array));
+    nrm.push(...(g.attributes.normal.array as Float32Array));
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  return out;
+}
 let treeShapes: THREE.BufferGeometry[] | null = null;
 const shapes = () => (treeShapes ??= (() => {
-  const trunk = new THREE.CylinderGeometry(0.05, 0.07, 0.3, 5).translate(0, 0.15, 0);
-  return [
-    mergeTree(trunk, new THREE.ConeGeometry(0.34, 0.85, 7).translate(0, 0.62, 0)),
-    mergeTree(trunk, new THREE.IcosahedronGeometry(0.36, 0).scale(1, 0.85, 1).translate(0, 0.62, 0)),
-  ];
+  const trunk = new THREE.CylinderGeometry(0.035, 0.055, 0.35, 5).translate(0, 0.175, 0);
+  // Conifer: three tiers, each a little narrower, overlapping.
+  const tiers = mergeGeoms([
+    new THREE.ConeGeometry(0.34, 0.5, 9).translate(0, 0.45, 0),
+    new THREE.ConeGeometry(0.27, 0.42, 9).translate(0, 0.68, 0),
+    new THREE.ConeGeometry(0.17, 0.34, 9).translate(0, 0.88, 0),
+  ]);
+  // Broadleaf: a lumpy main crown with two smaller lobes, so the outline isn't a ball.
+  const lobes = mergeGeoms([
+    lumpy(new THREE.IcosahedronGeometry(0.32, 1), 0.12, 1).scale(1, 0.8, 1).translate(0, 0.62, 0),
+    lumpy(new THREE.IcosahedronGeometry(0.2, 1), 0.15, 2).translate(0.17, 0.55, 0.08),
+    lumpy(new THREE.IcosahedronGeometry(0.19, 1), 0.15, 3).translate(-0.12, 0.6, -0.16),
+  ]);
+  return [mergeTree(trunk, tiers), mergeTree(trunk, lobes)];
 })());
 
 const NO_MAP = { uGround: { value: null }, uGOn: { value: 0 }, uGSize: { value: 2 } };

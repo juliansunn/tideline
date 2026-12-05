@@ -11,6 +11,8 @@ import { ShapeUtils, Vector2 } from 'three';
 import { CANOPY_PX, canopySpots } from './canopy';
 import { offsetLine, roadStyle } from './roads';
 import { minRect, type Rect } from './geom';
+import { maskVector, OpenMask, photoTrees, treeLike } from './treeSpots';
+import { insetRing } from './sports';
 export { minRect, type Rect } from './geom';
 
 const Z = 14;
@@ -34,6 +36,8 @@ const WALLS = ['#e6e1d6', '#d9d2c5', '#cfc6b6', '#c9bda8', '#bfb6ab', '#d8d4cc',
 const CONCRETE = colour('#b4b0a8');
 /** Roof photo colour → albedo: the photo already has the sun in it, the shader lights it again. */
 const ROOF_GAIN = 1.1;
+/** Canopy photo colour → crown albedo: the photo's canopy is darkened by its own shade, which the shader adds back. */
+const TREE_GAIN = 2.7;
 
 /** A decoded aerial photo of the whole tile (RGBA rows from the north-west, Web Mercator so tile fractions map linearly). */
 export type Img = { data: Uint8ClampedArray; w: number; h: number };
@@ -69,6 +73,7 @@ export function roofColour(img: Img, ring: Pt[]): [number, number, number] | nul
   const take = (i: number, j: number) => {
     const o = (j * img.w + i) * 4, r = img.data[o], g = img.data[o + 1], b = img.data[o + 2];
     if (Math.max(r, g, b) < 10) return; // no photo here
+    if (treeLike(r, g, b) > 0.4) return; // a tree over the roof
     px.push([0.3 * r + 0.59 * g + 0.11 * b, r, g, b]);
   };
   for (let j = j0; j <= j1; j += step) for (let i = i0; i <= i1; i += step) if (insideRing(i + 0.5, j + 0.5, s)) take(i, j);
@@ -82,7 +87,12 @@ export function roofColour(img: Img, ring: Pt[]): [number, number, number] | nul
   const a = Math.floor(px.length * 0.25), b = Math.max(a + 1, Math.ceil(px.length * 0.75));
   const out: [number, number, number] = [0, 0, 0];
   for (let k = a; k < b; k++) for (let c = 0; c < 3; c++) out[c] += lin(px[k][c + 1] / 255);
-  return out.map((v) => (v / (b - a)) * ROOF_GAIN) as [number, number, number];
+  const c = out.map((v) => (v / (b - a)) * ROOF_GAIN) as [number, number, number];
+  // Most roofs are near grey (shingle, tar, metal); the photo's colour cast
+  // reads as olive on them. Pull towards grey, but keep red tile red.
+  if (c[0] > c[1] * 1.35 && c[0] > c[2] * 1.5) return c;
+  const L = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  return c.map((v) => L + (v - L) * 0.45) as [number, number, number];
 }
 
 /** A pitched roof over a rectangle: eaves at height eave (overhanging by over),
@@ -328,6 +338,51 @@ export function lampsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
   return out.length ? new Float32Array(out) : null;
 }
 
+/** A box's top and sides (triangles as x, y, z lists): centred at (cx, cz), axes (ux, uz) and its normal, half sizes hw × hd. */
+function box(cx: number, cz: number, ux: number, uz: number, hw: number, hd: number, y0: number, y1: number) {
+  const vx = -uz, vz = ux;
+  const P = (s: number, t: number, y: number) => [cx + ux * s * hw + vx * t * hd, y, cz + uz * s * hw + vz * t * hd];
+  const c = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  const out: number[] = [];
+  const quad = (a: number[], b: number[], cc: number[], d: number[]) => out.push(...a, ...b, ...cc, ...a, ...cc, ...d);
+  quad(P(-1, -1, y1), P(1, -1, y1), P(1, 1, y1), P(-1, 1, y1));
+  for (let k = 0; k < 4; k++) { const [s0, t0] = c[k], [s1, t1] = c[(k + 1) % 4]; quad(P(s0, t0, y0), P(s1, t1, y0), P(s1, t1, y1), P(s0, t0, y1)); }
+  return out;
+}
+
+/** A flat roof's parapet (outer walls carried up, an inner face, a cap) and,
+ *  on big roofs, a few rooftop units. M: the outline in metres (closed). */
+export function flatRoofDetail(M: { x: number; z: number }[], area: number, top: number, wall: readonly number[], seed: number,
+  emit: (tris: number[], c: readonly number[]) => void) {
+  const outer = M.map((p) => ({ x: p.x, y: p.z }));
+  const inner = insetRing(outer, 0.35);
+  if (inner.length !== outer.length) return;
+  const ph = 0.6 + 0.5 * hash(seed * 5.3), yt = top + ph;
+  const out: number[] = [], inn: number[] = [], cap: number[] = [];
+  for (let k = 0; k + 1 < outer.length; k++) {
+    const a = outer[k], b = outer[k + 1], c = inner[k], d = inner[k + 1];
+    out.push(a.x, top, a.y, b.x, top, b.y, b.x, yt, b.y, a.x, top, a.y, b.x, yt, b.y, a.x, yt, a.y);
+    inn.push(c.x, top, c.y, d.x, top, d.y, d.x, yt, d.y, c.x, top, c.y, d.x, yt, d.y, c.x, yt, c.y);
+    cap.push(a.x, yt, a.y, b.x, yt, b.y, d.x, yt, d.y, a.x, yt, a.y, d.x, yt, d.y, c.x, yt, c.y);
+  }
+  emit(out, wall);
+  emit(inn, wall.map((v) => v * 0.8));
+  emit(cap, wall.map((v) => Math.min(1, v * 1.05)));
+  if (area < 300) return;
+  const r = minRect(M);
+  const n = Math.min(8, Math.floor(area / 300));
+  const grey = 0.5 + 0.15 * hash(seed * 8.1);
+  const unit = [grey, grey * 1.01, grey * 1.03];
+  for (let k = 0, tries = 0; k < n && tries < n * 6; tries++) {
+    const s = (hash(seed * 3.7 + tries * 1.3) * 2 - 1) * (r.a - 3), t = (hash(seed * 6.1 + tries * 2.9) * 2 - 1) * (r.b - 3);
+    const cx = r.cx + r.ux * s - r.uz * t, cz = r.cz + r.uz * s + r.ux * t;
+    if (!insideRing(cx, cz, outer)) continue;
+    const hw = 0.8 + 1.4 * hash(seed + tries * 4.4), hd = 0.7 + 0.9 * hash(seed + tries * 7.7);
+    emit(box(cx, cz, r.ux, r.uz, hw, hd, top, top + 0.9 + 0.9 * hash(seed + tries)), unit);
+    k++;
+  }
+}
+
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
   const out: BuildOutput = { buildings: null, trees: [], lamps: null };
@@ -354,6 +409,10 @@ export function buildTile(inp: BuildInput): BuildOutput {
     const cell = roofs[Math.min(GRID - 1, Math.floor(v * GRID)) * GRID + Math.min(GRID - 1, Math.floor(u * GRID))];
     return cell?.some((r) => insideRing(u, v, r)) ?? false;
   };
+  // Where no tree may stand: roofs (below), roads, rails and sports grounds.
+  const open = new OpenMask();
+  const tileW = (lon1 - lon0) * sx;
+  maskVector(open, vt, tileW);
   const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
   let nb = 0;
   /** known: the height was mapped (not a default); flat: mapped as a flat roof */
@@ -387,6 +446,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
         for (const p of frac) { x0 = Math.min(x0, p.x); y0b = Math.min(y0b, p.y); x1 = Math.max(x1, p.x); y1b = Math.max(y1b, p.y); }
         for (let gy = Math.max(0, Math.floor(y0b * GRID)); gy <= Math.min(GRID - 1, Math.floor(y1b * GRID)); gy++)
           for (let gx = Math.max(0, Math.floor(x0 * GRID)); gx <= Math.min(GRID - 1, Math.floor(x1 * GRID)); gx++) roofs[gy * GRID + gx].push(frac);
+        open.ring(frac);
         // Size on screen is judged by the larger of the footprint's width and the height.
         let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity;
         for (const p of ring) { bx0 = Math.min(bx0, mx(p.x, ext)); bx1 = Math.max(bx1, mx(p.x, ext)); bz0 = Math.min(bz0, mz(p.y, ext)); bz1 = Math.max(bz1, mz(p.y, ext)); }
@@ -436,6 +496,8 @@ export function buildTile(inp: BuildInput): BuildOutput {
             anc.push(ax0, az0);
             siz.push(size);
           }
+        // Flat roofs of any size get a parapet; big ones the clutter real ones carry (air handlers, vents).
+        if (area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
       }
     }
   };
@@ -454,29 +516,51 @@ export function buildTile(inp: BuildInput): BuildOutput {
     };
   }
 
-  // --- trees: from canopy cover where there is any, else in mapped woods
+  // --- trees: where the aerial photo shows canopy (treeSpots.ts); without a
+  // photo, from canopy cover, else in mapped woods. Never on roofs, roads,
+  // rails or sports grounds.
   const spots: number[] = [];
+  /** per spot: crown colour (linear), conifer odds, height factor */
+  const tints: Array<[number, number, number] | null> = [], conifer: number[] = [], tall: number[] = [];
   let crown = 1;
   const cover = inp.withTrees ? inp.cover : null;
-  if (cover) {
-    const tileW = (lon1 - lon0) * sx, tileH = (lat0 - lat1) * sy;
+  const E = 4096;
+  const keep = (u: number, v: number) => {
+    if (open.has(u, v) || onRoof(u, v)) return null;
+    const gz = ground(u * E, v * E, E);
+    return gz == null || gz < 0.5 ? null : gz;
+  };
+  if (inp.withTrees && img) {
+    const found = photoTrees(img, open, tileW, Math.sqrt(M2_PER_TREE), x * 31 + y, cover ? { data: cover, n: CANOPY_PX } : null);
+    const step = found.length > MAX_TREES ? found.length / MAX_TREES : 1;
+    for (let k = 0; k < found.length; k += step) {
+      const t = found[Math.floor(k)];
+      const gz = keep(t.u, t.v);
+      if (gz == null) continue;
+      spots.push(mx(t.u * E, E), gz, mz(t.v * E, E));
+      tints.push(t.rgb);
+      // Dark, blue-green canopy is mostly conifers here (redwoods, pines, cypress).
+      conifer.push(t.lum < 58 ? 0.7 : 0.2);
+      tall.push(0.6 + 0.5 * t.fill);
+    }
+    if (step > 1) crown = Math.min(1.6, Math.sqrt(step));
+  } else if (cover) {
+    const tileH = (lat0 - lat1) * sy;
     const pixelM2 = (tileW / CANOPY_PX) * (tileH / CANOPY_PX);
     const uv = canopySpots(cover, CANOPY_PX, pixelM2, M2_PER_TREE, MAX_TREES, x * 31 + y);
     let wanted = 0;
     for (const v of cover) wanted += v;
     wanted = (wanted / 100) * pixelM2 / M2_PER_TREE;
-    const E = 4096;
     for (let k = 0; k < uv.length; k += 2) {
-      const u = uv[k], v = uv[k + 1];
-      if (onRoof(u, v)) continue;
-      const gz = ground(u * E, v * E, E);
-      if (gz == null || gz < 0.5) continue;
-      spots.push(mx(u * E, E), gz, mz(v * E, E));
+      const gz = keep(uv[k], uv[k + 1]);
+      if (gz == null) continue;
+      spots.push(mx(uv[k] * E, E), gz, mz(uv[k + 1] * E, E));
+      tints.push(null); conifer.push(0.45); tall.push(1);
     }
     // Thinned out to the cap: widen the crowns so the canopy still reads as closed.
     if (uv.length) crown = Math.min(1.6, Math.sqrt(Math.max(1, wanted / (uv.length / 2))));
   }
-  const lc = inp.withTrees && !cover ? vt?.layers.landcover : undefined;
+  const lc = inp.withTrees && !img && !cover ? vt?.layers.landcover : undefined;
   if (lc) {
     const ext = lc.extent;
     const m2PerUnit = ((lon1 - lon0) * sx / ext) * ((lat0 - lat1) * sy / ext);
@@ -493,16 +577,17 @@ export function buildTile(inp: BuildInput): BuildOutput {
         for (let k = 0; k < n * 2 && spots.length < MAX_TREES * 3; k++) {
           const px = minX + hash(i * 131 + k * 7.1) * (maxX - minX), py = minY + hash(i * 71 + k * 3.3 + 0.5) * (maxY - minY);
           if (!insideRing(px, py, poly.outer) || poly.holes.some((h) => insideRing(px, py, h))) continue;
-          const gz = ground(px, py, ext);
-          if (gz == null || gz < 0.5) continue;
+          const gz = keep(px / ext, py / ext);
+          if (gz == null) continue;
           spots.push(mx(px, ext), gz, mz(py, ext));
+          tints.push(null); conifer.push(0.45); tall.push(1);
         }
       }
     }
   }
   const count = spots.length / 3;
   if (count) {
-    const kinds = Array.from({ length: count }, (_, k) => (hash(k * 2.3 + x) < 0.55 ? 0 : 1));
+    const kinds = Array.from({ length: count }, (_, k) => (hash(k * 2.3 + x) < conifer[k] ? 0 : 1));
     for (const s of [0, 1]) {
       // A random order, so the first n of them are an even thinning (TREE_VS in detail.ts).
       const idx = kinds.flatMap((v, k) => (v === s ? [k] : [])).sort((a, b) => hash(a * 3.17 + x + s) - hash(b * 3.17 + x + s));
@@ -510,11 +595,17 @@ export function buildTile(inp: BuildInput): BuildOutput {
       const aRank = new Float32Array(idx.length).map((_, j) => j / idx.length);
       const aInst = new Float32Array(idx.length * 4), aShape = new Float32Array(idx.length * 3), aTint = new Float32Array(idx.length * 3);
       idx.forEach((k, j) => {
-        const h = (9 + hash(k * 1.7) * 16) * (s === 1 ? 0.75 : 1);
+        // Conifers run taller and narrower; broadleaf crowns vary from round to spreading.
+        const h = (7 + hash(k * 1.7) * 14) * tall[k] * (s === 0 ? 1.15 : 0.85);
         aInst.set([spots[k * 3], spots[k * 3 + 1], spots[k * 3 + 2], h], j * 4);
         const a = hash(k) * Math.PI * 2;
-        aShape.set([Math.cos(a), Math.sin(a), (0.8 + 0.4 * hash(k * 3.1)) * crown], j * 3);
-        aTint.set(hsl(0.25 + 0.08 * hash(k * 9.7), 0.28 + 0.18 * hash(k * 2.9), 0.1 + 0.09 * hash(k * 4.1)), j * 3);
+        aShape.set([Math.cos(a), Math.sin(a), (s === 0 ? 0.75 + 0.3 * hash(k * 3.1) : 0.8 + 0.6 * hash(k * 3.1)) * crown], j * 3);
+        const t = tints[k];
+        if (t) {
+          // The canopy's own colour, a little varied tree to tree.
+          const v = TREE_GAIN * (0.85 + 0.3 * hash(k * 4.1)), w = 0.06 * (hash(k * 9.7) - 0.5);
+          aTint.set([Math.min(0.6, t[0] * v * (1 + w)), Math.min(0.6, t[1] * v), Math.min(0.6, t[2] * v * (1 - w))], j * 3);
+        } else aTint.set(hsl(0.25 + 0.08 * hash(k * 9.7), 0.28 + 0.18 * hash(k * 2.9), 0.1 + 0.09 * hash(k * 4.1)), j * 3);
       });
       out.trees.push({ aInst, aShape, aTint, aRank });
     }
