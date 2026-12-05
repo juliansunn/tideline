@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import { WGS84_ELLIPSOID } from '3d-tiles-renderer';
-import { ecefToLocal, metresPerDegree } from '../src/sim/googleTiles';
+import { ecefToLocal, metresPerDegree, smoothNormals } from '../src/sim/googleTiles';
 
 describe('google tiles placement', () => {
   const lon = -122.02, lat = 36.97, D = Math.PI / 180;
@@ -25,5 +25,16 @@ describe('google tiles placement', () => {
     const n = at(lat + 0.001, lon, -32);
     expect(700 - n.z).toBeCloseTo(my * 0.001, 0);
     expect(at(lat, lon, -22).y).toBeCloseTo(20, 3); // 10 m up, ×2
+  });
+
+  it('gives split vertices at one position one normal, slivers counting for little', () => {
+    // A flat square (two triangles, non-indexed, so its corners are split) and a thin vertical sliver on one edge.
+    const p = [0, 0, 0, 1, 0, 0, 0, 0, -1, 1, 0, 0, 1, 0, -1, 0, 0, -1, 1, 0, 0, 1, 0, -1, 1, 0.01, -0.5];
+    const g = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
+    const n = smoothNormals(g);
+    for (const i of [1, 3]) { // the corner at (1, 0, 0), split in two
+      expect(n.getY(i)).toBeGreaterThan(0.99);
+    }
+    expect(n.getY(1)).toBeCloseTo(n.getY(3), 6);
   });
 });
