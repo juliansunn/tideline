@@ -7,6 +7,7 @@
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import type { Scene } from './scene';
+import type { CameraMove } from './camera';
 
 const OFM_FALLBACK = 'https://tiles.openfreemap.org/planet/20261122_124456_pt/{z}/{x}/{y}.pbf';
 export async function tilesUrl(): Promise<string> {
@@ -263,10 +264,10 @@ export class Labels {
 }
 
 /** Ease the camera to a lon/lat: out and up over long hops, then down. */
-export function flyTo(scene: Scene, lon: number, lat: number, distance: number, onDone?: () => void) {
+export function flyTo(scene: Scene, lon: number, lat: number, distance: number): CameraMove {
   const far = scene.farField;
-  if (!far) return () => {};
   const cam = scene.camera;
+  if (!far) return { step: () => false };
   // In lon/lat: the local frame moves whenever the detailed window re-centres.
   const [slon, slat] = far.lonLat(cam.target[0], cam.target[2]);
   const d0 = cam.distance;
@@ -274,21 +275,20 @@ export function flyTo(scene: Scene, lon: number, lat: number, distance: number, 
   const hop = Math.hypot(bx - ax, bz - az);
   const peak = Math.max(d0, distance, Math.min(hop * 0.9, 1_500_000));
   const ms = Math.min(6000, 1200 + Math.sqrt(hop) * 6);
-  const t0 = performance.now();
-  let raf = 0;
   const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
-  const step = (now: number) => {
-    const t = Math.min(1, (now - t0) / ms);
-    const k = ease(t);
-    const [x, z] = far.toLocal(slon + (lon - slon) * k, slat + (lat - slat) * k);
-    cam.target[0] = x;
-    cam.target[2] = z;
-    // Distance on a log scale: up to the peak in the first half, down after.
-    const L = (a: number, b: number, u: number) => Math.exp(Math.log(a) + (Math.log(b) - Math.log(a)) * u);
-    cam.distance = t < 0.5 ? L(d0, peak, ease(t * 2)) : L(peak, distance, ease(t * 2 - 1));
-    if (t < 1) raf = requestAnimationFrame(step);
-    else onDone?.();
+  // Distance on a log scale: up to the peak in the first half, down after.
+  const L = (a: number, b: number, u: number) => Math.exp(Math.log(a) + (Math.log(b) - Math.log(a)) * u);
+  let t0 = -1;
+  return {
+    step(now: number) {
+      if (t0 < 0) t0 = now;
+      const t = Math.min(1, (now - t0) / ms);
+      const k = ease(t);
+      const [x, z] = far.toLocal(slon + (lon - slon) * k, slat + (lat - slat) * k);
+      cam.target[0] = x;
+      cam.target[2] = z;
+      cam.distance = t < 0.5 ? L(d0, peak, ease(t * 2)) : L(peak, distance, ease(t * 2 - 1));
+      return t < 1;
+    },
   };
-  raf = requestAnimationFrame(step);
-  return () => cancelAnimationFrame(raf);
 }

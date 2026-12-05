@@ -4,9 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "predev": "node scripts/copy-maplibre-worker.mjs",
     "dev": "next dev",
-    "prebuild": "node scripts/copy-maplibre-worker.mjs",
     "build": "next build",
     "start": "next start",
     "test": "vitest run",
@@ -18,8 +16,6 @@
   "dependencies": {
     "@mapbox/vector-tile": "^3.0.0",
     "@neaps/tide-predictor": "^0.11.0",
-    "3d-tiles-renderer": "^0.5.4",
-    "maplibre-gl": "^6.19.0",
     "next": "^16.4.6",
     "pbf": "^5.2.0",
     "pmtiles": "^4.5.0",

@@ -10,14 +10,14 @@ function parse(coords: string) {
 
 export async function generateMetadata({ searchParams }: { searchParams: Promise<{ name?: string }> }): Promise<Metadata> {
   const { name } = await searchParams;
-  return { title: `Tideline · Explore ${name ? name.slice(0, 80) : 'the coast'}` };
+  return { title: name ? `Tideline · ${name.slice(0, 80)}` : 'Tideline' };
 }
 
-// Explore mode: a streamed, stitched 3×3 window of tiles you can travel across.
+// The 3D world, opened at a point.
 export default async function Explore({ params, searchParams }: { params: Promise<{ coords: string }>; searchParams: Promise<{ name?: string }> }) {
   const { coords } = await params;
   const { name } = await searchParams;
   const p = parse(coords);
   if (!p) notFound();
-  return <Viewer explore={{ lat: p.lat, lon: p.lon, name: name?.slice(0, 80) }} />;
+  return <Viewer lat={p.lat} lon={p.lon} name={name?.slice(0, 80)} />;
 }

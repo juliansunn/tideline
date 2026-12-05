@@ -7,7 +7,7 @@ import { findOceanSeeds, flood, markIntertidal, reachMask, MAX_SWASH_M, WATER, t
 import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
 import { surfFocus, type Focus } from './focus';
-import { surfRange } from '../lib/impactMap';
+import { surfRange } from '../lib/format';
 import { attachOrbit } from './orbit';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
 import { Scene, type Quality } from './scene';
@@ -15,6 +15,7 @@ import { moonPhase } from './astro';
 import { CLEAR, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import { Governor } from './governor';
+import { Jobs } from './jobs';
 import { stats } from './stats';
 import {
   bakeWaveField, combinedHs, downsample, peakPeriod, swellsAt, travelVector,
@@ -66,6 +67,10 @@ const ladderQuality = (l: number, terrainStep: number): Quality => {
 type WeatherRow = { t: number; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null; airC?: number | null; code?: number | null };
 
 export type Snapshot = {
+  /** The time shown (unix s, to the minute) and the window it can move in. */
+  t: number;
+  start: number;
+  end: number;
   when: string;
   rel: string;
   mode: Mode;
@@ -77,6 +82,8 @@ export type Snapshot = {
   runup: string;
   reach: string;
   status: { tone: '' | 'low' | 'high'; text: string };
+  /** A tide station is near: the sea readouts (tide, waves, runup) apply here. */
+  coastal: boolean;
   level: number;
   wave: Swell; // the primary swell now (live or simulated), for the sandbox sliders
   shelter: number;
@@ -114,6 +121,19 @@ export function pickTier(): Tier {
 }
 
 type Slots = Array<Swell | null>;
+
+const formats = (timeZone: string) => ({
+  clock: new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }),
+  hm: new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', minute: '2-digit' }),
+  dayHm: new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', hour: 'numeric', minute: '2-digit' }),
+});
+
+/** A tide window with no tide: the sea at mean level (0 m) throughout. */
+export function stillWater(start: number, end: number, why = 'No tide station nearby'): TideWindow {
+  const step = 3600, curve = [];
+  for (let t = Math.floor(start / step) * step; t <= end + step; t += step) curve.push({ t, h: 0 });
+  return { station: '', datum: 'MLLW', units: 'm', method: why, start, end, turns: [], curve };
+}
 
 export class Engine {
   readonly scene: Scene;
@@ -182,7 +202,7 @@ export class Engine {
    *  are slow then for reasons quality can't fix), or after 12 s at most. */
   private governFrom = 0;
   private governor!: Governor;
-  private fmt: { clock: Intl.DateTimeFormat; hm: Intl.DateTimeFormat; dayHm: Intl.DateTimeFormat };
+  private fmt: ReturnType<typeof formats>;
 
   t = Date.now() / 1000;
   mode: Mode = 'live';
@@ -214,11 +234,7 @@ export class Engine {
     this.cellM = Math.min(...terrain.cell_m);
     this.shelter = this.waves?.shelter ?? region.shelter;
     const tz = region.time_zone;
-    this.fmt = {
-      clock: new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }),
-      hm: new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit' }),
-      dayHm: new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit' }),
-    };
+    this.fmt = formats(tz);
 
     const tier = pickTier();
     this.lat = (region.bbox[1] + region.bbox[3]) / 2;
@@ -257,11 +273,7 @@ export class Engine {
 
     this.chart = new TideChart(chartCanvas, {
       timeZone: tz,
-      onScrub: (t) => {
-        this.t = t;
-        this.mode = 'paused';
-        this.emit(true);
-      },
+      onScrub: (t) => this.setTime(t),
     });
     this.chart.setData(tides, region.datums);
 
@@ -302,13 +314,41 @@ export class Engine {
     this.scene.setMask(m);
   }
 
+  /** Whether a tide station is near (else the sea sits still at mean level). */
+  get coastal() {
+    return this.tides.turns.length > 0;
+  }
+
   // --- explore mode ---
   /** Swap the tide curve (explore mode re-blends stations as you travel). */
   setTides(w: TideWindow, stationName?: string) {
     this.tides = w;
-    if (stationName) this.info.region.tide_station_name = stationName;
+    if (stationName !== undefined) this.info.region.tide_station_name = stationName;
     this.chart.setData(w, this.info.region.datums);
     this.emit(true);
+  }
+
+  /** Facts about the place that arrive after first paint (the tide station
+   *  lookup): its time zone, tide datums and nearby buoys. */
+  setPlace(p: Partial<Pick<RegionInfo['region'], 'time_zone' | 'datums' | 'datum_source' | 'buoys' | 'tide_station' | 'tide_station_name'>>) {
+    const region = this.info.region;
+    Object.assign(region, p);
+    if (p.time_zone) {
+      this.fmt = formats(p.time_zone);
+      this.chart.setTimeZone(p.time_zone);
+    }
+    if (p.datums) {
+      this.chart.setData(this.tides, region.datums);
+      this.riseChanged(); // the high-tide line moved: new reach and flood
+      this.updateFlood(true);
+    }
+    this.emit(true);
+  }
+
+  /** The latest buoy reading (arrives after first paint, or not at all). */
+  setWaves(w: WavesPayload | null) {
+    this.waves = w;
+    this.setForecast(this.forecast);
   }
 
   imageryChanged() {
@@ -374,6 +414,12 @@ export class Engine {
   }
 
   // --- controls ---
+  /** Move to a moment (pauses the clock there), as dragging the tide chart does. */
+  setTime(t: number) {
+    this.t = Math.min(this.tides.end, Math.max(this.tides.start, t));
+    this.mode = 'paused';
+    this.emit(true);
+  }
   togglePlay() {
     this.mode = this.mode === 'playing' ? 'paused' : 'playing';
     this.emit(true);
@@ -868,6 +914,7 @@ export class Engine {
       : Math.abs(diffH) < 0.1 ? 'Now'
       : `${diffH > 0 ? 'in' : ''} ${Math.abs(diffH).toFixed(1)} h${diffH < 0 ? ' ago' : ''}`.trim();
     const trend = tideTrend(this.tides.turns, t);
+    const coastal = this.coastal;
     const live = this.slots.filter((s): s is Swell => !!s);
     const hs = combinedHs(live);
     const rise = this.sim.rise;
@@ -888,18 +935,23 @@ export class Engine {
     const swells = live.map((s) => `${s.h.toFixed(1)} m ${Math.round(s.period)} s ${compass(s.from)}`).join(' · ');
     let status: Snapshot['status'];
     if (rise > 0) status = { tone: 'high', text: `Sea level raised ${ft(rise)} (${rise.toFixed(1)} m): the coast floods where the sea can reach.` };
+    else if (!coastal) status = { tone: '', text: '' };
     else if (this.level < 0) status = { tone: 'low', text: 'Minus tide: reefs and tidepools below the low-water line are exposed.' };
     else if (this.level + this.runup > mhhw + 0.6) status = { tone: 'high', text: 'Waves are running well above the usual high-tide line. Watch the cliff bases.' };
     else if (this.level > mhhw) status = { tone: 'high', text: 'Above the average higher high tide.' };
     else status = { tone: '', text: trend?.rising ? 'Tide coming in.' : 'Tide going out.' };
-    if (simulated) status = { ...status, text: `What-if: ${status.text}` };
+    if (simulated) status = { ...status, text: status.text ? `What-if: ${status.text}` : 'What-if: your own settings.' };
 
     this.onSnapshot({
+      t: Math.round(t / 60) * 60,
+      start: this.tides.start,
+      end: this.tides.end,
       when: clock.format(new Date(t * 1000)),
       rel,
       mode: this.mode,
       tide: ft(this.level - rise),
       trend: (this.sim.tide !== null ? 'Set by you'
+        : !coastal ? 'No tide station nearby'
         : trend
           ? `${trend.rising ? 'Rising' : 'Falling'} · ${trend.next.kind === 'H' ? 'high' : 'low'} ${ft(trend.next.h)} at ${hm.format(new Date(trend.next.t * 1000))}${this.sim.surge ? ` · surge +${ft(this.sim.surge)}` : ''}`
           : '') + (rise ? ` · sea +${ft(rise)}` : ''),
@@ -909,6 +961,7 @@ export class Engine {
       runup: signedFt(this.runup),
       reach: `Water reaches ${ft(this.level + this.runup)}`,
       status,
+      coastal,
       // Rounded to what the panels show, so the view re-renders only on visible changes.
       level: Math.round(this.level * 100) / 100,
       wave: roundSwell(this.primaryNow()),
@@ -929,8 +982,20 @@ export class Engine {
     });
   }
 
-  /** Called each frame before the camera is settled (the aircraft flies here). */
-  onFrame: ((dt: number) => void) | null = null;
+  /** Per-frame work before the camera settles (the aircraft, keyboard travel). */
+  private hooks: Array<(dt: number) => void> = [];
+  /** Run fn every frame, before the camera settles. Returns a remover. */
+  addFrameHook(fn: (dt: number) => void) {
+    this.hooks.push(fn);
+    return () => { this.hooks = this.hooks.filter((h) => h !== fn); };
+  }
+
+  /** Periodic jobs, run from the frame loop instead of timers (see jobs.ts). */
+  private jobs = new Jobs();
+  /** Run fn about every ms milliseconds, from the frame loop. Returns a remover. */
+  every(ms: number, run: () => void) {
+    return this.jobs.every(ms, run);
+  }
   private camGround: number | null = null;
   private camFloor: number | null = null;
 
@@ -938,7 +1003,9 @@ export class Engine {
    *  the target height follows the ground averaged over a patch that grows
    *  with the camera distance (from high up, bumps don't move the view), and
    *  eases there instead of snapping. The eye's floor rises quickly and
-   *  sinks slowly, so crossing a ridge doesn't make the view bob. */
+   *  sinks slowly, so crossing a ridge doesn't make the view bob. The floor
+   *  lifts the drawn pitch (CameraRig.lift), never the pitch you chose, so
+   *  the view settles back once the ground falls away. */
   private followGround(dt: number) {
     const scene = this.scene, cam = scene.camera, exag = scene.exag;
     const at = (x: number, z: number) => Math.max(scene.groundAt(x, z) ?? 0, this.level);
@@ -949,11 +1016,12 @@ export class Engine {
     this.camGround = ease(this.camGround, g * exag, 0.3);
     if (!scene.flying) cam.target[1] = this.camGround;
     // The eye: the highest ground near it, plus a margin.
-    const [ex, ey, ez] = scene.eye();
+    const [ex, ey, ez] = Scene.eyeOf(cam);
     const m = 80;
     const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + (scene.flying ? 4 : 60);
     this.camFloor = ease(this.camFloor, under, this.camFloor !== null && under > this.camFloor ? 0.12 : 0.8);
-    if (ey < this.camFloor) cam.pitch = Math.min(1.45, Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)));
+    const need = ey < this.camFloor ? Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)) : -Infinity;
+    scene.rig.lift = Math.max(0, need - cam.pitch);
   }
 
   private frame = (nowMs: number) => {
@@ -990,8 +1058,11 @@ export class Engine {
     this.updateSky();
     this.requestLight(false);
     this.govern(nowMs);
-    this.onFrame?.(dt);
+    this.jobs.tick(nowMs);
+    for (const h of this.hooks) h(dt);
+    scene.rig.stepMove(nowMs);
     this.followGround(dt);
+    scene.rig.apply(nowMs);
 
     this.updateFlood();
     this.updateFocus(nowMs);

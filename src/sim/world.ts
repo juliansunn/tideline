@@ -11,6 +11,21 @@ import { budget } from './budget';
 export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
 const COARSE = { w: 360, h: 240 }; // the 3×3 block at 1/8 resolution
 const MAX_TILES = budget.worldTiles;
+/** With a height source: how long a window tile waits for all its heights before it takes what's in. */
+const SAMPLE_WAIT_MS = 20_000;
+
+/** Heights for the window from somewhere other than /api/scene/terrain: the
+ *  quadtree terrain's tiles (see Scene.quadTerrain). Then the window is only
+ *  the coast simulation's grid: it fetches no terrain or imagery of its own. */
+export interface HeightSource {
+  /** Whether a box's full-detail heights are all in (sampling it now gives the final heights). */
+  ready(box: [number, number, number, number]): boolean;
+  /** The lon/lat boxes (w s e n) the window will sample: fetch and keep them. */
+  want(boxes: Array<[number, number, number, number]>): void;
+  /** NAVD88 heights at cell centres of a cols × rows grid, row 0 north; NaN
+   *  where nothing is in yet. complete: at full detail everywhere. */
+  sample(box: [number, number, number, number], cols: number, rows: number): { e: Float32Array; complete: boolean };
+}
 
 export type WorldOpts = { band: number; dLon: number; dLat: number; ci: number; cj: number; navd88: number; res: 1 | 2; imgW: number; latRef: number };
 type Key = string;
@@ -37,6 +52,11 @@ export class World {
   private coarse = new Map<Key, Float32Array>();
   private coarseImg = new Map<Key, ImageBitmap | null>();
   private failed = new Set<string>();
+  private src: HeightSource | null = null;
+  /** With a height source: each tile's samples (window resolution), and the source version they're from. */
+  private sampled = new Map<Key, { e: Float32Array; complete: boolean }>();
+  /** With a height source: when each window tile was first wanted (ms). */
+  private wantedSince = new Map<Key, number>();
   private queue: string[] = [];
   private inflight = new Set<string>();
   private disposed = false;
@@ -83,9 +103,33 @@ export class World {
   }
 
   /** First paint from what is in (the coarse block), then stream the tiles. */
-  start(navd88: number) {
+  start(navd88: number, fetchTiles = true) {
     (this.opts as { navd88: number }).navd88 = navd88;
     this.rebuild();
+    if (fetchTiles) this.schedule(); // else a height source is coming (setSource)
+  }
+
+  /** The datum offset (NAVD88 above MLLW) changed, e.g. the tide station's
+   *  own figure arrived after first paint: move every height by the difference. */
+  setDatum(navd88: number) {
+    const d = navd88 - this.opts.navd88;
+    if (!Number.isFinite(d) || Math.abs(d) < 0.01) return;
+    (this.opts as { navd88: number }).navd88 = navd88;
+    for (let i = 0; i < this.elev.length; i++) this.elev[i] += d;
+    this.onChange({ elev: true, image: false });
+  }
+
+  /** Take heights from a source (the quadtree's tiles) instead of the
+   *  server's window tiles, or (null) go back to them. */
+  setSource(src: HeightSource | null) {
+    if (src === this.src) return;
+    this.src?.want([]);
+    this.src = src;
+    this.queue = []; // the server's tiles: not wanted while a source is set
+    this.sampled.clear();
+    this.wantedSince.clear();
+    this.rebuild();
+    this.onChange({ elev: true, image: !src });
     this.schedule();
   }
 
@@ -93,7 +137,7 @@ export class World {
   private async loadCoarse(i: number, j: number) {
     const k = key(i, j);
     if (this.coarse.has(k)) return;
-    if (!this.coarseImg.has(k)) {
+    if (!this.coarseImg.has(k) && !this.src) {
       this.coarseImg.set(k, null);
       void this.bitmap(this.url('imagery', i, j, true)).then((img) => {
         if (!img || this.disposed) return;
@@ -183,12 +227,47 @@ export class World {
   /** Download order: the window (nearest first), then the ring around it,
    *  each ring the way the camera looks and moves first. */
   schedule() {
+    if (this.src) { this.sampleWindow(); return; }
     const want: Array<[number, number, number]> = [];
     for (let dj = -2; dj <= 2; dj++)
       for (let di = -2; di <= 2; di++) want.push([this.ci + di, this.cj + dj, Math.max(Math.abs(di), Math.abs(dj)) * 10 + Math.abs(di) + Math.abs(dj) - (di || dj ? 6 * (this.bias?.(di, dj) ?? 0) : 0)]);
     want.sort((a, b) => a[2] - b[2]);
     this.queue = want.flatMap(([i, j]) => ['t' + key(i, j), 'i' + key(i, j)]);
     this.pump();
+  }
+
+  private box(i: number, j: number): [number, number, number, number] {
+    const { dLon, dLat } = this.opts;
+    return [i * dLon, j * dLat, (i + 1) * dLon, (j + 1) * dLat];
+  }
+
+  /** With a height source: sample a window tile once its full-detail
+   *  heights are all in, not while they trickle in. Every sample re-floods
+   *  and re-bakes the simulation, so until then the coarse sketch stands.
+   *  A tile that's still short after a while is sampled from what there
+   *  is, and again when it completes. */
+  private sampleWindow() {
+    const src = this.src!;
+    const slots: Array<[number, number]> = [];
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) slots.push([this.ci + di, this.cj + dj]);
+    slots.sort((a, b) => Math.hypot(a[0] - this.ci, a[1] - this.cj) - Math.hypot(b[0] - this.ci, b[1] - this.cj));
+    src.want(slots.map(([i, j]) => this.box(i, j)));
+    const now = performance.now();
+    let done = 0;
+    for (const [i, j] of slots) {
+      if (done >= 2) break; // each is tens of ms
+      const k = key(i, j), had = this.sampled.get(k);
+      if (had?.complete) continue;
+      if (!this.wantedSince.has(k)) this.wantedSince.set(k, now);
+      const ready = src.ready(this.box(i, j));
+      if (!ready && (had || now - this.wantedSince.get(k)! < SAMPLE_WAIT_MS)) continue;
+      const r = src.sample(this.box(i, j), this.tw, this.th);
+      this.sampled.set(k, r);
+      this.trim(this.sampled);
+      this.place(i, j, true, false);
+      done++;
+    }
+    if (done) this.onChange({ elev: true, image: false });
   }
 
   private pump() {
@@ -222,7 +301,7 @@ export class World {
       let any = false;
       for (let dj2 = -1; dj2 <= 1; dj2++)
         for (let di2 = -1; di2 <= 1; di2++)
-          if (!this.full.has(key(this.ci + di2, this.cj + dj2))) { this.place(this.ci + di2, this.cj + dj2, true, true); any = true; }
+          if (!(this.src ? this.sampled : this.full).has(key(this.ci + di2, this.cj + dj2))) { this.place(this.ci + di2, this.cj + dj2, true, true); any = true; }
       if (any) this.onChange({ elev: true, image: true });
     });
     this.schedule();
@@ -248,7 +327,15 @@ export class World {
       const off = this.opts.navd88;
       const { tw, th, W } = this;
       const r = this.opts.res;
-      if (full) {
+      const smp = this.src ? this.sampled.get(k) : undefined;
+      if (smp) {
+        this.placeCoarse(i, j, col, row); // under cells nothing has reached yet
+        for (let y = 0; y < th; y++) {
+          const o = (row * th + y) * W + col * tw;
+          for (let x = 0; x < tw; x++) { const h = smp.e[y * tw + x]; if (h === h) this.elev[o + x] = h + off; }
+        }
+      } else if (this.src) this.placeCoarse(i, j, col, row);
+      else if (full) {
         for (let y = 0; y < th; y++) {
           const o = (row * th + y) * W + col * tw;
           if (r === 1) for (let x = 0; x < tw; x++) this.elev[o + x] = full[y * TILE.w + x] + off;
@@ -321,7 +408,7 @@ export class World {
     for (let row = 0; row < 3; row++)
       for (let col = 0; col < 3; col++) {
         const k = key(this.ci - 1 + col, this.cj + 1 - row);
-        out.push(this.full.has(k) && this.imgs.has(k) ? 1 : 0);
+        out.push(this.src ? (this.sampled.get(k)?.complete ? 1 : 0) : this.full.has(k) && this.imgs.has(k) ? 1 : 0);
       }
     return out;
   }
@@ -329,11 +416,15 @@ export class World {
   /** How many of the 9 window tiles have full-resolution terrain. */
   loadedCount() {
     let n = 0;
-    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) if (this.full.has(key(this.ci + di, this.cj + dj))) n++;
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+      const k = key(this.ci + di, this.cj + dj);
+      if (this.src ? this.sampled.get(k)?.complete : this.full.has(k)) n++;
+    }
     return n;
   }
 
   dispose() {
+    this.src?.want([]);
     this.disposed = true;
     this.queue = [];
   }

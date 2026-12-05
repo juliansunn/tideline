@@ -4,8 +4,8 @@ import { surfFocus } from '../src/sim/focus';
 import { bakeWaveField, downsample } from '../src/sim/waves';
 
 // Santa Cruz baked region: does a WNW groundswell light up Steamer Lane?
-const region = JSON.parse(readFileSync('public/regions/santa-cruz/region.json', 'utf8'));
-const buf = readFileSync('public/regions/santa-cruz/terrain.f32');
+const region = JSON.parse(readFileSync('tests/fixtures/santa-cruz/region.json', 'utf8'));
+const buf = readFileSync('tests/fixtures/santa-cruz/terrain.f32');
 const elev = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
 const { width, height, cell_m } = region.terrain;
 const [w, s, e, n] = region.region.bbox;

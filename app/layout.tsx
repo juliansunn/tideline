@@ -8,7 +8,7 @@ const mono = IBM_Plex_Mono({ subsets: ['latin'], weight: ['400', '500'], variabl
 
 export const metadata: Metadata = {
   title: 'Tideline',
-  description: 'Watch the tide and waves move across a real coastline.',
+  description: 'Explore a 3D United States: real terrain, live tides, waves and weather. Change the world and fly through it.',
 };
 
 export const viewport: Viewport = { width: 'device-width', initialScale: 1, viewportFit: 'cover' };

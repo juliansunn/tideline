@@ -1,62 +1,41 @@
 # Tideline
 
-Watch the tide move across a real coastline. Tideline puts NOAA tide predictions
-and live wave-buoy readings on seamless land and seafloor elevation, then shows
-where the water is, where waves wash up, and which reefs and tidepools are
-exposed, for any moment over the next four days.
-
-The home page is a coast impact map: the whole US coast coloured by forecast
-surf height for the next week, the best daylight low tides for tidepooling, and
-active NWS coastal flood and surf alerts. Any US coast point gets tides, swell,
-wind, weather and NWS alerts for the next 7 days (`/` map and search, `/at/<lat>,<lon>` spot pages), and a 3D coastline
-built on demand (`/3d/<lat>,<lon>`) from NOAA elevation and USGS imagery.
-Santa Cruz has a pre-baked, higher-resolution scene (`/s/santa-cruz`).
+A simulated United States you can explore in 3D, change, and fly through. Real
+terrain and aerial imagery stream in around you, and the sun, moon, weather,
+tides and waves follow the real forecast for wherever you are. Change the world
+(tide, storm surge, sea level, waves, weather, time of day) and watch it
+respond, or take off in a small plane.
 
 ```
 npm install
 npm run dev                       # http://localhost:3000
 ```
 
-The baked Santa Cruz terrain and imagery are checked in under `public/regions/`,
-so the app runs without Python. To re-bake a region (or bake a new one):
-
-```
-pip install -r requirements.txt   # numpy and Pillow
-python -m tideline.build          # downloads ~7 MB once into data/, writes public/regions/santa-cruz/
-python -m tideline.build --demo   # synthetic coast, offline
-```
+`/` opens the world where you last were (Santa Cruz the first time).
+`/explore/<lat>,<lon>` opens it anywhere in the US: coast or inland.
 
 ## Using it
 
-- **Map views** (home page): **Surf** colours each ~4 km of coast by forecast
-  surf height (drag the time bar through the week), **Tide pools** shows the
-  lowest water in daylight per day at ~560 stations, **Storm** paints active NWS
-  coastal alerts onto the shore. Click the coast for details, a spot page or 3D.
-
-- **Drag** to orbit, **right-drag** or **Shift-drag** to pan, **scroll** or **pinch** to zoom.
-- **Drag along the tide curve** (or use the arrow keys) to move through time.
-  **Play** runs the tide forward, and **Now** goes back to live.
-- **Click a spot** to get its elevation and when the tide or waves will reach it
-  in the next 24 hours.
-- **What if…** lets you set the tide, add a storm surge, set the wave height,
-  period and direction, or the cloud, rain, wind and visibility yourself (or pick
-  a preset) and watch the coast respond.
-- **Time of day is real.** Scrub or play the timeline and the sun and moon move
-  for that place and date: sunrise, golden hour, night with stars and city lights.
-  The moon shows its real phase and face (NASA LRO imagery, lit from the sun's
-  actual direction, with earthshine), drawn ~3.5× true size.
-  The weather follows the forecast hour by hour.
-- **Surf peaks** (on by default in 3D): dots along the waterline coloured by
-  breaking height, break lines over offshore reefs, and labels on the spots
-  where refraction focuses the swell (`src/sim/focus.ts`).
-- **Explore along the coast** (`/explore/<lat>,<lon>`, or the button in any 3D
-  view): travel with **W A S D** or right-drag; the world streams in fixed 6×4 km
-  tiles around you (`src/sim/world.ts`), a coarse sketch first, detail after,
-  with the next ring of tiles prefetched.
-- **View & layers** turns layers on and off and sets the vertical and wave
-  exaggeration and wave motion speed (real time or slow motion).
-
-Map key:
+- **Move:** drag to travel, right-drag or Ctrl-drag to turn, scroll or pinch to
+  zoom (from street level up to the whole continent). **W A S D** glide.
+- **Search** for a town, beach, harbor or `lat,lon` and the camera flies there.
+- **Fly:** **✈ Fly** takes off from where you are. **W/S** pitch, **A/D** roll,
+  **Q/E** rudder, **Shift/Ctrl** or **1–0** throttle, **[ ]** engine power,
+  **C** cockpit view, **Esc** to land back in explore.
+- **Layers:** place names, live satellite clouds, HF-radar surface currents,
+  and 3D buildings and trees.
+- **What if…** sets the tide, a storm surge, sea level rise, the waves, or the
+  cloud, rain, wind and visibility yourself (or pick a preset).
+- **Time:** drag along the time bar or use the arrow keys; **Play** runs it
+  forward and **Now** goes back to live. The sun and moon move for that place
+  and date.
+- **New terrain engine (preview):** add `?terrain=quad` to the URL, or tick it
+  under World settings → View. One quadtree of tiles from the continent to
+  street level, sharpening smoothly as you approach
+  (see `docs/quadtree-terrain.md`).
+- **Tap the ground** for its elevation and, near the sea, when the tide or
+  waves will reach it in the next 24 hours.
+- Near a coast the panel shows the tide, waves and runup, and the map key:
 
 | Colour | Meaning |
 | --- | --- |
@@ -71,14 +50,14 @@ Map key:
 NOAA CO-OPS ─ tide predictions (MLLW) ─┐
 NDBC/CDIP buoys ─ wave height, period ─┴─► Next.js API routes ─┐
                                                                 ├─► browser (Three.js)
-NOAA NCEI CUDEM ─ land + seafloor ─────┬─► python -m          ─┘   flood fill + render
-USGS NAIP ─ aerial imagery ────────────┘   tideline.build
-                                           (public/regions/)
+NOAA NCEI DEM ─ land + seafloor ──────┬─► /api/scene/terrain  ─┘   flood fill + render
+USGS NAIP ─ aerial imagery ───────────┘   /api/scene/imagery
 ```
 
-**One datum.** Every height is metres above MLLW at the region's tide station.
-CUDEM is published in NAVD88. The region config stores how far NAVD88 sits from
-MLLW (from the station's NOAA datum sheet), and the server shifts the grid once.
+**One datum.** Every height is metres above MLLW at the nearest tide station.
+NOAA's elevation is published in NAVD88. The first frame assumes NAVD88 sits at
+mean sea level; the station's datum sheet (via `/api/scene`) then corrects the
+offset in place. Inland, with no station, the sea simply sits at mean level.
 
 **Connected flooding.** A flat water plane floods every low spot. Tideline
 instead spreads water outward from the open sea, cell by cell, through ground
@@ -100,85 +79,64 @@ live against the tide, draws two Gerstner components per partition so waves come
 in sets, and puts whitewater where waves break. Only the drawn amplitude is
 exaggerated. See `src/sim/waves.ts`.
 
-**Coast impact map.** `npm run coast` samples the Natural Earth coastline
-every 4 km and measures open-water fetch in 16 directions from each sample
-(`public/catalog/coast.json`). `/api/coast/surf` looks up the Open-Meteo wave
-model at ~360 offshore points, weights each swell partition by how exposed the
-shore is to its direction (fetch, with a little wrap into sheltered spots), and
-turns it into a breaking height with Komar & Gaughan (1972). The tidepool view
-predicts tides in the browser from NOAA harmonic constants
-(`public/catalog/tides.json`, via `@neaps/tide-database`), so it makes no API
-calls; it matches NOAA's own high/low predictions to a median of 2 minutes and
-0.03 ft.
-
-**Tides between turns.** Santa Cruz is a NOAA subordinate station that only
-publishes highs and lows, so the curve between them uses the standard
-half-cosine interpolation. Harmonic stations use NOAA's 6-minute curve directly.
+**Tides anywhere.** Tides are predicted in the browser from NOAA harmonic
+constants (`public/catalog/tides.json`) and blended across the nearest stations
+by distance, so the water level drifts smoothly as you travel. No API call.
 
 ## Layout
 
 ```
-app/                 Next.js App Router
-  page.tsx           national map + search
-  at/[coords]/       conditions for any point
-  s/[slug]/          3D coastline view
-  api/conditions     tide, water level, waves, buoy, weather, alerts (CDN-cached per 5 km)
-  api/geocode        Nominatim fallback for search
-  api/tides, waves   NOAA predictions (?station=) and latest buoy reading (?buoys=)
-  api/scene          on-demand scene manifest, terrain (float32) and imagery tiles
-  api/coast/surf     coast-wide surf forecast, packed binary (CDN-cached 3 h)
-  api/coast/alerts   NWS coastal alerts mapped onto coast samples
-  3d/[coords]/       3D view for any tidal US coast point
+app/
+  page.tsx               redirects to the world at your last spot
+  explore/[coords]/      the world (old /3d, /s, /at and /map links redirect here)
+  api/scene/*            elevation and imagery tiles; tide station datums for a point
+  api/conditions         wave and weather forecast, buoy, NWS alerts
+  api/tides, waves       NOAA predictions (?station=) and latest buoy reading (?buoys=)
+  api/closeup, canopy    close-up NAIP imagery, NLCD tree canopy
+  api/currents           NOAA HF radar surface currents
+  api/coast/*            coast-wide surf forecast and alerts (data for a future surf layer)
+  api/geocode            Nominatim fallback for search
 src/
-  sim/               scene.ts (Three.js), shaders.ts, orbit.ts, flood.ts,
-                     physics.ts, chart.ts, engine.ts (state + frame loop),
-                     waves.ts + waveWorker.ts (dispersion, refraction bake)
-  data/              NOAA CO-OPS, NDBC, Open-Meteo, NWS adapters; catalogs; region registry
-scripts/build-catalog.ts   refreshes public/catalog (npm run catalog)
-scripts/build-coast.ts     coast samples + fetch, tide harmonics (npm run coast)
-scripts/check.mjs          real-GPU smoke, fps and screenshot checks (npm run check)
-  components/        Viewer.tsx
-tideline/            Python baking pipeline
-  regions.py         bounding box, station, datums, buoys per region
-  terrain.py         CUDEM elevation and NAIP imagery download and cache
-  build.py           writes public/regions/<id>/
-public/regions/      baked region files
-docs/DESIGN.md       the US-wide design
+  components/Viewer.tsx  the UI around the world
+  sim/                   engine.ts (state, clocks, frame loop), scene.ts (Three.js),
+                         world.ts (tile window), farField.ts (horizon rings),
+                         waves.ts + waveWorker.ts + gpu/ (refraction), flood.ts,
+                         aircraft.ts, detail.ts (buildings, trees), labels.ts, sky.ts
+  data/                  NOAA CO-OPS, NDBC, Open-Meteo, NWS adapters; catalogs
+  lib/                   tide prediction from harmonics, search, formatting
+scripts/
+  build-catalog.ts       refreshes public/catalog (npm run catalog)
+  build-coast.ts         coast samples and tide harmonics (npm run coast)
+  check.mjs              real-GPU smoke, fps and screenshot checks (npm run check)
+  lod-bench.mjs          streaming and pop benchmark (docs/bench)
+docs/                    design notes and the architecture review
 ```
 
-Tests: `npm test`, `npm run typecheck` and `python -m unittest discover -s tests`.
-`npm run check` loads the map, a spot page and two 3D scenes in real Chrome on the
-GPU and fails on page errors, blank screens, under 30 fps, or 3D views that drift
-from the baselines in `tests/visual/` (`npm run check -- --update` to refresh).
-
-## Adding a region
-
-Add a `Region` to `tideline/regions.py`: a bounding box (keep it within about
-10 km of the tide station), the station id, its datums from
-`https://tidesandcurrents.noaa.gov/datums.html?id=<station>`, nearby buoys, a
-typical beach slope, and a camera position. Then run
-`python -m tideline.build --region <id>` and register its `region.json` in `src/data/regions.ts`.
+Tests: `npm test` and `npm run typecheck`. `npm run check` loads the world at a
+few places (coast and inland) in real Chrome on the GPU and fails on page
+errors, blank screens or under 30 fps.
 
 ## Limits
 
-- One tide station drives the whole region. Tides change phase and range along
-  a coast. Over larger areas, interpolate between gauges or use NOAA's
-  STOFS water-level forecasts.
-- Refraction is solved only inside the region; the shelter factor stands in for
+- Tides are blended from the nearest stations as you travel, but the
+  NAVD88-to-MLLW offset is set once, when a place first loads. Travelling far
+  along a coast (or in from inland) keeps the starting offset.
+- Refraction is solved only inside the detailed window; the shelter factor stands in for
   the bay outside it. First-arrival fast marching approximates diffraction.
 - No storm surge, river flow or sand movement. Not for navigation or safety
   decisions.
 
 ## Deploy
 
-A standard Next.js app on Vercel: `vercel deploy`. Region files are static; `/api/tides`
+A standard Next.js app on Vercel: `vercel deploy`. `/api/tides`
 and `/api/waves` are functions whose responses the CDN caches (3 h for tides, 15 min for waves).
 
 ## Data
 
 - Tide predictions: NOAA CO-OPS, public domain.
-- Elevation: NOAA NCEI Continuously Updated DEM (CUDEM) 1/9 arc-second, public domain.
-- Imagery: USDA NAIP via USGS The National Map, public domain.
+- Elevation: NOAA NCEI Continuously Updated DEM (CUDEM) 1/9 arc-second, public domain; AWS Terrain Tiles (Terrarium) for the far field and inland.
+- Imagery: USDA NAIP and the USGS imagery basemap via The National Map, public domain.
+- Buildings and trees: OpenStreetMap via OpenFreeMap (ODbL), Overture Maps, NLCD tree canopy (USFS, public domain).
 - Waves: NOAA NDBC and Scripps CDIP buoys; forecasts from Open-Meteo (CC BY 4.0).
 - Weather: Open-Meteo forecast API (CC BY 4.0).
 - Coastline: Natural Earth 10m (public domain).

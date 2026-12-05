@@ -115,7 +115,7 @@ export class CloseUp {
     const range = s.viewRange;
     this.levels.forEach((L, i) => {
       const u = s.shared;
-      const on = this.enabled && s.closeupAllowed && s.nearOn && range < L.maxRange;
+      const on = this.enabled && s.closeupAllowed && s.nearOn && !s.quadTerrain && range < L.maxRange;
       // Re-centre on the target (whole tiles), keeping slots that still apply.
       const cx = Math.floor(tileX(lon, L.z)), cy = Math.floor(tileY(lat, L.z));
       const x0 = cx - Math.floor(L.n / 2), y0 = cy - Math.floor(L.n / 2);

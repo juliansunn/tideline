@@ -1,6 +1,6 @@
-import NationalMap from '@/components/NationalMap';
+import { permanentRedirect } from 'next/navigation';
 
-// The 2D national map: surf, tide pools, storm alerts and stations.
+// The 2D national map was retired: zoom out in the 3D world instead.
 export default function MapPage() {
-  return <NationalMap />;
+  permanentRedirect('/');
 }

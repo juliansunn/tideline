@@ -63,8 +63,9 @@ async function exportBytes(service: string, bbox: Tile['bbox'], w: number, h: nu
   return res;
 }
 
-async function demLayer(bbox: Tile['bbox'], w: number, h: number, rule: object): Promise<Float32Array> {
+async function demLayer(bbox: Tile['bbox'], w: number, h: number, rule: object, sr: Record<string, string> = {}): Promise<Float32Array> {
   const res = await exportBytes(DEM, bbox, w, h, {
+    ...sr,
     format: 'bip', pixelType: 'F32', interpolation: 'RSP_BilinearInterpolation',
     noData: String(NODATA), noDataInterpretation: 'esriNoDataMatchAny', mosaicRule: JSON.stringify(rule),
   });
@@ -124,6 +125,36 @@ export async function sceneElevation(tile: Tile, w = SCENE.width, h = SCENE.heig
   }
   if (!grid || missing(grid) > 0.5) throw new FetchError('NOAA has no seamless land and seafloor elevation for this stretch of coast yet');
   fillGaps(grid, w, h);
+  return { grid, sources };
+}
+
+/** Web Mercator tile size the terrain tiles use (pixels per side). */
+export const DEM_TILE_PX = 256;
+
+/**
+ * One Web Mercator tile (z/x/y, as the quadtree terrain) of NOAA land and
+ * seafloor elevation: metres above NAVD88, rows from the north, pixel
+ * centres where a 256-px map tile has them. CUDEM 1/9" first, then any
+ * NAVD88 coastal DEM; cells neither covers are NaN (the client fills them
+ * from coarser tiles). Null where NOAA has nothing here.
+ */
+export async function demTile(z: number, x: number, y: number): Promise<{ grid: Float32Array; sources: string[] } | null> {
+  const R = 6378137, o = Math.PI * R, w = (2 * o) / 2 ** z;
+  const bbox: Tile['bbox'] = [-o + x * w, o - (y + 1) * w, -o + (x + 1) * w, o - y * w];
+  const n = DEM_TILE_PX, sr = { bboxSR: '3857', imageSR: '3857' };
+  const sources: string[] = [];
+  const nan = (g: Float32Array) => { let k = 0; for (let i = 0; i < g.length; i++) if (Number.isNaN(g[i])) k++; return k / g.length; };
+  let grid = await demLayer(bbox, n, n, CUDEM_RULE, sr).catch(() => null);
+  if (grid && nan(grid) < 0.999) sources.push('NOAA NCEI CUDEM 1/9 arc-second topobathy (NAVD88)');
+  if (!grid || nan(grid) > 0.001) {
+    const backup = await demLayer(bbox, n, n, NAVD88_RULE, sr).catch(() => null);
+    if (backup && nan(backup) < 0.999) {
+      if (!grid) grid = backup;
+      else for (let i = 0; i < grid.length; i++) if (Number.isNaN(grid[i])) grid[i] = backup[i];
+      sources.push('NOAA NCEI coastal DEMs (NAVD88)');
+    }
+  }
+  if (!grid || nan(grid) > 0.98) return null;
   return { grid, sources };
 }
 
