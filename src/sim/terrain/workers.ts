@@ -1,0 +1,61 @@
+// A small pool of tile workers (tileWorker.ts) that fetch and decode heights,
+// imagery (with roads painted on, roads.ts) and water masks off the main
+// thread; the same code runs on this thread where workers aren't available.
+
+import { decodeTerrarium } from './decode';
+import { waterMask, type WaterMask } from './waterMask';
+import { withRoads } from '../roads';
+
+export type TileJob = {
+  kind: 'terrarium' | 'water' | 'image'; url: string; z?: number; x?: number; y?: number;
+  /** image: the vector tile URL template to paint roads from (none: no roads) */
+  roads?: string;
+};
+export type TileResult = { elev?: Float32Array; water?: WaterMask; img?: ImageBitmap };
+
+async function mainThread(msg: TileJob): Promise<TileResult> {
+  if (msg.kind === 'image') {
+    const img = await bitmap(msg.url);
+    return { img: img && msg.roads ? await withRoads(img, msg.roads, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0) : img ?? undefined };
+  }
+  if (msg.kind === 'water') return { water: (await waterMask(msg.url, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0)) ?? undefined };
+  const b = await bitmap(msg.url);
+  return { elev: b ? decodeTerrarium(b) : undefined };
+}
+
+/** Two to four workers fetch and decode heights, imagery and water masks (tileWorker.ts). */
+export class Workers {
+  private pool: Worker[] = [];
+  private next = 0;
+  private id = 0;
+  private waiting = new Map<number, (v: TileResult) => void>();
+  constructor(private max = 4) {}
+  run(msg: TileJob): Promise<TileResult> {
+    if (typeof Worker === 'undefined') return mainThread(msg); // same code, on this thread
+    if (!this.pool.length) for (let i = 0; i < Math.max(Math.min(2, this.max), Math.min(this.max, (navigator.hardwareConcurrency ?? 4) >> 1)); i++) {
+      const w = new Worker(new URL('./tileWorker.ts', import.meta.url), { type: 'module' });
+      w.onmessage = (e: MessageEvent<{ id: number } & TileResult>) => {
+        const done = this.waiting.get(e.data.id);
+        this.waiting.delete(e.data.id);
+        done?.(e.data);
+      };
+      // A worker that fails to start (or dies) mustn't leave loads hanging.
+      w.onerror = () => { for (const done of this.waiting.values()) done({}); this.waiting.clear(); };
+      this.pool.push(w);
+    }
+    const id = ++this.id;
+    const w = this.pool[this.next++ % this.pool.length];
+    return new Promise<TileResult>((res) => { this.waiting.set(id, res); w.postMessage({ id, ...msg }); });
+  }
+  dispose() { for (const w of this.pool) w.terminate(); this.pool = []; }
+}
+
+async function bitmap(url: string): Promise<ImageBitmap | null> {
+  try {
+    const r = await fetch(url);
+    if (!r.ok) return null;
+    return await createImageBitmap(await r.blob());
+  } catch {
+    return null;
+  }
+}
