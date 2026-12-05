@@ -8,6 +8,7 @@
 
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
+import { sportsOf, type Sport } from './sports';
 
 /** Vector tiles stop at z14; deeper imagery tiles paint a part of their z14 ancestor. */
 export const ROAD_Z = 14;
@@ -117,9 +118,10 @@ export function offsetLine(pts: Pt[], d: number): Pt[] {
 export type Road = { s: RoadStyle; lines: Pt[][]; x0: number; y0: number; x1: number; y1: number; shade: number };
 
 /** The drawable roads of one vector tile (in its own tile units), in draw order. */
-export function roadsOf(vt: VectorTile): { extent: number; roads: Road[] } | null {
+export function roadsOf(vt: VectorTile): { extent: number; roads: Road[]; sports: Sport[] } | null {
   const L = vt.layers.transportation;
-  if (!L) return null;
+  const sports = sportsOf(vt);
+  if (!L) return sports.length ? { extent: 4096, roads: [], sports } : null;
   const roads: Road[] = [];
   for (let i = 0; i < L.length; i++) {
     const f = L.feature(i);
@@ -133,7 +135,7 @@ export function roadsOf(vt: VectorTile): { extent: number; roads: Road[] } | nul
     roads.push({ s, lines, x0, y0, x1, y1, shade: 0.94 + 0.12 * (h - Math.floor(h)) });
   }
   roads.sort((a, b) => a.s.rank - b.s.rank);
-  return { extent: L.extent, roads };
+  return { extent: L.extent, roads, sports };
 }
 
 /** The part of a canvas 2D context the painter uses (OffscreenCanvas or a test double). */
@@ -210,7 +212,7 @@ export function paintRoads(ctx: Ctx, data: { extent: number; roads: Road[] }, v:
 
 // ---- fetching (with a small per-thread cache: deeper tiles share their z14 ancestor)
 
-const cache = new Map<string, Promise<{ extent: number; roads: Road[] } | null>>();
+const cache = new Map<string, Promise<{ extent: number; roads: Road[]; sports: Sport[] } | null>>();
 const CACHE_MAX = 48;
 
 export function roadTile(urlTemplate: string, z: number, x: number, y: number) {
@@ -226,23 +228,6 @@ export function roadTile(urlTemplate: string, z: number, x: number, y: number) {
   void p.then((v) => { if (!v) cache.delete(key); }); // retry failures later
   while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
   return p;
-}
-
-/** The imagery tile (z, x, y) with its roads painted on, or the bitmap as it was
- *  when there are none (or they can't be had). Closes the input when it returns a new one. */
-export async function withRoads(img: ImageBitmap, urlTemplate: string, z: number, x: number, y: number): Promise<ImageBitmap> {
-  if (z < ROAD_MIN_Z) return img;
-  const d = z - ROAD_Z;
-  const data = await roadTile(urlTemplate, ROAD_Z, x >> d, y >> d);
-  if (!data || !data.roads.length) return img;
-  const c = new OffscreenCanvas(img.width, img.height);
-  const ctx = c.getContext('2d');
-  if (!ctx) return img;
-  ctx.drawImage(img, 0, 0);
-  const n = paintRoads(ctx, data, { z, x, y, px: img.width, vz: ROAD_Z, vx: x >> d, vy: y >> d });
-  if (!n) return img;
-  img.close();
-  return c.transferToImageBitmap();
 }
 
 /** Roads on or off: ?roads=0 / localStorage tl-roads=0 turns them off (for comparing). */

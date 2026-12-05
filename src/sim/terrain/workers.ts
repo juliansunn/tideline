@@ -4,7 +4,7 @@
 
 import { decodeTerrarium } from './decode';
 import { waterMask, type WaterMask } from './waterMask';
-import { withRoads } from '../roads';
+import { paintGround } from '../groundPaint';
 
 export type TileJob = {
   kind: 'terrarium' | 'water' | 'image'; url: string; z?: number; x?: number; y?: number;
@@ -16,7 +16,7 @@ export type TileResult = { elev?: Float32Array; water?: WaterMask; img?: ImageBi
 async function mainThread(msg: TileJob): Promise<TileResult> {
   if (msg.kind === 'image') {
     const img = await bitmap(msg.url);
-    return { img: img && msg.roads ? await withRoads(img, msg.roads, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0) : img ?? undefined };
+    return { img: img && msg.roads ? await paintGround(img, msg.roads, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0) : img ?? undefined };
   }
   if (msg.kind === 'water') return { water: (await waterMask(msg.url, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0)) ?? undefined };
   const b = await bitmap(msg.url);

@@ -170,6 +170,69 @@ void main() {
   fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
 }`;
 
+// Streetlights (detailBuild.ts lampsOf): aLamp = (x, ground, z, code), code
+// the pool radius (m), negative for sodium orange. Two meshes share it: a
+// pool of light on the ground (a flat disc that follows the drawn ground,
+// added on), and the lamp head, a dot at least ~2 px across, so streets
+// still read as strings of lights from far off. Night only.
+const LAMP_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
+in vec3 position;
+in vec4 aLamp;
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 modelMatrix;
+uniform float uPixelAngle;
+uniform vec2 uFadeR;
+uniform float uHead;
+out vec2 vQ;
+out vec3 vCol;
+out float vK;
+out vec3 vPos;
+void main() {
+  vec4 base = modelMatrix * vec4(aLamp.x, 0.0, aLamp.z, 1.0);
+  float keep = (1.0 - smoothstep(uFadeR.x, uFadeR.y, length(base.xz - uEye.xz))) * smoothstep(0.02, 0.3, uNight);
+  if (keep <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+  float g = mapGround(base.xz, aLamp.y);
+  vCol = aLamp.w > 0.0 ? vec3(1.0, 0.86, 0.68) : vec3(1.0, 0.6, 0.26);
+  vQ = position.xz;
+  vec4 w;
+  if (uHead > 0.5) {
+    w = vec4(base.x, g * uExag + 7.5, base.z, 1.0);
+    vec2 d = w.xz - uEye.xz;
+    w.y -= dot(d, d) / (2.0 * 6371000.0);
+    float dist = length(w.xyz - uEye);
+    float size = max(0.45, 1.2 * uPixelAngle * dist);
+    vec4 c = viewMatrix * w;
+    c.xy += position.xz * size;
+    vK = keep * min(1.0, 0.45 / size + 0.35);
+    vPos = w.xyz;
+    gl_Position = projectionMatrix * c;
+    return;
+  }
+  float rad = abs(aLamp.w);
+  w = modelMatrix * vec4(aLamp.x + position.x * rad, 0.0, aLamp.z + position.z * rad, 1.0);
+  w.y = mapGround(w.xz, g) * uExag + 0.35;
+  vec2 d = w.xz - uEye.xz;
+  w.y -= dot(d, d) / (2.0 * 6371000.0);
+  vK = keep;
+  vPos = w.xyz;
+  gl_Position = projectionMatrix * viewMatrix * w;
+}`;
+const LAMP_FS = /* glsl */ `${COMMON}
+in vec2 vQ;
+in vec3 vCol;
+in float vK;
+in vec3 vPos;
+uniform float uFade;
+uniform float uHead;
+out highp vec4 fragColor;
+void main() {
+  float r2 = dot(vQ, vQ);
+  if (r2 >= 1.0) discard;
+  float a = uHead > 0.5 ? pow(1.0 - sqrt(r2), 2.0) * 2.2 : pow(1.0 - r2, 2.0) * 0.32;
+  fragColor = vec4(vCol * a * vK * uFade * (1.0 - hazeAt(vPos)), 1.0);
+}`;
+
 // Trees: a y-up model per instance. aInst = (x, ground, z, height),
 // aShape = (cos, sin of the turn, crown width factor).
 // Thinning with distance: past uThinD only a share of the trees (the first by
@@ -428,6 +491,28 @@ export class Detail {
       mesh.frustumCulled = false;
       group.add(mesh);
     }
+    if (out.lamps) {
+      const quad = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2); // x, z in -1..1 (y 0)
+      for (const head of [0, 1]) {
+        const g = new THREE.InstancedBufferGeometry();
+        g.setIndex(quad.getIndex());
+        g.setAttribute('position', quad.getAttribute('position'));
+        g.setAttribute('aLamp', new THREE.InstancedBufferAttribute(head ? out.lamps : out.lamps.slice(), 4));
+        g.instanceCount = out.lamps.length / 4;
+        gpuOnly(g, tileSphere);
+        const m = this.material(LAMP_VS, LAMP_FS, THREE.DoubleSide, head ? this.buildR : this.treeR);
+        m.uniforms.uHead = { value: head };
+        m.transparent = true;
+        m.depthWrite = false;
+        m.blending = THREE.AdditiveBlending;
+        mats.push(m);
+        const mesh = new THREE.Mesh(g, m);
+        mesh.frustumCulled = false;
+        mesh.renderOrder = 2;
+        mesh.userData.lamp = true;
+        group.add(mesh);
+      }
+    }
     shapes().forEach((shape, s) => {
       const t = out.trees[s];
       if (!t) return;
@@ -512,7 +597,11 @@ export class Detail {
       const ey = s.eyePos();
       const near = Math.hypot(Math.max(Math.min(px, qx) - ey.x, 0, ey.x - Math.max(px, qx)), Math.max(Math.min(pz, qz) - ey.z, 0, ey.z - Math.max(pz, qz)));
       t.group.visible = near < this.buildR.value.y && s.inView(px - 20, -50, pz - 20, qx + 20, top, qz + 20);
-      for (const c of t.group.children) if ((c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry) c.visible = near < this.treeR.value.y;
+      const night = (s.shared.uNight.value as number) > 0.02;
+      for (const c of t.group.children) {
+        if (c.userData.lamp) c.visible = night;
+        else if ((c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry) c.visible = near < this.treeR.value.y;
+      }
       // Draw only the share of trees the nearest point of the tile keeps (TREE_VS).
       if (t.group.visible && t.trees) {
         const e = s.eyePos();

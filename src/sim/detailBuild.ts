@@ -10,6 +10,8 @@ import { PbfReader } from 'pbf';
 import { ShapeUtils, Vector2 } from 'three';
 import { CANOPY_PX, canopySpots } from './canopy';
 import { offsetLine, roadStyle } from './roads';
+import { minRect, type Rect } from './geom';
+export { minRect, type Rect } from './geom';
 
 const Z = 14;
 const D = Math.PI / 180;
@@ -81,32 +83,6 @@ export function roofColour(img: Img, ring: Pt[]): [number, number, number] | nul
   const out: [number, number, number] = [0, 0, 0];
   for (let k = a; k < b; k++) for (let c = 0; c < 3; c++) out[c] += lin(px[k][c + 1] / 255);
   return out.map((v) => (v / (b - a)) * ROOF_GAIN) as [number, number, number];
-}
-
-/** Smallest rectangle around points (x, z): centre, unit axis u (the long side), half-lengths a ≥ b. */
-export type Rect = { cx: number; cz: number; ux: number; uz: number; a: number; b: number };
-export function minRect(pts: Array<{ x: number; z: number }>): Rect {
-  let best: Rect | null = null, bestA = Infinity;
-  for (let k = 0; k < pts.length - 1; k++) {
-    let ux = pts[k + 1].x - pts[k].x, uz = pts[k + 1].z - pts[k].z;
-    const l = Math.hypot(ux, uz);
-    if (l < 1e-6) continue;
-    ux /= l; uz /= l;
-    let s0 = Infinity, s1 = -Infinity, t0 = Infinity, t1 = -Infinity;
-    for (const p of pts) {
-      const s = p.x * ux + p.z * uz, t = -p.x * uz + p.z * ux;
-      s0 = Math.min(s0, s); s1 = Math.max(s1, s); t0 = Math.min(t0, t); t1 = Math.max(t1, t);
-    }
-    const area = (s1 - s0) * (t1 - t0);
-    if (area < bestA) {
-      bestA = area;
-      const sm = (s0 + s1) / 2, tm = (t0 + t1) / 2;
-      const r = { cx: sm * ux - tm * uz, cz: sm * uz + tm * ux, ux, uz, a: (s1 - s0) / 2, b: (t1 - t0) / 2 };
-      // Long side first.
-      best = r.a >= r.b ? r : { cx: r.cx, cz: r.cz, ux: -uz, uz: ux, a: r.b, b: r.a };
-    }
-  }
-  return best ?? { cx: pts[0]?.x ?? 0, cz: pts[0]?.z ?? 0, ux: 1, uz: 0, a: 0, b: 0 };
 }
 
 /** A pitched roof over a rectangle: eaves at height eave (overhanging by over),
@@ -198,12 +174,14 @@ export type BuildInput = {
 };
 export type Buildings = { position: Float32Array; normal: Float32Array; color: Float32Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array };
 export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32Array; aRank: Float32Array };
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[] };
+/** Streetlights: x, ground, z, code per lamp (code: pool radius in m, negative for sodium orange). */
+export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
   ...(o.buildings ? Object.values(o.buildings) : []),
   ...o.trees.flatMap((t) => (t ? Object.values(t) : [])),
+  ...(o.lamps ? [o.lamps] : []),
 ].map((a) => a.buffer);
 
 function hsl(h: number, s: number, l: number): [number, number, number] {
@@ -297,9 +275,62 @@ function addBridges(vt: VectorTile | null, k: Sink) {
   }
 }
 
+/** Lamp spacing (m) and pool radius (m) by road class; service roads only some of the time. */
+const LAMP: Record<string, [number, number]> = {
+  motorway: [55, 18], trunk: [45, 17], primary: [36, 16], secondary: [36, 15], tertiary: [40, 13], minor: [38, 12], service: [45, 10],
+};
+export const MAX_LAMPS = 8000;
+
+/** Streetlights along the tile's roads: spaced by class, staggered both sides
+ *  on wide roads, one side on small ones, at the road's edge; none in
+ *  tunnels, on tracks and paths, or in the water. */
+export function lampsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground']): Float32Array | null {
+  const tl = vt?.layers.transportation;
+  if (!tl) return null;
+  const ext = tl.extent, tw = mx(ext, ext), th = mz(ext, ext);
+  const out: number[] = [];
+  for (let i = 0; i < tl.length && out.length < MAX_LAMPS * 4; i++) {
+    const f = tl.feature(i);
+    if (f.type !== 2) continue;
+    const p = f.properties as Record<string, unknown>;
+    const spec = LAMP[String(p.class)];
+    if (!spec || p.brunnel === 'tunnel') continue;
+    const st = roadStyle(p);
+    if (!st) continue;
+    const fh = hash(i * 3.7 + tl.length);
+    if (p.class === 'service' && fh < 0.5) continue;
+    const sodium = fh < 0.3; // the rest have gone LED
+    const [gap, pool] = spec;
+    const both = st.w >= 11;
+    const side0 = fh < 0.65 ? 1 : -1;
+    for (const line of f.loadGeometry() as Pt[][]) {
+      const M = line.map((q) => ({ x: mx(q.x, ext), y: mz(q.y, ext) }));
+      let next = gap * hash(i + line.length * 0.13), k = 0, walked = 0;
+      for (let j = 0; j < M.length - 1 && out.length < MAX_LAMPS * 4; j++) {
+        const a = M[j], b = M[j + 1], len = Math.hypot(b.x - a.x, b.y - a.y);
+        if (!len) continue;
+        const ux = (b.x - a.x) / len, uy = (b.y - a.y) / len;
+        while (next <= walked + len) {
+          const t = next - walked;
+          const side = both ? (k % 2 ? 1 : -1) : side0;
+          const off = st.w / 2 + 1.2;
+          const x = a.x + ux * t + uy * off * side, z = a.y + uy * t - ux * off * side;
+          next += gap; k++;
+          if (x < 0 || z < 0 || x >= tw || z >= th) continue; // the neighbouring tile's
+          const g = ground((x / tw) * ext, (z / th) * ext, ext);
+          if (g == null || g < 0.3) continue;
+          out.push(x, g, z, sodium ? -pool : pool);
+        }
+        walked += len;
+      }
+    }
+  }
+  return out.length ? new Float32Array(out) : null;
+}
+
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
-  const out: BuildOutput = { buildings: null, trees: [] };
+  const out: BuildOutput = { buildings: null, trees: [], lamps: null };
   const vt = inp.osm ? new VectorTile(new PbfReader(new Uint8Array(inp.osm))) : null;
   const ov = inp.overture ? new VectorTile(new PbfReader(new Uint8Array(inp.overture))) : null;
   const lon0 = lonOf(x), lat0 = latOf(y), lon1 = lonOf(x + 1), lat1 = latOf(y + 1);
@@ -414,6 +445,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
     ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0, colour: p.facade_color, roofColour: p.roof_color, known: Number(p.height) > 0 || Number(p.num_floors) > 0, flat: p.roof_shape === 'flat' }
     : null));
   addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz });
+  out.lamps = lampsOf(vt, mx, mz, ground);
   if (pos.length) {
     const position = new Float32Array(pos);
     out.buildings = {

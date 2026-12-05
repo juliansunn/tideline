@@ -543,15 +543,14 @@ void main() {
   vec3 col = albedo * light * 1.1;
   // Rain darkens the ground.
   col *= 1.0 - 0.22 * uRain * step(uLevel, e);
-  // Night: warm streetlights where the imagery looks built-up.
+  // Night: a faint warm glow where the imagery looks built-up (the lamps
+  // themselves are real ones along the roads: detail.ts).
   if (uNight > 0.05 && uUseImagery && e > 1.0) {
     vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
     float sat = max(img.r, max(img.g, img.b)) - min(img.r, min(img.g, img.b));
     float built = smoothstep(0.12, 0.05, sat) * smoothstep(0.25, 0.5, dot(img, vec3(0.33)));
-    vec2 cellId = floor(vPos.xz / 9.0);
-    float lamp = step(0.955, hash(cellId)) * smoothstep(0.32, 0.0, length(fract(vPos.xz / 9.0) - 0.5));
     float flat_ = smoothstep(0.25, 0.05, slope);
-    col += vec3(1.0, 0.7, 0.38) * (lamp * 1.6 + 0.035) * built * flat_ * uNight;
+    col += vec3(1.0, 0.7, 0.38) * 0.035 * built * flat_ * uNight;
   }
 
   vec2 m = texture(uMask, vUV).rg;

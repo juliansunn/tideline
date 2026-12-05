@@ -3,7 +3,7 @@
 //   out {id, elev: Float32Array} | {id, img: ImageBitmap} | {id, water: WaterMask} | {id, none: true}
 import { decodeTerrarium } from './decode';
 import { waterMask } from './waterMask';
-import { withRoads } from '../roads';
+import { paintGround } from '../groundPaint';
 import type { TileJob } from './workers';
 
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
@@ -21,7 +21,7 @@ self.onmessage = async (e: MessageEvent<TileJob & { id: number }>) => {
       const r = await fetch(url);
       if (!r.ok) return post({ id, none: true });
       let img = await createImageBitmap(await r.blob());
-      if (roads) img = await withRoads(img, roads, z, x, y);
+      if (roads) img = await paintGround(img, roads, z, x, y); // enhanced, sports grounds and roads painted on
       return post({ id, img }, [img]);
     }
     const water = await waterMask(url, z, x, y);
