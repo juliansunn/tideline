@@ -18,6 +18,7 @@ import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { TilesRenderer } from '3d-tiles-renderer';
 import { GLTFExtensionsPlugin, GoogleCloudAuthPlugin, TileCompressionPlugin } from '3d-tiles-renderer/plugins';
 import type { Scene } from './scene';
+import { RING_MAP_GLSL } from './groundMap';
 
 const D = Math.PI / 180;
 const R_DROP = 2 * 6371000;
@@ -70,7 +71,7 @@ export class GoogleTiles {
   private credit: HTMLDivElement;
   private lastCredit = 0;
   /** Shared with every tile material's patch. */
-  private u = { uTlCut: { value: 0.6 }, uTlLight: { value: 1 } };
+  private u = { uTlLevel: { value: 0 }, uTlExag: { value: 1 }, uTlLight: { value: 1 } };
 
   /** Called once if the tileset can't be had (bad key, API not enabled, quota): the caller falls back. */
   onFail: ((why: string) => void) | null = null;
@@ -115,20 +116,26 @@ export class GoogleTiles {
       mat.polygonOffsetUnits = -4;
       const s = this.scene.shared;
       mat.onBeforeCompile = (sh) => {
-        Object.assign(sh.uniforms, this.u, { uFogColor: s.uFogColor, uFogNear: s.uFogNear, uFogFar: s.uFogFar });
+        Object.assign(sh.uniforms, this.u, { uFogColor: s.uFogColor, uFogNear: s.uFogNear, uFogFar: s.uFogFar,
+          uRingMap: s.uRingMap ?? { value: null }, uRMap: s.uRMap ?? { value: new THREE.Vector3(0, 0, 1) }, uROn: s.uROn ?? { value: 0 }, uRSize: s.uRSize ?? { value: 2 } });
         sh.vertexShader = sh.vertexShader
           .replace('#include <common>', '#include <common>\nvarying vec3 vTlW;')
           .replace('#include <project_vertex>', '#include <project_vertex>\nvTlW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
         sh.fragmentShader = sh.fragmentShader
           .replace('#include <common>', `#include <common>
 varying vec3 vTlW;
-uniform float uTlCut;
+uniform float uTlLevel;
+uniform float uTlExag;
 uniform float uTlLight;
 uniform vec3 uFogColor;
 uniform float uFogNear;
-uniform float uFogFar;`)
+uniform float uFogFar;
+${RING_MAP_GLSL}`)
           .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
-{ vec2 d = vTlW.xz - cameraPosition.xz; if (vTlW.y < uTlCut - dot(d, d) / ${R_DROP.toFixed(1)}) discard; }`)
+{ vec2 d = vTlW.xz - cameraPosition.xz;
+  // Over our sea, clear all of Google's (lumpy) water; on land only what's below the tide.
+  float tlCut = (mapRings(vTlW.xz, 1.0e4) < uTlLevel + 0.4 ? uTlLevel + 2.2 : uTlLevel + 0.6) * uTlExag;
+  if (vTlW.y < tlCut - dot(d, d) / ${R_DROP.toFixed(1)}) discard; }`)
           .replace(/}\s*$/, `  gl_FragColor.rgb *= uTlLight;
   float tlD = max(length(vTlW - cameraPosition) - uFogNear, 0.0);
   gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColor, (1.0 - exp(-1.1 * min(tlD, 12000.0) / uFogFar)) * 0.9);
@@ -149,7 +156,8 @@ uniform float uFogFar;`)
     const ell = this.tiles.ellipsoid;
     ecefToLocal((la, lo, m) => ell.getEastNorthUpFrame(la, lo, 0, m), lon, lat, eye.x, eye.z, far.scale, ex, this.offset ?? 0, this.tiles.group.matrix);
     this.tiles.group.updateMatrixWorld(true);
-    this.u.uTlCut.value = (s.level + 0.6) * ex;
+    this.u.uTlLevel.value = s.level;
+    this.u.uTlExag.value = ex;
     this.u.uTlLight.value = 1 - 0.85 * (s.shared.uNight.value as number);
     this.tiles.setResolutionFromRenderer(cam, s.renderer);
     cam.updateMatrixWorld();
