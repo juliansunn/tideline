@@ -12,7 +12,7 @@ import { attachOrbit } from './orbit';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
 import { Scene, type Quality } from './scene';
 import { moonPhase } from './astro';
-import { CLEAR, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
+import { CLEAR, litShare, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import { Governor } from './governor';
 import { Jobs } from './jobs';
@@ -742,6 +742,7 @@ export class Engine {
     const moon = moonPosition(this.t, this.lat, this.lon);
     const w = this.weatherNow();
     this.scene.sky = skyState(sun, moon, moonPhase(this.t), w);
+    this.scene.shared.uLit.value = litShare(this.t, this.lon);
     this.scene.moonNorth = toWorld({ alt: this.lat, az: 0 });
     const wind = w.windMs;
     const sea = this.slots[2];

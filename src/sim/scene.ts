@@ -488,6 +488,8 @@ export class Scene {
       uHorizon: { value: new THREE.Vector3() },
       uAmbient: { value: new THREE.Vector3(0.5, 0.55, 0.6) },
       uNight: { value: 0 },
+      /** share of windows lit at night (sky.ts litShare) */
+      uLit: { value: 0.2 },
       uCloud: { value: 0 },
       uRain: { value: 0 },
       uWind: { value: new THREE.Vector2() },

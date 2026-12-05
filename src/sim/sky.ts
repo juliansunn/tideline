@@ -168,3 +168,16 @@ export function moonPhaseName(phase: number): string {
   const names = ['New moon', 'Waxing crescent', 'First quarter', 'Waxing gibbous', 'Full moon', 'Waning gibbous', 'Last quarter', 'Waning crescent'];
   return `${names[Math.round(p * 8) % 8]}, ${lit}% lit`;
 }
+
+/** Share of windows lit at night by local (solar) time: most in the evening,
+ *  few in the small hours. t: unix seconds; lon: degrees east. */
+export function litShare(t: number, lon: number) {
+  const h = ((((t / 3600 + lon / 15) % 24) + 24) % 24);
+  // hour → share, linear between (wraps at 24)
+  const K: Array<[number, number]> = [[0, 0.12], [2, 0.05], [4.5, 0.04], [6, 0.12], [8, 0.1], [17, 0.22], [19, 0.3], [22, 0.24], [24, 0.12]];
+  for (let i = 1; i < K.length; i++) {
+    const [h0, s0] = K[i - 1], [h1, s1] = K[i];
+    if (h <= h1) return s0 + ((s1 - s0) * (h - h0)) / (h1 - h0);
+  }
+  return K[0][1];
+}

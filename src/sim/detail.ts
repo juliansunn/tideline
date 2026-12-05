@@ -82,8 +82,10 @@ out vec3 vN;
 out vec3 vCol;
 out vec2 vFacade;
 out float vKeep;
+flat out float vSeed;
 void main() {
   vec4 a = modelMatrix * vec4(aAnchor.x, 0.0, aAnchor.y, 1.0);
+  vSeed = hash(aAnchor * 0.731 + 17.3); // one per building (its anchor corner)
   float g = mapGround(a.xz, aGround);
   // A building under ~1.5 px across dissolves (the imagery shows its roof).
   float dist = max(1.0, length(vec3(a.x, g * uExag, a.z) - uEye));
@@ -112,14 +114,19 @@ bool doorHidden(float f) { return f < 0.999 && f <= hash(floor(gl_FragCoord.xy))
 `;
 
 // Walls get a window grid from the facade attribute (metres along, metres
-// up); windows catch the sky by day and some glow warm at night.
+// up); windows catch the sky by day. At night a share of rooms is lit: uLit
+// (by the hour) scaled per building, some buildings dark, a room one to three
+// windows wide, warm or cool light. Far off, where windows are under a pixel,
+// the facade glows with that share's average instead of a per-pixel coin toss.
 const BUILDING_FS = /* glsl */ `${COMMON}
 in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
 in vec2 vFacade;
 in float vKeep;
+flat in float vSeed;
 uniform float uFade;
+uniform float uLit;
 out highp vec4 fragColor;
 ${LIT}
 void main() {
@@ -127,18 +134,28 @@ void main() {
   vec3 n = normalize(vN);
   if (!gl_FrontFacing) n = -n;
   vec3 albedo = vCol;
-  float glow = 0.0;
+  vec3 glowC = vec3(0.0);
   if (vFacade.x >= 0.0 && vFacade.y > 3.0) {
     vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
     vec2 f = fract(cell);
     float win = step(0.18, f.x) * step(f.x, 0.82) * step(0.25, f.y) * step(f.y, 0.85);
     float aa = clamp(1.5 - 2.0 * max(fwidth(cell.x), fwidth(cell.y)), 0.0, 1.0);
     win = mix(0.35, win, aa);
-    float h = hash(floor(cell) + 3.7);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
-    glow = win * step(0.55, h) * uNight * 0.9;
+    if (uNight > 0.01) {
+      float share = uLit * mix(0.3, 1.7, fract(vSeed * 7.13)) * step(0.15, fract(vSeed * 3.71));
+      float roomW = 1.0 + floor(fract(vSeed * 5.31) * 3.0);
+      vec2 room = vec2(floor(floor(cell.x) / roomW), floor(cell.y));
+      float h = hash(room + vSeed * 91.7);
+      float on = step(h, share);
+      float h2 = hash(room * 1.37 + vSeed * 13.1);
+      vec3 tint = mix(vec3(1.0, 0.74, 0.42), vec3(0.85, 0.9, 1.0), step(0.75, h2)) * (0.55 + 0.6 * fract(h2 * 9.7));
+      vec3 nearGlow = tint * win * on;
+      vec3 farGlow = vec3(1.0, 0.8, 0.55) * 0.3 * share;
+      glowC = mix(farGlow, nearGlow, aa) * uNight * 0.9;
+    }
   }
-  vec3 col = litColor(albedo, n) + vec3(1.0, 0.78, 0.45) * glow;
+  vec3 col = litColor(albedo, n) + glowC;
   fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
 }`;
 
