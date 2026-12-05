@@ -145,6 +145,8 @@ export class Scene {
   readonly renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private view = new THREE.PerspectiveCamera(45, 1, 1, 80000);
+  /** The camera the scene renders with (for layers that stream by view, like googleTiles.ts). */
+  get viewCamera() { return this.view; }
   private terrainMat: THREE.RawShaderMaterial;
   private waterMat: THREE.RawShaderMaterial;
   private skyMat: THREE.RawShaderMaterial;

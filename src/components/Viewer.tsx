@@ -14,6 +14,7 @@ import { Clouds } from '@/sim/clouds';
 import { Currents } from '@/sim/currents';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
+import { GoogleTiles, googleTilesKey } from '@/sim/googleTiles';
 import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
@@ -160,17 +161,28 @@ function attachWorld(engine: Engine, world: World, on: {
   const currents = new Currents(scene);
   const detail = new Detail(scene, tilesUrl());
   const closeup = new CloseUp(scene, Math.min(window.innerWidth, window.innerHeight) < 700);
+  // Google Photorealistic 3D Tiles (opt-in): they replace our buildings, trees and close-up imagery.
+  const gKey = googleTilesKey();
+  const google = gKey ? new GoogleTiles(scene, gKey) : null;
+  const exagBefore = scene.exag;
+  if (google) { closeup.enabled = false; engine.setExag(1); } // the mesh is true to scale
   const layers: Session['layers'] = { labels, clouds, currents, detail };
   const plane = new Aircraft(scene);
   const offs: Array<() => void> = [];
   offs.push(engine.addFrameHook((dt) => plane.update(dt)));
   for (const k of Object.keys(layerOn) as LayerKey[]) layers[k].enabled = layerOn[k];
+  if (google) {
+    detail.enabled = false;
+    // Key rejected or API off: back to our own buildings and imagery.
+    google.onFail = () => { detail.enabled = layerOn.detail; closeup.enabled = true; engine.setExag(exagBefore); };
+  }
   scene.onRender = () => {
     labels.place();
     clouds.update();
     currents.update();
     detail.update();
     closeup.update();
+    google?.update();
   };
   // Grabbing the view stops a fly-to.
   const stopFlight = () => rig.cancelMove();
@@ -323,6 +335,7 @@ function attachWorld(engine: Engine, world: World, on: {
     currents.dispose();
     detail.dispose();
     closeup.dispose();
+    google?.dispose();
     world.dispose();
   };
   return { layers, plane, flyTo: flyCam, stopFlight, detach };
