@@ -13,7 +13,7 @@ import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { COMMON } from './shaders';
 import { overtureTile } from './overture';
 import { fetchCanopy } from './canopy';
-import { buildTile, decodeImage, GROUND_N, type BuildInput, type BuildOutput } from './detailBuild';
+import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type BuildOutput } from './detailBuild';
 import type { Scene } from './scene';
 import { stats } from './stats';
 import { Cancelled, hostOf, loads } from './loadQueue';
@@ -125,6 +125,7 @@ out vec3 vN;
 out vec3 vCol;
 out vec2 vFacade;
 out vec2 vRoofUv;
+out float vLook;
 flat out float vSeed;
 void main() {
   vRoofUv = aRoofUv;
@@ -133,15 +134,19 @@ void main() {
   float g = mapGround(a.xz, aGround);
   // No dither anywhere: a building going away settles into the ground (its
   // walls sink, its roof, coloured from the aerial photo, lands on the photo
-  // of itself), so far off it becomes the imagery's own blur. Under ~2 px
+  // of itself), so far off it becomes the imagery's own blur. Under ~1.5 px
   // across, past the loaded block's edge (by distance, not tile by tile), or
   // as the whole layer hands over to the photo (uFade, also the rise of a
-  // newly arrived tile).
+  // newly arrived tile); each time after easing into the photo's look.
   float dist = max(1.0, length(vec3(a.x, g * uExag, a.z) - uEye));
-  float keep = smoothstep(0.8, 2.5, abs(aSize) / (uPixelAngle * dist));
-  keep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, length(a.xz - uEye.xz));
-  keep *= uFade;
-  if (aSize < 0.0) keep = step(0.02, keep); // bridges: shown or not (their decks have their own heights)
+  float px = abs(aSize) / (uPixelAngle * dist);
+  float r = length(a.xz - uEye.xz), rw = uFadeR.y - uFadeR.x;
+  // First it takes on the photo's look (vLook → 0: see FAR_LOOK), then it goes.
+  vLook = smoothstep(2.0, 7.0, px) * (1.0 - smoothstep(uFadeR.x - rw, uFadeR.x, r)) * smoothstep(0.5, 1.0, uFade);
+  float keep = smoothstep(0.6, 1.6, px);
+  keep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, r);
+  keep *= smoothstep(0.0, 0.5, uFade);
+  if (aSize < 0.0) { keep = step(0.02, keep); vLook = 1.0; } // bridges: shown or not (their decks have their own heights)
   if (keep <= 0.02) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   keep = keep * keep * (3.0 - 2.0 * keep);
   vec4 w = modelMatrix * vec4(position.x, 0.0, position.z, 1.0);
@@ -157,7 +162,16 @@ void main() {
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
 
+// FAR_LOOK: how the ground photo shows a thing: its photo colour (linear here,
+// raw sRGB in the terrain shader, which does no conversion) under the
+// terrain's light for flat ground (shaders.ts). Buildings and trees ease into
+// this before they sink or shrink away, so going doesn't show: the far city
+// reads as the photo instead of thinning out from green and grey 3D to flat.
 const LIT = /* glsl */ `
+vec3 farLook(vec3 linearAlbedo) {
+  vec3 light = uAmbient * 1.1 + uSunColor * max(uSun.y, 0.0) * 0.95;
+  return pow(max(linearAlbedo, vec3(0.0)), vec3(1.0 / 2.2)) * light * 1.1;
+}
 vec3 litColor(vec3 albedo, vec3 n) {
   float lambert = max(dot(n, uSun), 0.0);
   vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
@@ -176,6 +190,7 @@ in vec3 vN;
 in vec3 vCol;
 in vec2 vFacade;
 in vec2 vRoofUv;
+in float vLook;
 flat in float vSeed;
 uniform float uLit;
 uniform sampler2D uRoofTex;
@@ -187,12 +202,14 @@ void main() {
   vec3 n = normalize(vN);
   if (!gl_FrontFacing) n = -n;
   vec3 albedo = vCol;
+  vec3 far = vCol;
   // Roofs (faces looking up) show the aerial photo of themselves (roofAtlas.ts),
   // with the photo's colour cast pulled towards grey as for roof colours; red tile kept.
   if (uRoofOn > 0.5 && vRoofUv.x >= 0.0 && n.y > 0.45) {
     vec3 ph = texture(uRoofTex, vRoofUv).rgb * 1.25;
     float L = dot(ph, vec3(0.2126, 0.7152, 0.0722));
     if (!(ph.r > ph.g * 1.35 && ph.r > ph.b * 1.5)) ph = mix(vec3(L), ph, 0.7);
+    far = texture(uRoofTex, vRoofUv).rgb;
     albedo = ph;
   }
   vec3 glowC = vec3(0.0);
@@ -216,7 +233,7 @@ void main() {
       glowC = mix(farGlow, nearGlow, aa) * uNight * 0.9;
     }
   }
-  vec3 col = litColor(albedo, n) + glowC;
+  vec3 col = mix(farLook(far), litColor(albedo, n), vLook) + glowC;
   fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
 }`;
 
@@ -288,7 +305,8 @@ void main() {
 // Thinning with distance: past uThinD only a share of the trees (the first by
 // aRank, a random order) is kept, each grown by 1/sqrt(share) so the canopy's
 // cover stays the same (up to 1.6×); a tree leaving shrinks away (no dither), as
-// does one under ~2 px across, and a newly arrived tile's trees grow in.
+// does one under ~1.5 px across (after taking on the photo's look: FAR_LOOK),
+// and a newly arrived tile's trees grow in.
 const TREE_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
 in vec3 position;
 in vec3 normal;
@@ -309,6 +327,8 @@ uniform float uFade;
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
+out vec3 vFar;
+out float vLook;
 void main() {
   vec4 base = modelMatrix * vec4(aInst.x, 0.0, aInst.z, 1.0);
   float g = mapGround(base.xz, aInst.y);
@@ -319,9 +339,13 @@ void main() {
   // Capped: past it thinning wins over cover (huge crowns read as blobs over roads and roofs).
   float grow = min(1.6, inversesqrt(share));
   float keep = clamp((share - aRank) / ${THIN_RAMP.toFixed(2)}, 0.0, 1.0);
-  keep *= smoothstep(0.8, 2.5, aInst.w * aShape.z * 0.7 * grow / (uPixelAngle * dist));
-  keep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, length(base.xz - uEye.xz));
-  keep *= uFade;
+  float px = aInst.w * aShape.z * 0.7 * grow / (uPixelAngle * dist);
+  float r = length(base.xz - uEye.xz), rw = uFadeR.y - uFadeR.x;
+  // The photo's look first (FAR_LOOK), then shrinking away.
+  vLook = smoothstep(2.0, 7.0, px) * (1.0 - smoothstep(uFadeR.x - rw, uFadeR.x, r)) * smoothstep(0.5, 1.0, uFade);
+  keep *= smoothstep(0.6, 1.6, px);
+  keep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, r);
+  keep *= smoothstep(0.0, 0.5, uFade);
   if (keep <= 0.02) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   keep = keep * keep * (3.0 - 2.0 * keep);
   mat2 rot = mat2(aShape.x, aShape.y, -aShape.y, aShape.x);
@@ -337,6 +361,7 @@ void main() {
   vPos = w.xyz;
   vN = n;
   vCol = color * aTint;
+  vFar = aTint / ${TREE_GAIN.toFixed(2)}; // the canopy's photo colour (detailBuild.ts)
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
 
@@ -344,10 +369,12 @@ const TREE_FS = /* glsl */ `${COMMON}
 in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
+in vec3 vFar;
+in float vLook;
 out highp vec4 fragColor;
 ${LIT}
 void main() {
-  vec3 col = litColor(vCol, normalize(vN));
+  vec3 col = mix(farLook(vFar), litColor(vCol, normalize(vN)), vLook);
   fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
 }`;
 
