@@ -68,6 +68,16 @@ export function toWorld({ alt, az }: AltAz): [number, number, number] {
 export type Weather = { cloud: number; rainMm: number; windMs: number; windFrom: number; visKm: number };
 export const CLEAR: Weather = { cloud: 0.15, rainMm: 0, windMs: 4, windFrom: 270, visKm: 30 };
 
+/** Measured wind folded into the forecast's: the measurement at its time,
+ *  easing back to the forecast a couple of hours away. Calm keeps the forecast's direction. */
+export function blendWind(w: Weather, obs: { ms: number; from: number | null; observed: number } | null | undefined, t: number): Weather {
+  if (!obs) return w;
+  const k = Math.exp(-Math.abs(t - obs.observed) / (2 * 3600));
+  const from = obs.from ?? w.windFrom;
+  const dd = ((((from - w.windFrom) % 360) + 540) % 360) - 180;
+  return { ...w, windMs: w.windMs + (obs.ms - w.windMs) * k, windFrom: (w.windFrom + dd * k + 360) % 360 };
+}
+
 type RGB = [number, number, number];
 const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 const scale = (a: RGB, k: number): RGB => [a[0] * k, a[1] * k, a[2] * k];
@@ -167,4 +177,17 @@ export function moonPhaseName(phase: number): string {
   const lit = Math.round(((1 - Math.cos(2 * Math.PI * p)) / 2) * 100);
   const names = ['New moon', 'Waxing crescent', 'First quarter', 'Waxing gibbous', 'Full moon', 'Waning gibbous', 'Last quarter', 'Waning crescent'];
   return `${names[Math.round(p * 8) % 8]}, ${lit}% lit`;
+}
+
+/** Share of windows lit at night by local (solar) time: most in the evening,
+ *  few in the small hours. t: unix seconds; lon: degrees east. */
+export function litShare(t: number, lon: number) {
+  const h = ((((t / 3600 + lon / 15) % 24) + 24) % 24);
+  // hour → share, linear between (wraps at 24)
+  const K: Array<[number, number]> = [[0, 0.12], [2, 0.05], [4.5, 0.04], [6, 0.12], [8, 0.1], [17, 0.22], [19, 0.3], [22, 0.24], [24, 0.12]];
+  for (let i = 1; i < K.length; i++) {
+    const [h0, s0] = K[i - 1], [h1, s1] = K[i];
+    if (h <= h1) return s0 + ((s1 - s0) * (h - h0)) / (h1 - h0);
+  }
+  return K[0][1];
 }

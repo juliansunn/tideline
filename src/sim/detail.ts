@@ -12,7 +12,7 @@ import * as THREE from 'three';
 import { COMMON } from './shaders';
 import { overtureTile } from './overture';
 import { fetchCanopy } from './canopy';
-import { buildTile, GROUND_N, type BuildInput, type BuildOutput } from './detailBuild';
+import { buildTile, decodeImage, GROUND_N, type BuildInput, type BuildOutput } from './detailBuild';
 import type { Scene } from './scene';
 import { stats } from './stats';
 import { Cancelled, hostOf, loads } from './loadQueue';
@@ -55,10 +55,29 @@ function buildOffThread(input: BuildInput): Promise<BuildOutput> {
       };
     } catch { worker = null; }
   }
-  if (!worker) return Promise.resolve(buildTile(input));
+  if (!worker) return Promise.all([input.roofJpg, input.atlasJpg].map((b) => (b ? decodeImage(b).catch(() => null) : null))).then(([roofImg, atlasImg]) => buildTile({ ...input, roofJpg: null, atlasJpg: null, roofImg, atlasImg }));
   const id = nextId++;
-  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }); });
+  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }, [input.roofJpg, input.atlasJpg].filter((b): b is ArrayBuffer => !!b)); });
 }
+
+/** USGS aerial photo of a z14 tile (US only; ~1.9 m/px), for roof colours. */
+const ROOF_PX = 1024;
+/** Near the eye (tiles one ring out or closer) the photo is fetched sharper: it textures the roofs. */
+const ROOF_PX_HI = 2048;
+function tileBbox(x: number, y: number) {
+  const M = 40075016.686, w = M / 2 ** Z;
+  return [x * w - M / 2, M / 2 - (y + 1) * w, (x + 1) * w - M / 2, M / 2 - y * w].map((v) => v.toFixed(2)).join(',');
+}
+function roofPhotoUrl(x: number, y: number, px = ROOF_PX) {
+  return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export?bbox=${tileBbox(x, y)}&bboxSR=3857&imageSR=3857&size=${px},${px}&format=jpg&f=image`;
+}
+/** NAIP (~0.6 m/px, much sharper than the export above): the roofs' texture near the eye.
+ *  Trees are still found in the USGS photo (treeLike is calibrated on its colours). */
+function naipUrl(x: number, y: number) {
+  return `https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage?bbox=${tileBbox(x, y)}&bboxSR=3857&imageSR=3857&size=${ROOF_PX_HI},${ROOF_PX_HI}&format=jpg&compressionQuality=85&f=image`;
+}
+const imageOrNull = (url: string, ms: number) =>
+  fetch(url, { signal: AbortSignal.timeout(ms) }).then((r) => (r.ok && (r.headers.get('content-type') ?? '').includes('image') ? r.arrayBuffer() : null)).catch(() => null);
 
 // Positions are (x, height above the ground, z) in metres from the tile's
 // north-west corner. The base is the drawn ground (ground map) at aAnchor,
@@ -72,6 +91,7 @@ in vec2 facade;
 in float aGround;
 in vec2 aAnchor;
 in float aSize;
+in vec2 aRoofUv;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
@@ -81,18 +101,25 @@ out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
 out vec2 vFacade;
+out vec2 vRoofUv;
 out float vKeep;
+flat out float vSeed;
 void main() {
+  vRoofUv = aRoofUv;
   vec4 a = modelMatrix * vec4(aAnchor.x, 0.0, aAnchor.y, 1.0);
+  vSeed = hash(aAnchor * 0.731 + 17.3); // one per building (its anchor corner)
   float g = mapGround(a.xz, aGround);
   // A building under ~1.5 px across dissolves (the imagery shows its roof).
   float dist = max(1.0, length(vec3(a.x, g * uExag, a.z) - uEye));
-  vKeep = smoothstep(1.0, 2.0, aSize / (uPixelAngle * dist));
+  vKeep = smoothstep(1.0, 2.0, abs(aSize) / (uPixelAngle * dist));
   // Out towards the edge of what's loaded, buildings thin out by distance
   // (not tile by tile), so the block's edge never shows.
   vKeep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, length(a.xz - uEye.xz));
   if (vKeep <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
-  vec4 w = modelMatrix * vec4(position.x, g * uExag + position.y, position.z, 1.0);
+  vec4 w = modelMatrix * vec4(position.x, 0.0, position.z, 1.0);
+  // Bridges (aSize < 0): each vertex at its own deck height, never under the drawn ground.
+  if (aSize < 0.0) g = max(aGround, mapGround(w.xz, -1.0e4) + 0.25);
+  w.y = g * uExag + position.y;
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
   vPos = w.xyz;
@@ -112,14 +139,22 @@ bool doorHidden(float f) { return f < 0.999 && f <= hash(floor(gl_FragCoord.xy))
 `;
 
 // Walls get a window grid from the facade attribute (metres along, metres
-// up); windows catch the sky by day and some glow warm at night.
+// up); windows catch the sky by day. At night a share of rooms is lit: uLit
+// (by the hour) scaled per building, some buildings dark, a room one to three
+// windows wide, warm or cool light. Far off, where windows are under a pixel,
+// the facade glows with that share's average instead of a per-pixel coin toss.
 const BUILDING_FS = /* glsl */ `${COMMON}
 in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
 in vec2 vFacade;
+in vec2 vRoofUv;
 in float vKeep;
+flat in float vSeed;
 uniform float uFade;
+uniform float uLit;
+uniform sampler2D uRoofTex;
+uniform float uRoofOn;
 out highp vec4 fragColor;
 ${LIT}
 void main() {
@@ -127,19 +162,100 @@ void main() {
   vec3 n = normalize(vN);
   if (!gl_FrontFacing) n = -n;
   vec3 albedo = vCol;
-  float glow = 0.0;
-  if (vFacade.x >= 0.0 && vFacade.y > 3.0) {
+  // Roofs (faces looking up) show the aerial photo of themselves (roofAtlas.ts),
+  // with the photo's colour cast pulled towards grey as for roof colours; red tile kept.
+  if (uRoofOn > 0.5 && vRoofUv.x >= 0.0 && n.y > 0.45) {
+    vec3 ph = texture(uRoofTex, vRoofUv).rgb * 1.25;
+    float L = dot(ph, vec3(0.2126, 0.7152, 0.0722));
+    if (!(ph.r > ph.g * 1.35 && ph.r > ph.b * 1.5)) ph = mix(vec3(L), ph, 0.7);
+    albedo = ph;
+  }
+  vec3 glowC = vec3(0.0);
+  if (vFacade.x >= 0.0 && vFacade.y > 0.6) {
     vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
     vec2 f = fract(cell);
     float win = step(0.18, f.x) * step(f.x, 0.82) * step(0.25, f.y) * step(f.y, 0.85);
     float aa = clamp(1.5 - 2.0 * max(fwidth(cell.x), fwidth(cell.y)), 0.0, 1.0);
     win = mix(0.35, win, aa);
-    float h = hash(floor(cell) + 3.7);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
-    glow = win * step(0.55, h) * uNight * 0.9;
+    if (uNight > 0.01) {
+      float share = uLit * mix(0.3, 1.7, fract(vSeed * 7.13)) * step(0.15, fract(vSeed * 3.71));
+      float roomW = 1.0 + floor(fract(vSeed * 5.31) * 3.0);
+      vec2 room = vec2(floor(floor(cell.x) / roomW), floor(cell.y));
+      float h = hash(room + vSeed * 91.7);
+      float on = step(h, share);
+      float h2 = hash(room * 1.37 + vSeed * 13.1);
+      vec3 tint = mix(vec3(1.0, 0.74, 0.42), vec3(0.85, 0.9, 1.0), step(0.75, h2)) * (0.55 + 0.6 * fract(h2 * 9.7));
+      vec3 nearGlow = tint * win * on;
+      vec3 farGlow = vec3(1.0, 0.8, 0.55) * 0.3 * share;
+      glowC = mix(farGlow, nearGlow, aa) * uNight * 0.9;
+    }
   }
-  vec3 col = litColor(albedo, n) + vec3(1.0, 0.78, 0.45) * glow;
+  vec3 col = litColor(albedo, n) + glowC;
   fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+}`;
+
+// Streetlights (detailBuild.ts lampsOf): aLamp = (x, ground, z, code), code
+// the pool radius (m), negative for sodium orange. Two meshes share it: a
+// pool of light on the ground (a flat disc that follows the drawn ground,
+// added on), and the lamp head, a dot at least ~2 px across, so streets
+// still read as strings of lights from far off. Night only.
+const LAMP_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
+in vec3 position;
+in vec4 aLamp;
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 modelMatrix;
+uniform float uPixelAngle;
+uniform vec2 uFadeR;
+uniform float uHead;
+out vec2 vQ;
+out vec3 vCol;
+out float vK;
+out vec3 vPos;
+void main() {
+  vec4 base = modelMatrix * vec4(aLamp.x, 0.0, aLamp.z, 1.0);
+  float keep = (1.0 - smoothstep(uFadeR.x, uFadeR.y, length(base.xz - uEye.xz))) * smoothstep(0.02, 0.3, uNight);
+  if (keep <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+  float g = mapGround(base.xz, aLamp.y);
+  vCol = aLamp.w > 0.0 ? vec3(1.0, 0.86, 0.68) : vec3(1.0, 0.6, 0.26);
+  vQ = position.xz;
+  vec4 w;
+  if (uHead > 0.5) {
+    w = vec4(base.x, g * uExag + 7.5, base.z, 1.0);
+    vec2 d = w.xz - uEye.xz;
+    w.y -= dot(d, d) / (2.0 * 6371000.0);
+    float dist = length(w.xyz - uEye);
+    float size = max(0.45, 1.2 * uPixelAngle * dist);
+    vec4 c = viewMatrix * w;
+    c.xy += position.xz * size;
+    vK = keep * min(1.0, 0.45 / size + 0.35);
+    vPos = w.xyz;
+    gl_Position = projectionMatrix * c;
+    return;
+  }
+  float rad = abs(aLamp.w);
+  w = modelMatrix * vec4(aLamp.x + position.x * rad, 0.0, aLamp.z + position.z * rad, 1.0);
+  w.y = mapGround(w.xz, g) * uExag + 0.35;
+  vec2 d = w.xz - uEye.xz;
+  w.y -= dot(d, d) / (2.0 * 6371000.0);
+  vK = keep;
+  vPos = w.xyz;
+  gl_Position = projectionMatrix * viewMatrix * w;
+}`;
+const LAMP_FS = /* glsl */ `${COMMON}
+in vec2 vQ;
+in vec3 vCol;
+in float vK;
+in vec3 vPos;
+uniform float uFade;
+uniform float uHead;
+out highp vec4 fragColor;
+void main() {
+  float r2 = dot(vQ, vQ);
+  if (r2 >= 1.0) discard;
+  float a = uHead > 0.5 ? pow(1.0 - sqrt(r2), 2.0) * 2.2 : pow(1.0 - r2, 2.0) * 0.32;
+  fragColor = vec4(vCol * a * vK * uFade * (1.0 - hazeAt(vPos)), 1.0);
 }`;
 
 // Trees: a y-up model per instance. aInst = (x, ground, z, height),
@@ -214,7 +330,7 @@ function mergeTree(trunk: THREE.BufferGeometry, crown: THREE.BufferGeometry) {
   const colours = [new THREE.Color(0x5a4636).multiplyScalar(0.5), new THREE.Color(1, 1, 1)];
   const pos: number[] = [], nrm: number[] = [], col: number[] = [];
   parts.forEach((g, i) => {
-    g.computeVertexNormals();
+    if (!g.attributes.normal) g.computeVertexNormals(); // the shapes' own normals are smooth: soft, leafy shading
     pos.push(...(g.attributes.position.array as Float32Array));
     nrm.push(...(g.attributes.normal.array as Float32Array));
     for (let k = 0; k < g.attributes.position.count; k++) col.push(colours[i].r, colours[i].g, colours[i].b);
@@ -225,13 +341,46 @@ function mergeTree(trunk: THREE.BufferGeometry, crown: THREE.BufferGeometry) {
   out.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   return out;
 }
+/** Push vertices in or out by a little noise of their position (shared corners move together), normals left round. */
+function lumpy(g: THREE.BufferGeometry, amount: number, seed: number) {
+  const p = g.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const n = Math.sin(x * 37.1 + y * 17.3 + z * 29.7 + seed * 5.1) * 43758.5453;
+    const k = 1 + amount * ((n - Math.floor(n)) * 2 - 1);
+    p.setXYZ(i, x * k, y * k, z * k);
+  }
+  return g;
+}
+/** Non-indexed copies of several geometries (positions and normals) as one. */
+function mergeGeoms(gs: THREE.BufferGeometry[]) {
+  const pos: number[] = [], nrm: number[] = [];
+  for (const g0 of gs) {
+    const g = g0.index ? g0.toNonIndexed() : g0;
+    pos.push(...(g.attributes.position.array as Float32Array));
+    nrm.push(...(g.attributes.normal.array as Float32Array));
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  return out;
+}
 let treeShapes: THREE.BufferGeometry[] | null = null;
 const shapes = () => (treeShapes ??= (() => {
-  const trunk = new THREE.CylinderGeometry(0.05, 0.07, 0.3, 5).translate(0, 0.15, 0);
-  return [
-    mergeTree(trunk, new THREE.ConeGeometry(0.34, 0.85, 7).translate(0, 0.62, 0)),
-    mergeTree(trunk, new THREE.IcosahedronGeometry(0.36, 0).scale(1, 0.85, 1).translate(0, 0.62, 0)),
-  ];
+  const trunk = new THREE.CylinderGeometry(0.035, 0.055, 0.35, 5).translate(0, 0.175, 0);
+  // Conifer: three tiers, each a little narrower, overlapping.
+  const tiers = mergeGeoms([
+    new THREE.ConeGeometry(0.34, 0.5, 9).translate(0, 0.45, 0),
+    new THREE.ConeGeometry(0.27, 0.42, 9).translate(0, 0.68, 0),
+    new THREE.ConeGeometry(0.17, 0.34, 9).translate(0, 0.88, 0),
+  ]);
+  // Broadleaf: a lumpy main crown with two smaller lobes, so the outline isn't a ball.
+  const lobes = mergeGeoms([
+    lumpy(new THREE.IcosahedronGeometry(0.32, 1), 0.12, 1).scale(1, 0.8, 1).translate(0, 0.62, 0),
+    lumpy(new THREE.IcosahedronGeometry(0.2, 1), 0.15, 2).translate(0.17, 0.55, 0.08),
+    lumpy(new THREE.IcosahedronGeometry(0.19, 1), 0.15, 3).translate(-0.12, 0.6, -0.16),
+  ]);
+  return [mergeTree(trunk, tiers), mergeTree(trunk, lobes)];
 })());
 
 const NO_MAP = { uGround: { value: null }, uGOn: { value: 0 }, uGSize: { value: 2 } };
@@ -251,6 +400,9 @@ type Tile = {
   used: number;
   mats: THREE.RawShaderMaterial[];
   treeMats: THREE.RawShaderMaterial[];
+  /** built with the sharp photo; its roofs' texture (roofAtlas.ts) */
+  photoHi: boolean;
+  tex: THREE.DataTexture | null;
 };
 
 export class Detail {
@@ -258,6 +410,8 @@ export class Detail {
   private bufs = new Map<string, Promise<ArrayBuffer | null>>();
   private extra = new Map<string, Promise<ArrayBuffer | null>>();
   private canopy = new Map<string, Promise<Uint8Array | null>>();
+  private photos = new Map<string, Promise<ArrayBuffer | null>>();
+  private photosHi = new Map<string, Promise<ArrayBuffer | null>>();
   private pending = new Set<string>();
   private frame = 0;
   private last = 0;
@@ -279,8 +433,8 @@ export class Detail {
     return 200 - 25 * ring + this.scene.viewPriority(ax, az, bx, bz, 600);
   }
   /** Fetch through the shared queue. */
-  private queued<T>(kind: string, x: number, y: number, url: string, get: () => Promise<T>) {
-    return loads.add(`detail:${kind}:${x}/${y}`, hostOf(url), () => this.prio(x, y), get);
+  private queued<T>(kind: string, x: number, y: number, url: string, get: () => Promise<T>, host = hostOf(url), bias = 0) {
+    return loads.add(`detail:${kind}:${x}/${y}`, host, () => { const p = this.prio(x, y); return p == null ? null : p + bias; }, get);
   }
 
   private fetchTile(x: number, y: number) {
@@ -347,11 +501,17 @@ export class Detail {
     return g;
   }
 
-  private async build(x: number, y: number, withTrees: boolean): Promise<Tile | null> {
-    const [buf, extraBuf, cover] = await Promise.all([
+  private async build(x: number, y: number, withTrees: boolean, hi: boolean): Promise<Tile | null> {
+    const [buf, extraBuf, cover, photo, sharp] = await Promise.all([
       this.fetchTile(x, y),
       this.cached(this.extra, x, y, () => this.queued('overture', x, y, 'https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/', () => overtureTile(x, y))),
       withTrees ? this.cached(this.canopy, x, y, () => this.queued('canopy', x, y, '/api/canopy', () => fetchCanopy(x, y))) : null,
+      this.cached(this.photos, x, y, () => {
+        const url = roofPhotoUrl(x, y);
+        // Slow (a rendered export): its own slots, after the ground imagery from the same server.
+        return this.queued('photo', x, y, url, () => imageOrNull(url, 60000), 'usgs-export', -60);
+      }),
+      hi ? this.cached(this.photosHi, x, y, () => { const url = naipUrl(x, y); return this.queued('naip', x, y, url, () => imageOrNull(url, 45000), 'naip-export', -60); }) : null,
     ]);
     const far = this.scene.farField;
     if (!far) return null;
@@ -367,11 +527,12 @@ export class Detail {
       probe.push(this.scene.groundAt(lx, lz) ?? 0);
     }
     const treeMats: THREE.RawShaderMaterial[] = [];
-    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, treeFade: 0, used: this.frame, mats, treeMats };
+    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, treeFade: 0, used: this.frame, mats, treeMats, photoHi: hi, tex: null };
     if (!buf && !extraBuf && !(withTrees && cover)) return tile;
     // Parsing, triangulating and placing run in a worker; the ground it needs
     // is sampled here on a grid.
-    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground: this.groundGrid(x, y) });
+    // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
+    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground: this.groundGrid(x, y), roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
     if (!this.scene.farField) return null;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
     const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;
@@ -386,12 +547,48 @@ export class Detail {
       g.setAttribute('aGround', new THREE.BufferAttribute(b.aGround, 1));
       g.setAttribute('aAnchor', new THREE.BufferAttribute(b.aAnchor, 2));
       g.setAttribute('aSize', new THREE.BufferAttribute(b.aSize, 1));
+      g.setAttribute('aRoofUv', new THREE.BufferAttribute(b.roofUv, 2));
       gpuOnly(g, tileSphere);
       const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide, this.buildR);
+      const a = out.roofAtlas;
+      if (a) {
+        const tex = new THREE.DataTexture(a.data, a.w, a.h, THREE.RGBAFormat, THREE.UnsignedByteType);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.anisotropy = 4;
+        tex.needsUpdate = true;
+        tile.tex = tex;
+      }
+      m.uniforms.uRoofTex = { value: tile.tex };
+      m.uniforms.uRoofOn = { value: tile.tex ? 1 : 0 };
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
       group.add(mesh);
+    }
+    if (out.lamps) {
+      const quad = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2); // x, z in -1..1 (y 0)
+      for (const head of [0, 1]) {
+        const g = new THREE.InstancedBufferGeometry();
+        g.setIndex(quad.getIndex());
+        g.setAttribute('position', quad.getAttribute('position'));
+        g.setAttribute('aLamp', new THREE.InstancedBufferAttribute(head ? out.lamps : out.lamps.slice(), 4));
+        g.instanceCount = out.lamps.length / 4;
+        gpuOnly(g, tileSphere);
+        const m = this.material(LAMP_VS, LAMP_FS, THREE.DoubleSide, head ? this.buildR : this.treeR);
+        m.uniforms.uHead = { value: head };
+        m.transparent = true;
+        m.depthWrite = false;
+        m.blending = THREE.AdditiveBlending;
+        mats.push(m);
+        const mesh = new THREE.Mesh(g, m);
+        mesh.frustumCulled = false;
+        mesh.renderOrder = 2;
+        mesh.userData.lamp = true;
+        group.add(mesh);
+      }
     }
     shapes().forEach((shape, s) => {
       const t = out.trees[s];
@@ -421,6 +618,7 @@ export class Detail {
     this.scene.layers.remove(t.group);
     t.group.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
     for (const m of [...t.mats, ...t.treeMats]) m.dispose();
+    t.tex?.dispose();
     this.tiles.delete(k);
   }
 
@@ -477,7 +675,11 @@ export class Detail {
       const ey = s.eyePos();
       const near = Math.hypot(Math.max(Math.min(px, qx) - ey.x, 0, ey.x - Math.max(px, qx)), Math.max(Math.min(pz, qz) - ey.z, 0, ey.z - Math.max(pz, qz)));
       t.group.visible = near < this.buildR.value.y && s.inView(px - 20, -50, pz - 20, qx + 20, top, qz + 20);
-      for (const c of t.group.children) if ((c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry) c.visible = near < this.treeR.value.y;
+      const night = (s.shared.uNight.value as number) > 0.02;
+      for (const c of t.group.children) {
+        if (c.userData.lamp) c.visible = night;
+        else if ((c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry) c.visible = near < this.treeR.value.y;
+      }
       // Draw only the share of trees the nearest point of the tile keeps (TREE_VS).
       if (t.group.visible && t.trees) {
         const e = s.eyePos();
@@ -500,7 +702,8 @@ export class Detail {
     // different mesh drawing the ground (the window's tile came in or moved,
     // a sharper ring loaded).
     let missing = 0;
-    for (const [k, trees] of want) if (!this.tiles.has(k)) { missing++; this.load(k, false, trees); }
+    const hiAt = (k: string) => (this.wantRing.get(k) ?? 9) <= 1;
+    for (const [k, trees] of want) if (!this.tiles.has(k)) { missing++; this.load(k, false, trees, hiAt(k)); }
     this.missing = missing;
     if (this.frame % 15 === 0)
       for (const [k, trees] of want) {
@@ -510,7 +713,8 @@ export class Detail {
         // With the ground map, buildings and trees follow the drawn ground
         // on the GPU: no rebuild when it changes.
         const followsGround = !!this.scene.groundMap?.on;
-        if ((trees && !t.trees) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees);
+        // Near tiles built with the coarse photo get the sharp one (roofs).
+        if ((trees && !t.trees) || (hiAt(k) && !t.photoHi) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees, hiAt(k) || t.photoHi);
       }
     if (this.tiles.size > MAX_TILES) {
       const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - MAX_TILES);
@@ -518,11 +722,11 @@ export class Detail {
     }
   }
 
-  private load(k: string, replace: boolean, trees: boolean) {
+  private load(k: string, replace: boolean, trees: boolean, hi: boolean) {
     if (this.pending.has(k) || this.pending.size >= 3) return;
     this.pending.add(k);
     const [x, y] = k.split('/').map(Number);
-    this.build(x, y, trees).then((t) => {
+    this.build(x, y, trees, hi).then((t) => {
       if (!t) return;
       const old = this.tiles.get(k);
       if (old) {

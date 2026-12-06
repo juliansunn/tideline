@@ -145,6 +145,8 @@ export class Scene {
   readonly renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private view = new THREE.PerspectiveCamera(45, 1, 1, 80000);
+  /** The camera the scene renders with (for layers that stream by view, like googleTiles.ts). */
+  get viewCamera() { return this.view; }
   private terrainMat: THREE.RawShaderMaterial;
   private waterMat: THREE.RawShaderMaterial;
   private skyMat: THREE.RawShaderMaterial;
@@ -259,7 +261,7 @@ export class Scene {
     const g = this.far.ground(lon, lat);
     return g && { h: g.h, src: String(g.z) };
   }
-  /** Extra layers (clouds, currents, buildings): drawn with the scene. */
+  /** Extra layers (clouds, buildings): drawn with the scene. */
   readonly layers = new THREE.Group();
   /** The uniforms every shader shares (sun, sky, haze, eye, exaggeration). */
   get shared() {
@@ -488,6 +490,8 @@ export class Scene {
       uHorizon: { value: new THREE.Vector3() },
       uAmbient: { value: new THREE.Vector3(0.5, 0.55, 0.6) },
       uNight: { value: 0 },
+      /** share of windows lit at night (sky.ts litShare) */
+      uLit: { value: 0.2 },
       uCloud: { value: 0 },
       uRain: { value: 0 },
       uWind: { value: new THREE.Vector2() },

@@ -12,6 +12,9 @@ import * as THREE from 'three';
 import type { Scene } from './scene';
 import { Cancelled, hostOf, loads } from './loadQueue';
 import { gpuOnlyTex } from './gpuOnly';
+import { tilesUrl } from './labels';
+import { roadsWanted } from './roads';
+import { Workers } from './terrain/workers';
 
 /** Per-tile fade-in: slower for the tiles nearest the eye (most magnified, most
  *  visible), quicker for the outer ones. */
@@ -75,6 +78,9 @@ vec3 closeUp(vec2 xz, vec3 base) {
 export class CloseUp {
   private levels: Level[];
   private last = 0;
+  /** fetch + decode + paint roads (roads.ts) off the main thread */
+  private workers = new Workers(2);
+  private vectorTiles = roadsWanted() ? tilesUrl() : null;
   enabled = true;
 
   constructor(private scene: Scene, small: boolean) {
@@ -166,9 +172,12 @@ export class CloseUp {
       const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
       return (L.z === 16 ? 250 : 210) - 10 * Math.hypot(tx + 0.5 - tileX(lon, L.z), ty + 0.5 - tileY(lat, L.z));
     };
-    loads.add(`close:${L.z}/${k}`, hostOf(url), prio, () => fetch(url)
-      .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
-      .then((b) => createImageBitmap(b, { imageOrientation: 'none', colorSpaceConversion: 'none' })))
+    loads.add(`close:${L.z}/${k}`, hostOf(url), prio, async () => {
+      const roads = (await this.vectorTiles) ?? undefined;
+      const r = await this.workers.run({ kind: 'image', url: new URL(url, location.href).href, z: L.z, x: tx, y: ty, roads });
+      if (!r.img) throw new Error('no imagery');
+      return r.img;
+    })
       .then((bmp) => {
         if (L.slot[si] !== k) { bmp.close(); return; } // moved on meanwhile
         const src = new THREE.Texture(bmp);
@@ -189,5 +198,6 @@ export class CloseUp {
 
   dispose() {
     for (const L of this.levels) { L.atlas.dispose(); L.fadeTex.dispose(); }
+    this.workers.dispose();
   }
 }

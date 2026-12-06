@@ -28,8 +28,9 @@ import { gridMeshHeight } from '../meshHeight';
 import { stats } from '../stats';
 import type { FarField } from '../farField';
 import { tilesUrl } from '../labels';
-import { decodeTerrarium } from './decode';
-import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, maskAt, waterMask, type WaterMask } from './waterMask';
+import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, maskAt, type WaterMask } from './waterMask';
+import { Workers } from './workers';
+import { ROAD_MIN_Z, roadsWanted } from '../roads';
 import {
   TILE_PX, type Box, boxDistance, horizonM, keyOf, latOfY, lodK, lonOfX, selectTiles, tileGrid, xOfLon, yOfLat,
 } from './tiles';
@@ -294,49 +295,6 @@ type Tile = {
   mask: number;
 };
 
-async function mainThread(msg: { kind: 'terrarium' | 'water' | 'image'; url: string; z?: number; x?: number; y?: number }) {
-  if (msg.kind === 'image') return { img: (await bitmap(msg.url)) ?? undefined };
-  if (msg.kind === 'water') return { water: (await waterMask(msg.url, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0)) ?? undefined };
-  const b = await bitmap(msg.url);
-  return { elev: b ? decodeTerrarium(b) : undefined };
-}
-
-/** Two to four workers fetch and decode heights, imagery and water masks (tileWorker.ts). */
-class Workers {
-  private pool: Worker[] = [];
-  private next = 0;
-  private id = 0;
-  private waiting = new Map<number, (v: { elev?: Float32Array; water?: WaterMask; img?: ImageBitmap }) => void>();
-  run(msg: { kind: 'terrarium' | 'water' | 'image'; url: string; z?: number; x?: number; y?: number }): Promise<{ elev?: Float32Array; water?: WaterMask; img?: ImageBitmap }> {
-    if (typeof Worker === 'undefined') return mainThread(msg); // same code, on this thread
-    if (!this.pool.length) for (let i = 0; i < Math.max(2, Math.min(4, (navigator.hardwareConcurrency ?? 4) >> 1)); i++) {
-      const w = new Worker(new URL('./tileWorker.ts', import.meta.url), { type: 'module' });
-      w.onmessage = (e: MessageEvent<{ id: number; elev?: Float32Array; water?: WaterMask }>) => {
-        const done = this.waiting.get(e.data.id);
-        this.waiting.delete(e.data.id);
-        done?.(e.data);
-      };
-      // A worker that fails to start (or dies) mustn't leave loads hanging.
-      w.onerror = () => { for (const done of this.waiting.values()) done({}); this.waiting.clear(); };
-      this.pool.push(w);
-    }
-    const id = ++this.id;
-    const w = this.pool[this.next++ % this.pool.length];
-    return new Promise<{ elev?: Float32Array; water?: WaterMask; img?: ImageBitmap }>((res) => { this.waiting.set(id, res); w.postMessage({ id, ...msg }); });
-  }
-  dispose() { for (const w of this.pool) w.terminate(); this.pool = []; }
-}
-
-async function bitmap(url: string): Promise<ImageBitmap | null> {
-  try {
-    const r = await fetch(url);
-    if (!r.ok) return null;
-    return await createImageBitmap(await r.blob());
-  } catch {
-    return null;
-  }
-}
-
 /** Where a tile's uv lands in an ancestor's (or its own) texture: offset x, y and scale. */
 function rectIn(t: { z: number; x: number; y: number }, a: { z: number; x: number; y: number }, out = new THREE.Vector3()) {
   const k = 2 ** (t.z - a.z), s = 1 / k;
@@ -398,6 +356,7 @@ export class QuadTerrain {
   private disposed = false;
   /** OpenFreeMap's vector tile URL template (for the water masks) */
   private vectorTiles = tilesUrl();
+  private roads = roadsWanted();
   private sig = '';
 
   constructor(private shared: Record<string, THREE.IUniform>, private far: FarField, private opts: QuadOpts) {
@@ -744,7 +703,11 @@ export class QuadTerrain {
       if (this.disposed || performance.now() - t.wantedAt > 1500) return null;
       return t.prio;
     };
-    const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, () => this.workers.run({ kind: 'image', url }).then((r) => r.img ?? null));
+    const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, async () => {
+      // Roads (roads.ts) are painted onto the imagery in the worker.
+      const roads = this.roads && t.z >= ROAD_MIN_Z ? await this.vectorTiles : undefined;
+      return (await this.workers.run({ kind: 'image', url, z: t.z, x: t.x, y: t.y, roads })).img ?? null;
+    });
     const tp: Promise<Float32Array | null> = t.z <= ELEV_MAX_Z
       ? loads.add(`qt:t:${t.key}`, 's3.amazonaws.com', prio, () => this.workers.run({ kind: 'terrarium', url: TERRAIN(t.z, t.x, t.y) }).then((r) => r.elev ?? null))
       : Promise.resolve(null);

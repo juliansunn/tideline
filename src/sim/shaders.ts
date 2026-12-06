@@ -301,6 +301,8 @@ struct Surf {
   float surf;
   float steep;
   float lip;
+  float off;   // offshore wind on breaking waves (+ grooms faces, blows spray back), onshore (−) roughs them up
+  float spray; // spray blown back off the lips by an offshore wind
 };
 
 void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz, float depth, vec4 grid, float wt) {
@@ -377,6 +379,12 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   float trail = smoothstep(0.5 - widen, 0.995, fr);
   float lip = plunge * smoothstep(0.7, 1.0, cos(c + 0.25));
   s.lip = max(s.lip, lip * wt * lod);
+  // Wind against the waves: where they're steep or breaking, offshore wind
+  // smooths the faces and tears a veil of spray off the back of the lip.
+  float steepish = wt * shade * max(br, smoothstep(0.4, 0.9, ratio));
+  s.off = abs(s.off) > abs(-onshore * steepish) ? s.off : -onshore * steepish;
+  float back = smoothstep(0.78, 0.97, fr) * (1.0 - smoothstep(0.985, 1.0, fr));
+  s.spray = max(s.spray, wt * shade * br * back * smoothstep(0.05, 0.4, -onshore) * smoothstep(2.0, 6.0, length(uWind)));
   float white = max(br * max(face, trail * trail * 0.5), sb * max(face, trail * trail * 0.8));
   s.foam = max(s.foam, wt * shade * max(white, lip));
   s.surf = max(s.surf, wt * shade * smoothstep(0.7, 1.2, hReal / hb));
@@ -385,7 +393,7 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
 
 // grid: (direction away from the eye, spacing across it, spacing along it), metres.
 Surf waves(vec2 uv, vec2 xz, float depth, vec4 grid) {
-  Surf s = Surf(vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0);
+  Surf s = Surf(vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
   float cur = uFade;
   addSwell(s, uWave0, uWaveOff[0], 0, uv, xz, depth, grid, cur);
   addSwell(s, uWave1, uWaveOff[1], 1, uv, xz, depth, grid, cur);
@@ -543,15 +551,14 @@ void main() {
   vec3 col = albedo * light * 1.1;
   // Rain darkens the ground.
   col *= 1.0 - 0.22 * uRain * step(uLevel, e);
-  // Night: warm streetlights where the imagery looks built-up.
+  // Night: a faint warm glow where the imagery looks built-up (the lamps
+  // themselves are real ones along the roads: detail.ts).
   if (uNight > 0.05 && uUseImagery && e > 1.0) {
     vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
     float sat = max(img.r, max(img.g, img.b)) - min(img.r, min(img.g, img.b));
     float built = smoothstep(0.12, 0.05, sat) * smoothstep(0.25, 0.5, dot(img, vec3(0.33)));
-    vec2 cellId = floor(vPos.xz / 9.0);
-    float lamp = step(0.955, hash(cellId)) * smoothstep(0.32, 0.0, length(fract(vPos.xz / 9.0) - 0.5));
     float flat_ = smoothstep(0.25, 0.05, slope);
-    col += vec3(1.0, 0.7, 0.38) * (lamp * 1.6 + 0.035) * built * flat_ * uNight;
+    col += vec3(1.0, 0.7, 0.38) * 0.035 * built * flat_ * uNight;
   }
 
   vec2 m = texture(uMask, vUV).rg;
@@ -687,7 +694,9 @@ void main() {
   // into streaks pointing at the eye.
   float foot = dist * uPixelAngle / max(abs(V.y), 0.04);
   float detailFade = 1.0 - smoothstep(0.6, 2.5, foot);
-  n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * detailFade);
+  // Offshore wind leaves the breaking faces glassy; onshore wind chops them up.
+  float faceChop = 1.0 - 0.75 * clamp(s.off, 0.0, 1.0) + 1.2 * clamp(-s.off, 0.0, 1.0);
+  n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * faceChop * detailFade);
   // From far away a pixel averages many wave facets, which flattens the
   // mean normal; without this the exaggerated swell reflects too much sky
   // and the sea reads pale next to the horizon rings.
@@ -731,16 +740,26 @@ void main() {
   float whitewater = smoothstep(0.25, 0.5, s.foam * (0.45 + 0.75 * tex));
   float scum = s.surf * smoothstep(0.5, 0.8, 0.7 * fine + 0.4 * nz) * 0.55;
   float windCaps = smoothstep(6.0, 15.0, length(uWind));
-  float whitecap = max(smoothstep(0.075, 0.11, s.steep), windCaps * smoothstep(0.3, 0.9, crest)) * smoothstep(0.7 - 0.12 * windCaps, 0.95, fineN) * 0.85;
+  // Wind whitecaps: small streaks drawn out downwind on the crests (a few
+  // percent of the sea in a strong breeze), not blotches; far off, a faint whitening.
+  vec2 wd = length(uWind) > 0.1 ? normalize(uWind) : vec2(1.0, 0.0);
+  vec2 wq = vec2(dot(xz, wd), dot(xz, vec2(-wd.y, wd.x)));
+  float capN = 0.6 * vnoise(wq * vec2(0.22, 0.65) - vec2(uTime * 0.5, 0.0)) + 0.4 * vnoise(wq * vec2(0.55, 1.5) + vec2(3.1, 7.7));
+  capN = mix(capN, 0.5, smoothstep(1.0, 4.0, foot));
+  float windCap = windCaps * smoothstep(0.3, 0.9, crest) * (smoothstep(0.8 - 0.08 * windCaps, 0.92, capN) + 0.12 * smoothstep(1.0, 4.0, foot));
+  float whitecap = max(smoothstep(0.075, 0.11, s.steep) * smoothstep(0.7, 0.95, fineN), windCap) * 0.85;
   float shore = 1.0 - smoothstep(0.0, 0.15 + 0.6 * s.surf, depth);
   float lace = shore * smoothstep(0.35, 0.6, fine + 0.25 * sin(uTime * 1.3 + xz.x * 0.05));
   col = mix(col, col * 0.8 + vec3(0.06, 0.14, 0.14), s.surf * 0.5); // aerated, churned water
   float foam = clamp(max(max(whitewater, scum), max(whitecap, lace)), 0.0, 1.0);
   vec3 foamCol = vec3(0.95, 0.97, 0.98) * (uAmbient * 0.95 + uSunColor * (0.5 + 0.45 * ndl)) + vec3(0.04, 0.06, 0.07) * crest;
   col = mix(col, foamCol, foam);
+  // Offshore spray: a thin, streaky veil trailing the lips downwind.
+  float veil = s.spray * smoothstep(0.25, 0.75, 0.6 * fine + 0.5 * vnoise(xz * 0.6 + uWind * uTime * 0.25)) * 0.7;
+  col = mix(col, foamCol * 1.05, veil);
 
   float alpha = mix(0.45, 0.95, smoothstep(0.0, 4.0, depth));
-  alpha = max(alpha, max(foam, fres * 0.9));
+  alpha = max(alpha, max(max(foam, veil), fres * 0.9));
   // Explore: toward the window's edge, become the horizon rings' flat sea
   // (farField.ts), so the two meet without a line.
   float ek = windowEdgeK(xz);
