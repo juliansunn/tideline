@@ -39,7 +39,7 @@ const CONCRETE = colour('#b4b0a8');
 /** Roof photo colour → albedo: the photo already has the sun in it, the shader lights it again. */
 const ROOF_GAIN = 1.1;
 /** Canopy photo colour → crown albedo: the photo's canopy is darkened by its own shade, which the shader adds back. */
-const TREE_GAIN = 2.7;
+export const TREE_GAIN = 2.7;
 
 /** A decoded aerial photo of the whole tile (RGBA rows from the north-west, Web Mercator so tile fractions map linearly). */
 export type Img = { data: Uint8ClampedArray; w: number; h: number };
