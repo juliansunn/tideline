@@ -68,6 +68,16 @@ export function toWorld({ alt, az }: AltAz): [number, number, number] {
 export type Weather = { cloud: number; rainMm: number; windMs: number; windFrom: number; visKm: number };
 export const CLEAR: Weather = { cloud: 0.15, rainMm: 0, windMs: 4, windFrom: 270, visKm: 30 };
 
+/** Measured wind folded into the forecast's: the measurement at its time,
+ *  easing back to the forecast a couple of hours away. Calm keeps the forecast's direction. */
+export function blendWind(w: Weather, obs: { ms: number; from: number | null; observed: number } | null | undefined, t: number): Weather {
+  if (!obs) return w;
+  const k = Math.exp(-Math.abs(t - obs.observed) / (2 * 3600));
+  const from = obs.from ?? w.windFrom;
+  const dd = ((((from - w.windFrom) % 360) + 540) % 360) - 180;
+  return { ...w, windMs: w.windMs + (obs.ms - w.windMs) * k, windFrom: (w.windFrom + dd * k + 360) % 360 };
+}
+
 type RGB = [number, number, number];
 const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 const scale = (a: RGB, k: number): RGB => [a[0] * k, a[1] * k, a[2] * k];

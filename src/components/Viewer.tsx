@@ -118,10 +118,14 @@ async function refinePlace(engine: Engine, world: World, lat: number, lon: numbe
   world.setDatum(m.datums.navd88);
   engine.scene.datum = m.datums.navd88;
   engine.setPlace({ time_zone: m.time_zone, datums: m.datums, datum_source: m.datum_source, buoys: m.buoys });
-  if (m.buoys.length)
-    getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}`)
+  if (m.buoys.length) {
+    // Live swell and wind; refreshed while the place is open (buoys report every 30–60 min).
+    const pull = () => getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}&lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`)
       .then((w) => !isCancelled() && engine.setWaves(w))
       .catch(() => {});
+    void pull();
+    const timer = window.setInterval(() => (isCancelled() ? window.clearInterval(timer) : void pull()), 10 * 60 * 1000);
+  }
   return m;
 }
 

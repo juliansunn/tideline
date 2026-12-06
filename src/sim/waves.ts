@@ -402,6 +402,24 @@ export function swellsAt(hours: MarineHourLike[], t: number): Array<Swell | null
   });
 }
 
+const BUOY_HOLD_S = 3 * 3600;
+
+/** A live buoy's swell and wind sea folded into the forecast slots: the buoy
+ *  itself at the time it measured, easing back to the forecast hours away.
+ *  The buoy's swell is all swell together, so the secondary slot gives way
+ *  while the buoy holds. */
+export function blendBuoy(fc: Array<Swell | null>, swell: Swell | null, windSea: Swell | null, observed: number, t: number): Array<Swell | null> {
+  const w = Math.exp(-Math.abs(t - observed) / BUOY_HOLD_S);
+  const mix = (a: Swell | null, b: Swell | null): Swell | null => {
+    if (!b) return a;
+    if (!a) return w > 0.2 ? b : null;
+    const dd = ((((b.from - a.from) % 360) + 540) % 360) - 180;
+    return { h: a.h + (b.h - a.h) * w, period: a.period + (b.period - a.period) * w, from: (a.from + dd * w + 360) % 360 };
+  };
+  const s2 = fc[1] && swell ? { ...fc[1], h: fc[1].h * (1 - w) } : fc[1];
+  return [mix(fc[0], swell), s2 && s2.h > 0.05 ? s2 : null, mix(fc[2], windSea)];
+}
+
 /** Significant height of combined partitions (energies add). */
 export function combinedHs(swells: Array<Swell | null>): number {
   return Math.sqrt(swells.reduce((s, w) => s + (w ? w.h * w.h : 0), 0));

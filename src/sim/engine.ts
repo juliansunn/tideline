@@ -12,13 +12,13 @@ import { attachOrbit } from './orbit';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
 import { Scene, type Quality } from './scene';
 import { moonPhase } from './astro';
-import { CLEAR, litShare, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
+import { CLEAR, blendWind, litShare, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import { Governor } from './governor';
 import { Jobs } from './jobs';
 import { stats } from './stats';
 import {
-  bakeWaveField, combinedHs, downsample, peakPeriod, swellsAt, travelVector,
+  bakeWaveField, blendBuoy, combinedHs, downsample, peakPeriod, swellsAt, travelVector,
   type MarineHourLike, type Swell, type WaveGrid,
 } from './waves';
 
@@ -349,6 +349,7 @@ export class Engine {
   setWaves(w: WavesPayload | null) {
     this.waves = w;
     this.setForecast(this.forecast);
+    this.updateSky();
   }
 
   imageryChanged() {
@@ -570,9 +571,22 @@ export class Engine {
   /** Live offshore partitions in fixed slots: swell, secondary swell, wind sea. */
   private liveSlots(): Slots {
     const fc = swellsAt(this.forecast, this.t).map((s) => (s ? { ...s, h: s.h * this.calib } : null));
-    if (fc.some(Boolean)) return fc;
+    const b = this.buoyParts();
+    if (fc.some(Boolean)) return b ? blendBuoy(fc, b.swell ?? null, b.wind_sea ?? null, b.observed, this.t) : fc;
+    if (b) return [b.swell ?? null, null, b.wind_sea ?? null];
     if (this.waves) return [{ h: this.waves.hs, period: this.waves.period ?? 12, from: this.waves.direction ?? 270 }, null, null];
     return [{ h: 1.5, period: 12, from: 270 }, null, null];
+  }
+
+  /** The buoy reading when it is fresh and has swell and wind sea apart. */
+  private buoyParts() {
+    const b = this.waves;
+    return b && (b.swell || b.wind_sea) && Date.now() / 1000 - b.observed < 6 * 3600 ? b : null;
+  }
+  /** Wind measured near the spot, while fresh. */
+  private windObs() {
+    const o = this.waves?.wind_obs;
+    return o && Date.now() / 1000 - o.observed < 3 * 3600 ? o : null;
   }
 
   private primaryNow(): Swell {
@@ -733,7 +747,7 @@ export class Engine {
   }
 
   private weatherNow(): Weather {
-    const live = weatherAt(this.weatherRows, this.t) ?? CLEAR;
+    const live = blendWind(weatherAt(this.weatherRows, this.t) ?? CLEAR, this.windObs(), this.t);
     return { ...live, ...(this.sim.weather ?? {}) };
   }
 
@@ -923,10 +937,16 @@ export class Engine {
     const mhhw = datums.mhhw + rise;
     const wx = this.weatherNow();
     const sky = wx.rainMm > 2 ? 'Rain' : wx.rainMm > 0.2 ? 'Showers' : wx.cloud > 0.85 ? 'Overcast' : wx.cloud > 0.5 ? 'Mostly cloudy' : wx.cloud > 0.2 ? 'Partly cloudy' : this.scene.sky.night > 0.5 ? 'Clear night' : 'Clear';
-    const weather = `${sky} · wind ${Math.round(wx.windMs * 1.944)} kt ${compass(wx.windFrom)}${wx.visKm < 5 ? ` · fog, ${wx.visKm.toFixed(1)} km` : ''}`;
+    const wo = this.sim.weather?.windMs === undefined ? this.windObs() : null;
+    const measured = wo && Math.abs(t - wo.observed) < 2 * 3600 ? ` (measured, ${wo.source.replace(/ \(.*\)$/, '')})` : '';
+    const weather = `${sky} · wind ${Math.round(wx.windMs * 1.944)} kt ${compass(wx.windFrom)}${measured}${wx.visKm < 5 ? ` · fog, ${wx.visKm.toFixed(1)} km` : ''}`;
     let buoy: string;
     if (this.sim.waves) buoy = 'Your waves';
-    else if (this.forecast.length)
+    else if (this.buoyParts() && Math.abs(t - this.waves!.observed) < 2 * 3600) {
+      const w = this.waves!;
+      const age = Math.round((Date.now() / 1000 - w.observed) / 60);
+      buoy = `Buoy ${w.buoy}, ${age < 90 ? `${age} min` : `${Math.round(age / 60)} h`} ago`;
+    } else if (this.forecast.length)
       buoy = `Forecast${this.calib !== 1 ? `, ×${this.calib.toFixed(2)} to match buoy ${this.waves?.buoy}` : ''}`;
     else if (this.waves) {
       const w = this.waves;
