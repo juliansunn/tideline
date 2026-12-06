@@ -14,6 +14,7 @@ import { minRect, type Rect } from './geom';
 import { maskVector, OpenMask, photoTrees, treeLike } from './treeSpots';
 import { insetRing } from './sports';
 import { RoofAtlas, type Atlas } from './roofAtlas';
+import { addBigBridges, laidIn, nearBigTower, onBigBridge, type Laid } from './bigBridges';
 export { minRect, type Rect } from './geom';
 
 const Z = 14;
@@ -153,12 +154,15 @@ function polygons(rings: Pt[][]) {
   return out;
 }
 
-/** Flat normals for a non-indexed triangle list. */
-function flatNormals(pos: Float32Array) {
+/** Flat normals for a non-indexed triangle list. Vertices at absolute heights
+ *  (size < 0: bridges, decks, cables) stand at y + their own height. */
+function flatNormals(pos: Float32Array, gnd?: ArrayLike<number>, siz?: ArrayLike<number>, exag = 1) {
   const n = new Float32Array(pos.length);
+  const y = (v: number) => pos[v * 3 + 1] + (siz && gnd && siz[v] < 0 ? gnd[v] * exag : 0);
   for (let i = 0; i < pos.length; i += 9) {
-    const ux = pos[i + 3] - pos[i], uy = pos[i + 4] - pos[i + 1], uz = pos[i + 5] - pos[i + 2];
-    const vx = pos[i + 6] - pos[i], vy = pos[i + 7] - pos[i + 1], vz = pos[i + 8] - pos[i + 2];
+    const v = i / 3;
+    const ux = pos[i + 3] - pos[i], uy = y(v + 1) - y(v), uz = pos[i + 5] - pos[i + 2];
+    const vx = pos[i + 6] - pos[i], vy = y(v + 2) - y(v), vz = pos[i + 8] - pos[i + 2];
     let cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
     const l = Math.hypot(cx, cy, cz) || 1;
     cx /= l; cy /= l; cz /= l;
@@ -221,7 +225,7 @@ type Sink = {
  *  ground at its two ends (one end in the next tile: level with the other).
  *  Vertices are absolute (aGround = deck height, aSize < 0: see BUILDING_VS),
  *  never below the drawn ground. */
-function addBridges(vt: VectorTile | null, k: Sink) {
+function addBridges(vt: VectorTile | null, k: Sink, laid: Laid[] = []) {
   const tl = vt?.layers.transportation;
   if (!tl) return;
   const { ext, mx, mz, ground, exag } = k;
@@ -249,7 +253,12 @@ function addBridges(vt: VectorTile | null, k: Sink) {
       const at = [0];
       for (let j = 1; j < M.length; j++) at.push(at[j - 1] + Math.hypot(M[j].x - M[j - 1].x, M[j].y - M[j - 1].y));
       const len = at[at.length - 1] || 1;
-      const deck = M.map((_, j) => Math.max(h0 + ((h1 - h0) * at[j]) / len, (g(line[j]) ?? -Infinity) + 0.3));
+      // On one of the big bridges (bigBridges.ts) the deck is at its real height.
+      const big = M.map((q) => onBigBridge(laid, q.x, q.y));
+      const deck = M.map((_, j) => {
+        const own = h0 + ((h1 - h0) * at[j]) / len, b = big[j];
+        return Math.max(b ? b.h * b.w + own * (1 - b.w) : own, (g(line[j]) ?? -Infinity) + 0.3);
+      });
       const Lf = offsetLine(M, half), Rt = offsetLine(M, -half);
       const mid = M[Math.floor(M.length / 2)];
       const size = Math.max(15, Math.min(len, 200) * 0.5);
@@ -275,6 +284,7 @@ function addBridges(vt: VectorTile | null, k: Sink) {
         const px = line[j].x + (line[j + 1].x - line[j].x) * t, py = line[j].y + (line[j + 1].y - line[j].y) * t;
         if (px < 0 || py < 0 || px >= ext || py >= ext) continue;
         const d = deck[j] + (deck[j + 1] - deck[j]) * t;
+        if (onBigBridge(laid, mx(px, ext), mz(py, ext))?.spans) continue; // hung from its towers
         const under = Math.max(-8, g({ x: px, y: py }) ?? 0);
         if (d - Math.max(0, under) < 2.5) continue;
         let ux = M[j + 1].x - M[j].x, uz = M[j + 1].y - M[j].y;
@@ -515,8 +525,12 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const aImg = inp.atlasImg ?? img;
   const atlas = aImg ? new RoofAtlas() : null;
   // Piers and wharves: decks above the water; buildings on them stand on the deck.
-  const piers = piersOf(vt, ground, mx, mz);
+  // The big suspension and cable-stayed bridges near this tile.
+  const laid = laidIn({ lon0, lat0, sx, sy, w: mx(1, 1), h: mz(1, 1) });
   const pierExt = vt?.layers.transportation?.extent ?? 4096;
+  // (a big bridge's tower footings are mapped as piers sometimes: bigBridges draws those)
+  const piers = piersOf(vt, ground, mx, mz).filter((p) => !laid.length || !nearBigTower(laid,
+    mx(p.ring.reduce((s, q) => s + q.x, 0) / p.ring.length, pierExt), mz(p.ring.reduce((s, q) => s + q.y, 0) / p.ring.length, pierExt)));
   /** The building being added stands on a pier deck: absolute heights (aSize < 0, see BUILDING_VS). */
   let onDeck = false;
   const push = (tris: number[], c: readonly number[], base: number, ax0: number, az0: number, size: number) => {
@@ -547,7 +561,11 @@ export function buildTile(inp: BuildInput): BuildOutput {
         const deck = piers.length ? pierAt(piers, (cxr / ring.length) * (pierExt / ext), (cyr / ring.length) * (pierExt / ext)) : null;
         onDeck = !!deck;
         if (deck) base = deck.deck;
-        if (!Number.isFinite(base) || base < 0.3) continue; // no ground yet, or in the sea
+        // A big bridge's own tower as mapped (OSM or Overture): bigBridges draws it.
+        if ((base < 0.3 || top >= 30 || deck) && laid.length && nearBigTower(laid, mx(cxr / ring.length, ext), mz(cyr / ring.length, ext))) continue;
+        // In the water, a tall mapped structure (another bridge's towers, a lighthouse) stands from the sea up.
+        if (Number.isFinite(base) && base < 0.3 && !deck && pk.known && top >= 15) { base = 0; onDeck = true; }
+        if (!Number.isFinite(base) || base < 0.3 && !onDeck) continue; // no ground yet, or in the sea
         const frac = ring.map((p) => ({ x: p.x / ext, y: p.y / ext }));
         let x0 = 1, y0b = 1, x1 = 0, y1b = 0;
         for (const p of frac) { x0 = Math.min(x0, p.x); y0b = Math.min(y0b, p.y); x1 = Math.max(x1, p.x); y1b = Math.max(y1b, p.y); }
@@ -575,7 +593,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
             pitched = pitchedRoof(r, eave, tan, hash(seed * 2.7) < 0.6);
           }
         }
-        const y0 = minH ? minH : onDeck ? -0.5 : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
+        const y0 = minH ? minH : onDeck ? (base === 0 ? -10 : -0.5) : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
         const vStart = pos.length / 3;
         let along = 0;
         for (let k = 0; k < ring.length - 1; k++) {
@@ -585,7 +603,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
           fac.push(along, y0, along + len, y0, along + len, y1, along, y0, along + len, y1, along, y1);
           along += len;
           const shade = 0.85 + 0.15 * hash(nb * 7 + k);
-          for (let v = 0; v < 6; v++) { col.push(wall[0] * shade, wall[1] * shade, wall[2] * shade); gnd.push(base); anc.push(ax0, az0); siz.push(size); }
+          for (let v = 0; v < 6; v++) { col.push(wall[0] * shade, wall[1] * shade, wall[2] * shade); gnd.push(base); anc.push(ax0, az0); siz.push(onDeck ? -size : size); }
         }
         if (pitched) {
           push(pitched.roof, roof, base, ax0, az0, size);
@@ -603,7 +621,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
             fac.push(-1, -1);
             gnd.push(base);
             anc.push(ax0, az0);
-            siz.push(size);
+            siz.push(onDeck ? -size : size);
           }
         // Flat roofs of any size get a parapet; big ones the clutter real ones carry (air handlers, vents).
         if (area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
@@ -617,7 +635,10 @@ export function buildTile(inp: BuildInput): BuildOutput {
     ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0, colour: p.facade_color, roofColour: p.roof_color, known: Number(p.height) > 0 || Number(p.num_floors) > 0, flat: p.roof_shape === 'flat' }
     : null));
   onDeck = false;
-  addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz });
+  addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz }, laid);
+  addBigBridges(laid, { lon0, lat0, sx, sy, w: mx(1, 1), h: mz(1, 1) }, (px, pz, h, c, size) => {
+    pos.push(px, 0, pz); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(h); anc.push(px, pz); siz.push(-size);
+  });
   const pv0 = pos.length / 3;
   addPiers(piers, { ext: pierExt, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz });
   // The decks take the photo too (planks, cars, the wear), like roofs.
@@ -638,7 +659,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
       out.roofAtlas = atlas.build(aImg, position, roofUv, fracOf, aImg.w >= 2048 ? 2048 : 1024);
     }
     out.buildings = {
-      position, normal: flatNormals(position), color: new Float32Array(col), facade: new Float32Array(fac),
+      position, normal: flatNormals(position, gnd, siz, inp.exag), color: new Float32Array(col), facade: new Float32Array(fac),
       aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv,
     };
   }
