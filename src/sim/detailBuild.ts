@@ -753,7 +753,12 @@ export function buildTile(inp: BuildInput): BuildOutput {
           // The canopy's own colour, a little varied tree to tree.
           const v = TREE_GAIN * (0.85 + 0.3 * hash(k * 4.1)), w = 0.06 * (hash(k * 9.7) - 0.5);
           aTint.set([Math.min(0.6, t[0] * v * (1 + w)), Math.min(0.6, t[1] * v), Math.min(0.6, t[2] * v * (1 - w))], j * 3);
-        } else aTint.set(hsl(0.25 + 0.08 * hash(k * 9.7), 0.28 + 0.18 * hash(k * 2.9), 0.1 + 0.09 * hash(k * 4.1)), j * 3);
+        } else {
+          // No photo (yet): a typical canopy green, as bright as the photo-tinted ones
+          // (TREE_GAIN too: without it these drew near black until the photo came).
+          const c = hsl(0.25 + 0.08 * hash(k * 9.7), 0.25 + 0.15 * hash(k * 2.9), 0.2 + 0.08 * hash(k * 4.1));
+          aTint.set([c[0] * TREE_GAIN, c[1] * TREE_GAIN, c[2] * TREE_GAIN].map((v) => Math.min(0.6, v)), j * 3);
+        }
       });
       out.trees.push({ aInst, aShape, aTint, aRank });
     }

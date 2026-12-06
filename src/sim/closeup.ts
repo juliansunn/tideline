@@ -192,7 +192,11 @@ export class CloseUp {
         bmp.close();
         L.ready[si] = true;
       })
-      .catch((e) => { if (!(e instanceof Cancelled)) L.failed.add(k); })
+      .catch((e) => {
+        if (e instanceof Cancelled) return;
+        L.failed.add(k);
+        setTimeout(() => L.failed.delete(k), 30_000); // a slow or failing export now isn't "no imagery" for the session
+      })
       .finally(() => { L.pending.delete(k); L.loads--; });
   }
 

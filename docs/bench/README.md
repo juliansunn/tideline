@@ -210,3 +210,23 @@ Bench desktop / --cpu 4: p95 19–21 / 21–24 ms, 0–1 / 0–16 frames over 50
 - Bench (machine capped at 30 fps during these runs): cruise long frames
   cur 6/20 vs main 8/15 (--cpu 4); low-pass ground step 1.3 m vs main 2.8 m;
   cruise no ground steps.
+
+## B10: town loading, no dither, forecast clouds (2026-12-06): b10-desktop.json
+
+Same-machine A/B against main (afb542c) on :3001; the laptop was capped at
+30 fps that day for both, so compare columns with each other, not with B9.
+
+- Detail tiles no longer wait for their aerial photos (USGS export, NAIP:
+  seconds warm, 40-90 s or 504 cold in a new town); they build from the vector
+  tiles and canopy, and photos are folded in when they land. Failed downloads
+  retry with backoff instead of being cached as "nothing here".
+- Buildings and trees settle into the ground photo instead of a screen-door
+  dither: no `discard` in their shaders (early depth test back on).
+- One finished tile goes on screen per frame; tree meshes indexed (~4x fewer vertices).
+
+| run | detail tiles built (main → new) | still loading at end | p95 ms | frames >50 ms |
+|---|---|---|---|---|
+| cold-beach | 10 → 49 | 42 → 5 | 36 → 41.5 | 5 → 17 |
+| zoom-in | 8 → 47 | 44 → 6 | 36.5 → 35.8 | 3 → 4 |
+| low-pass | 11 → 63 | 41 → 0 (settled 0.8 s) | 35.8 → 36.4 | 13 → 12 |
+| cruise | 13 → 74 | 46 → 0 (settled 3.9 s) | 36.8 → 35.5 | 10 → 9 |

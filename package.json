@@ -16,7 +16,6 @@
   "dependencies": {
     "@mapbox/vector-tile": "^3.0.0",
     "@neaps/tide-predictor": "^0.11.0",
-    "3d-tiles-renderer": "^0.5.4",
     "next": "^16.4.6",
     "pbf": "^5.2.0",
     "pmtiles": "^4.5.0",

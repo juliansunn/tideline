@@ -43,18 +43,22 @@ export type Sim = { tide: number | null; surge: number; rise: number; waves: Swe
 export type QualityMode = 'auto' | 0 | 1 | 2;
 /** Quality levels, best first, each a little cheaper than the last (see
  *  governor.ts): pixel ratio (a share of the device's, capped at 2), water
- *  grid, distance trees start thinning at (m), close-up imagery. */
-const LADDER: Array<{ dpr: number; waterGrid: number; thinD: number; closeup: boolean }> = [
-  { dpr: 1.0, waterGrid: 420, thinD: 900, closeup: true },
-  { dpr: 0.88, waterGrid: 380, thinD: 850, closeup: true },
-  { dpr: 0.77, waterGrid: 340, thinD: 800, closeup: true },
-  { dpr: 0.68, waterGrid: 300, thinD: 700, closeup: true },
-  { dpr: 0.6, waterGrid: 260, thinD: 600, closeup: true },
-  { dpr: 0.52, waterGrid: 220, thinD: 500, closeup: false },
-  { dpr: 0.45, waterGrid: 200, thinD: 420, closeup: false },
-  { dpr: 0.4, waterGrid: 180, thinD: 350, closeup: false },
-  { dpr: 0.35, waterGrid: 160, thinD: 300, closeup: false },
-  { dpr: 0.3, waterGrid: 160, thinD: 300, closeup: false },
+ *  grid, distance trees start thinning at (m; kept high: thinned trees grow to keep
+ *  the canopy's cover, so the look barely changes with frame rate; eased, see
+ *  Scene.easeThin). Close-up imagery stays on at every level: it's where the
+ *  sharp photo and painted roads come from, at two texture reads a pixel
+ *  (dropping it at level 5 made the roads blur away mid-session). */
+const LADDER: Array<{ dpr: number; waterGrid: number; thinD: number }> = [
+  { dpr: 1.0, waterGrid: 420, thinD: 900 },
+  { dpr: 0.88, waterGrid: 380, thinD: 850 },
+  { dpr: 0.77, waterGrid: 340, thinD: 800 },
+  { dpr: 0.68, waterGrid: 300, thinD: 750 },
+  { dpr: 0.6, waterGrid: 260, thinD: 700 },
+  { dpr: 0.52, waterGrid: 220, thinD: 650 },
+  { dpr: 0.45, waterGrid: 200, thinD: 600 },
+  { dpr: 0.4, waterGrid: 180, thinD: 550 },
+  { dpr: 0.35, waterGrid: 160, thinD: 500 },
+  { dpr: 0.3, waterGrid: 160, thinD: 500 },
 ];
 /** The panel's fixed choices (High, Medium, Low) as ladder levels. */
 const MODE_LEVEL = [0, 3, 6];
@@ -746,8 +750,14 @@ export class Engine {
       }, 0);
   }
 
+  /** Weather where the camera is, from an area forecast (cloudDeck.ts): its cloud and rain replace the spot's. */
+  weatherLocal: ((t: number) => { cloud: number; high: number; rainMm: number } | null) | null = null;
+
   private weatherNow(): Weather {
     const live = blendWind(weatherAt(this.weatherRows, this.t) ?? CLEAR, this.windObs(), this.t);
+    const here = this.weatherLocal?.(this.t);
+    (this.scene.shared.uCloudHi as { value: number }).value = here ? here.high : 0;
+    if (here) { live.cloud = here.cloud; live.rainMm = here.rainMm; }
     return { ...live, ...(this.sim.weather ?? {}) };
   }
 
@@ -767,7 +777,6 @@ export class Engine {
     this.qualityLevel = level;
     this.scene.setQuality(ladderQuality(level, this.baseTerrainStep));
     this.scene.thinD = LADDER[level].thinD;
-    this.scene.closeupAllowed = LADDER[level].closeup;
   }
 
   /** Frame rate for the panel, and the quality governor (governor.ts). */

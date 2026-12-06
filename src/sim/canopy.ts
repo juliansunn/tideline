@@ -24,6 +24,7 @@ export function canopyUrl(x: number, y: number, z = 14, size = CANOPY_PX) {
 export async function fetchCanopy(x: number, y: number): Promise<Uint8Array | null> {
   try {
     const r = await fetch(`/api/canopy?x=${x}&y=${y}`);
+    if (r.status >= 500 || r.status === 429) throw new Error(`canopy ${r.status}`); // retried later
     if (!r.ok || !(r.headers.get('content-type') ?? '').startsWith('image/')) return null;
     const bmp = await createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const c = new OffscreenCanvas(bmp.width, bmp.height);
@@ -38,8 +39,8 @@ export async function fetchCanopy(x: number, y: number): Promise<Uint8Array | nu
       if (out[i]) any = true;
     }
     return any ? out : null;
-  } catch {
-    return null;
+  } catch (e) {
+    throw e instanceof Error ? e : new Error(String(e)); // network: retried later (see Detail.cached)
   }
 }
 

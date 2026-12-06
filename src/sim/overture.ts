@@ -17,18 +17,19 @@ const open = () =>
       if (!c.latest) throw new Error('no latest release');
       return new PMTiles(`${TILES}/${c.latest}/buildings.pmtiles`);
     })
-    .catch((e) => { console.warn('Overture buildings unavailable', e); return null; }));
+    .catch((e) => {
+      console.warn('Overture buildings unavailable (retrying in a minute)', e);
+      setTimeout(() => { archive = null; }, 60_000); // a blip at startup must not lose Overture for the session
+      return null;
+    }));
 
-/** The raw (decompressed) z14 vector tile, or null when there is none or Overture can't be reached. */
+/** The raw (decompressed) z14 vector tile, or null when there is none. Throws
+ *  when Overture can't be reached (the caller retries later). */
 export async function overtureTile(x: number, y: number): Promise<ArrayBuffer | null> {
   const p = await open();
-  if (!p) return null;
-  try {
-    const t = await p.getZxy(14, x, y);
-    return t?.data ?? null;
-  } catch {
-    return null;
-  }
+  if (!p) throw new Error('Overture unavailable');
+  const t = await p.getZxy(14, x, y);
+  return t?.data ?? null;
 }
 
 export { isExtraBuilding, overtureHeight } from './detailBuild';

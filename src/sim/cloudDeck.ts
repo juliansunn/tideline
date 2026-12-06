@@ -1,0 +1,218 @@
+// Real clouds where you are: the forecast's low and mid cloud cover over a
+// ~110 km grid (weatherField.ts) shapes a cloud deck at cloud-base height,
+// procedural (noise drifting with the wind) but thick or broken or clear
+// where the model says it is, and darker underneath where it rains. Seen
+// from below as a ceiling, from above as tops, flown through. High cloud
+// stays on the sky dome (shaders.ts cloudAt). The satellite picture
+// (clouds.ts) takes over as you climb past ~40 km.
+//
+// Cost: one request per ~25 km moved (or half hour), a 5 x 5 texture, one
+// transparent sheet whose shader is one fbm; hidden (free) when the sky is
+// clear or the camera is high.
+
+import * as THREE from 'three';
+import { COMMON } from './shaders';
+import type { Scene } from './scene';
+import type { WeatherGrid } from '../data/weatherGrid';
+import { frameAt, sampleFrame, totalCover, type LocalWeather } from './weatherField';
+
+/** Cloud base (m above sea level, before vertical exaggeration). */
+const BASE = 1400;
+/** Shown below FADE[0] camera distance, gone by FADE[1] (the satellite layer fades in over the same). */
+export const DECK_FADE: [number, number] = [40000, 90000];
+/** Refetch when the view centre is this far (degrees) from the grid's, or the grid this old (s). */
+const MOVE_DEG = 0.22;
+const MAX_AGE_S = 1800;
+
+const VS = /* glsl */ `${COMMON}
+in vec2 aUV;
+uniform mat4 projectionMatrix;
+uniform mat4 modelViewMatrix;
+uniform vec4 uBox;     // lon0, lat0, lon1, lat1
+uniform vec4 uOrigin;
+uniform vec2 uScale;
+uniform float uAltY;
+out vec2 vUV;
+out vec3 vPos;
+void main() {
+  vec2 ll = mix(uBox.xy, uBox.zw, aUV);
+  vec3 pos = vec3(uOrigin.z + (ll.x - uOrigin.x) * uScale.x, uAltY, uOrigin.w + (uOrigin.y - ll.y) * uScale.y);
+  vec2 d = pos.xz - uEye.xz;
+  pos.y -= dot(d, d) / (2.0 * 6371000.0);
+  vUV = aUV;
+  vPos = pos;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+}`;
+
+const FS = /* glsl */ `${COMMON}
+in vec2 vUV;
+in vec3 vPos;
+uniform sampler2D uField;
+uniform float uN;
+uniform float uOpacity;
+uniform float uAltY;
+out highp vec4 fragColor;
+void main() {
+  vec4 f = texture(uField, (0.5 + vUV * (uN - 1.0)) / uN);
+  float cover = max(f.r, f.g * 0.85);
+  vec2 e = min(vUV, 1.0 - vUV);
+  float a = smoothstep(0.0, 0.12, min(e.x, e.y)) * uOpacity;
+  // Flying through the deck: it thins rather than slicing the view.
+  a *= smoothstep(40.0, 350.0, abs(uEye.y - vPos.y));
+  if (cover < 0.03 || a < 0.01) discard;
+  // Cloud-scale noise (cells a few km), drifting with the wind (faster aloft).
+  vec2 p = vPos.xz / 2600.0 - uWind * uTime * (2.0 / 2600.0);
+  float n = fbm(p) * 0.75 + vnoise(p * 4.7 + 3.1) * 0.25;
+  float th = 1.0 - cover;
+  float dens = smoothstep(th - 0.12, th + 0.16, n + (cover - 0.5) * 0.35);
+  a *= dens;
+  if (a < 0.01) discard;
+  float rain = smoothstep(0.3, 6.0, f.a * 25.5); // mm/h
+  float sunUp = max(uSun.y, 0.0);
+  vec3 col;
+  if (uEye.y > vPos.y) {
+    // Tops: bright in the sun, a little shading in the lumps.
+    col = vec3(0.97) * (uAmbient * 0.75 + uSunColor * (0.35 + 0.65 * sunUp)) * (0.82 + 0.25 * n);
+  } else {
+    // The base: greyer where thick, darker where it rains.
+    float shade = mix(0.92, 0.5, dens * cover) * (1.0 - 0.35 * rain);
+    col = vec3(shade) * (uAmbient * 1.15 + uSunColor * 0.22);
+  }
+  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos) * 0.75), a * 0.94);
+}`;
+
+function grid(n: number) {
+  const uv = new Float32Array(n * n * 2);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { uv[(y * n + x) * 2] = x / (n - 1); uv[(y * n + x) * 2 + 1] = y / (n - 1); }
+  const idx: number[] = [];
+  for (let y = 0; y < n - 1; y++)
+    for (let x = 0; x < n - 1; x++) {
+      const a = y * n + x;
+      idx.push(a, a + n, a + 1, a + 1, a + n, a + n + 1);
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('aUV', new THREE.BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
+  return g;
+}
+
+export class CloudDeck {
+  private mesh: THREE.Mesh;
+  private mat: THREE.RawShaderMaterial;
+  private tex: THREE.DataTexture | null = null;
+  private grid: WeatherGrid | null = null;
+  private frame: Float32Array | null = null;
+  private frameT = NaN;
+  private maxCover = 0;
+  private fetchedAt = 0;
+  private centre: [number, number] | null = null;
+  private loading = false;
+  private checked = 0;
+  enabled = true;
+
+  constructor(private scene: Scene, private now: () => number) {
+    const far = scene.farField!;
+    this.mat = new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS,
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      uniforms: {
+        ...scene.shared,
+        uField: { value: null },
+        uN: { value: 5 },
+        uBox: { value: new THREE.Vector4() },
+        uOrigin: { value: far.origin },
+        uScale: { value: far.scale },
+        uAltY: { value: BASE },
+        uOpacity: { value: 0 },
+      },
+    });
+    this.mesh = new THREE.Mesh(grid(40), this.mat);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 4;
+    this.mesh.visible = false;
+    scene.layers.add(this.mesh);
+  }
+
+  private async fetch(lat: number, lon: number) {
+    this.loading = true;
+    try {
+      const r = await fetch(`/api/weather?lat=${lat.toFixed(3)}&lon=${lon.toFixed(3)}`);
+      if (!r.ok) throw new Error(String(r.status));
+      const g = (await r.json()) as WeatherGrid;
+      if (!g.times?.length) throw new Error('empty');
+      this.grid = g;
+      this.frame = new Float32Array(g.n * g.n * 4);
+      this.frameT = NaN;
+      this.centre = [g.lat0 + ((g.n - 1) / 2) * g.step, g.lon0 + ((g.n - 1) / 2) * g.step];
+      this.tex?.dispose();
+      this.tex = new THREE.DataTexture(new Uint8Array(g.n * g.n * 4), g.n, g.n, THREE.RGBAFormat, THREE.UnsignedByteType);
+      this.tex.magFilter = this.tex.minFilter = THREE.LinearFilter;
+      this.tex.colorSpace = THREE.NoColorSpace;
+      this.mat.uniforms.uField.value = this.tex;
+      this.mat.uniforms.uN.value = g.n;
+      const e = g.step * (g.n - 1);
+      (this.mat.uniforms.uBox.value as THREE.Vector4).set(g.lon0, g.lat0, g.lon0 + e, g.lat0 + e);
+      this.fetchedAt = Date.now() / 1000;
+    } catch {
+      this.fetchedAt = Date.now() / 1000 - MAX_AGE_S + 120; // try again in a couple of minutes
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  /** The grid at the simulation's time, into the texture (only when the time has moved a minute). */
+  private refresh(t: number) {
+    const g = this.grid, f = this.frame, tex = this.tex;
+    if (!g || !f || !tex || Math.abs(t - this.frameT) < 60) return;
+    this.frameT = t;
+    frameAt(g, t, f);
+    const px = tex.image.data as Uint8Array;
+    let mx = 0;
+    for (let k = 0; k < f.length; k++) {
+      px[k] = Math.round(Math.min(1, k % 4 === 3 ? f[k] / 25.5 : f[k]) * 255);
+      if (k % 4 < 2) mx = Math.max(mx, f[k]);
+    }
+    this.maxCover = mx;
+    tex.needsUpdate = true;
+  }
+
+  /** Weather where the camera looks (null without a grid): for the light, the sky dome and the rain. */
+  local(t: number): (LocalWeather & { cloud: number }) | null {
+    const g = this.grid, far = this.scene.farField;
+    if (!this.enabled || !g || !this.frame || !far) return null;
+    this.refresh(t);
+    const [lon, lat] = far.lonLat(this.scene.camera.target[0], this.scene.camera.target[2]);
+    const w = sampleFrame(g, this.frame, lat, lon);
+    // Above the cloud base it doesn't rain on you.
+    const below = 1 - THREE.MathUtils.smoothstep(this.scene.eyePos().y, BASE * this.scene.exag * 0.8, BASE * this.scene.exag);
+    return { ...w, rainMm: w.rainMm * below, cloud: totalCover(w) };
+  }
+
+  update() {
+    const s = this.scene, far = s.farField;
+    const sh = s.shared as Record<string, THREE.IUniform>;
+    const o = this.enabled && far && this.grid ? 1 - THREE.MathUtils.smoothstep(s.viewRange, DECK_FADE[0], DECK_FADE[1]) : 0;
+    this.refresh(this.now());
+    this.mat.uniforms.uOpacity.value = o;
+    this.mat.uniforms.uAltY.value = BASE * s.exag;
+    this.mesh.visible = o > 0 && this.maxCover > 0.03;
+    // The sky dome draws high cloud only while the deck draws the low and mid.
+    if (sh.uDeckOn) sh.uDeckOn.value = this.grid && this.enabled ? 1 : 0;
+    if (!this.enabled || !far) return;
+    const nowS = Date.now() / 1000;
+    if (this.loading || nowS - this.checked < 2) return;
+    this.checked = nowS;
+    const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    const c = this.centre;
+    if (!c || Math.max(Math.abs(c[0] - lat), Math.abs(c[1] - lon)) > MOVE_DEG || nowS - this.fetchedAt > MAX_AGE_S) void this.fetch(lat, lon);
+  }
+
+  dispose() {
+    this.scene.layers.remove(this.mesh);
+    this.mesh.geometry.dispose();
+    this.mat.dispose();
+    this.tex?.dispose();
+  }
+}
