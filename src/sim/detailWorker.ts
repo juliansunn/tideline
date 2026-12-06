@@ -6,8 +6,8 @@ import { buildTile, decodeImage, transferables, type BuildInput } from './detail
 self.onmessage = async (e: MessageEvent<{ id: number; input: BuildInput }>) => {
   const { id, input } = e.data;
   try {
-    const roofImg = input.roofJpg ? await decodeImage(input.roofJpg) : null;
-    const out = buildTile({ ...input, roofJpg: null, roofImg });
+    const [roofImg, atlasImg] = await Promise.all([input.roofJpg, input.atlasJpg].map((b) => (b ? decodeImage(b).catch(() => null) : null)));
+    const out = buildTile({ ...input, roofJpg: null, atlasJpg: null, roofImg, atlasImg });
     (self as unknown as Worker).postMessage({ id, out }, transferables(out));
   } catch (err) {
     (self as unknown as Worker).postMessage({ id, error: String(err) });

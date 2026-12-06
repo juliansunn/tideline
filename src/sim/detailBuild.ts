@@ -13,6 +13,7 @@ import { offsetLine, roadStyle } from './roads';
 import { minRect, type Rect } from './geom';
 import { maskVector, OpenMask, photoTrees, treeLike } from './treeSpots';
 import { insetRing } from './sports';
+import { RoofAtlas, type Atlas } from './roofAtlas';
 export { minRect, type Rect } from './geom';
 
 const Z = 14;
@@ -181,17 +182,23 @@ export type BuildInput = {
   /** aerial photo of the tile, for roof colours: encoded (decoded in the worker) or decoded */
   roofJpg?: ArrayBuffer | null;
   roofImg?: Img | null;
+  /** a sharper photo for the roofs' texture (falls back to roofImg) */
+  atlasJpg?: ArrayBuffer | null;
+  atlasImg?: Img | null;
 };
-export type Buildings = { position: Float32Array; normal: Float32Array; color: Float32Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array };
+/** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none) */
+export type Buildings = { position: Float32Array; normal: Float32Array; color: Float32Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Float32Array };
 export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32Array; aRank: Float32Array };
 /** Streetlights: x, ground, z, code per lamp (code: pool radius in m, negative for sodium orange). */
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null };
+/** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
+export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; roofAtlas: Atlas | null };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
   ...(o.buildings ? Object.values(o.buildings) : []),
   ...o.trees.flatMap((t) => (t ? Object.values(t) : [])),
   ...(o.lamps ? [o.lamps] : []),
+  ...(o.roofAtlas ? [o.roofAtlas.data] : []),
 ].map((a) => a.buffer);
 
 function hsl(h: number, s: number, l: number): [number, number, number] {
@@ -385,7 +392,7 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
 
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
-  const out: BuildOutput = { buildings: null, trees: [], lamps: null };
+  const out: BuildOutput = { buildings: null, trees: [], lamps: null, roofAtlas: null };
   const vt = inp.osm ? new VectorTile(new PbfReader(new Uint8Array(inp.osm))) : null;
   const ov = inp.overture ? new VectorTile(new PbfReader(new Uint8Array(inp.overture))) : null;
   const lon0 = lonOf(x), lat0 = latOf(y), lon1 = lonOf(x + 1), lat1 = latOf(y + 1);
@@ -418,6 +425,8 @@ export function buildTile(inp: BuildInput): BuildOutput {
   /** known: the height was mapped (not a default); flat: mapped as a flat roof */
   type Pick = { top: number; minH: number; colour?: unknown; roofColour?: unknown; known: boolean; flat?: boolean };
   const img = inp.roofImg ?? null;
+  const aImg = inp.atlasImg ?? img;
+  const atlas = aImg ? new RoofAtlas() : null;
   const push = (tris: number[], c: readonly number[], base: number, ax0: number, az0: number, size: number) => {
     for (let k = 0; k < tris.length; k += 3) { pos.push(tris[k], tris[k + 1], tris[k + 2]); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(base); anc.push(ax0, az0); siz.push(size); }
   };
@@ -469,6 +478,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
           }
         }
         const y0 = minH ? minH : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
+        const vStart = pos.length / 3;
         let along = 0;
         for (let k = 0; k < ring.length - 1; k++) {
           const ax = mx(ring[k].x, ext), az = mz(ring[k].y, ext), bx = mx(ring[k + 1].x, ext), bz = mz(ring[k + 1].y, ext);
@@ -482,6 +492,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
         if (pitched) {
           push(pitched.roof, roof, base, ax0, az0, size);
           push(pitched.gable, wall, base, ax0, az0, size);
+          if (aImg) atlas!.add(x0, y0b, x1, y1b, vStart, pos.length / 3, aImg);
           continue;
         }
         const contour = ring.map((p) => new Vector2(p.x, p.y));
@@ -498,6 +509,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
           }
         // Flat roofs of any size get a parapet; big ones the clutter real ones carry (air handlers, vents).
         if (area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
+        if (aImg) atlas!.add(x0, y0b, x1, y1b, vStart, pos.length / 3, aImg);
       }
     }
   };
@@ -510,9 +522,17 @@ export function buildTile(inp: BuildInput): BuildOutput {
   out.lamps = lampsOf(vt, mx, mz, ground);
   if (pos.length) {
     const position = new Float32Array(pos);
+    const roofUv = new Float32Array((pos.length / 3) * 2).fill(-1);
+    if (aImg && atlas) {
+      // Metres from the tile's north-west corner → tile fraction (the photo is Web Mercator).
+      const merc = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * D) / 2));
+      const m0 = merc(lat0), mspan = m0 - merc(lat1);
+      const fracOf = (px: number, pz: number): [number, number] => [px / tileW, (m0 - merc(lat0 - pz / sy)) / mspan];
+      out.roofAtlas = atlas.build(aImg, position, roofUv, fracOf, aImg.w >= 2048 ? 2048 : 1024);
+    }
     out.buildings = {
       position, normal: flatNormals(position), color: new Float32Array(col), facade: new Float32Array(fac),
-      aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz),
+      aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv,
     };
   }
 

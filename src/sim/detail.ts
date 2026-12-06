@@ -55,18 +55,29 @@ function buildOffThread(input: BuildInput): Promise<BuildOutput> {
       };
     } catch { worker = null; }
   }
-  if (!worker) return (input.roofJpg ? decodeImage(input.roofJpg) : Promise.resolve(null)).then((roofImg) => buildTile({ ...input, roofJpg: null, roofImg }));
+  if (!worker) return Promise.all([input.roofJpg, input.atlasJpg].map((b) => (b ? decodeImage(b).catch(() => null) : null))).then(([roofImg, atlasImg]) => buildTile({ ...input, roofJpg: null, atlasJpg: null, roofImg, atlasImg }));
   const id = nextId++;
-  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }, input.roofJpg ? [input.roofJpg] : []); });
+  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }, [input.roofJpg, input.atlasJpg].filter((b): b is ArrayBuffer => !!b)); });
 }
 
 /** USGS aerial photo of a z14 tile (US only; ~1.9 m/px), for roof colours. */
 const ROOF_PX = 1024;
-function roofPhotoUrl(x: number, y: number) {
+/** Near the eye (tiles one ring out or closer) the photo is fetched sharper: it textures the roofs. */
+const ROOF_PX_HI = 2048;
+function tileBbox(x: number, y: number) {
   const M = 40075016.686, w = M / 2 ** Z;
-  const bbox = [x * w - M / 2, M / 2 - (y + 1) * w, (x + 1) * w - M / 2, M / 2 - y * w].map((v) => v.toFixed(2)).join(',');
-  return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export?bbox=${bbox}&bboxSR=3857&imageSR=3857&size=${ROOF_PX},${ROOF_PX}&format=jpg&f=image`;
+  return [x * w - M / 2, M / 2 - (y + 1) * w, (x + 1) * w - M / 2, M / 2 - y * w].map((v) => v.toFixed(2)).join(',');
 }
+function roofPhotoUrl(x: number, y: number, px = ROOF_PX) {
+  return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export?bbox=${tileBbox(x, y)}&bboxSR=3857&imageSR=3857&size=${px},${px}&format=jpg&f=image`;
+}
+/** NAIP (~0.6 m/px, much sharper than the export above): the roofs' texture near the eye.
+ *  Trees are still found in the USGS photo (treeLike is calibrated on its colours). */
+function naipUrl(x: number, y: number) {
+  return `https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage?bbox=${tileBbox(x, y)}&bboxSR=3857&imageSR=3857&size=${ROOF_PX_HI},${ROOF_PX_HI}&format=jpg&compressionQuality=85&f=image`;
+}
+const imageOrNull = (url: string, ms: number) =>
+  fetch(url, { signal: AbortSignal.timeout(ms) }).then((r) => (r.ok && (r.headers.get('content-type') ?? '').includes('image') ? r.arrayBuffer() : null)).catch(() => null);
 
 // Positions are (x, height above the ground, z) in metres from the tile's
 // north-west corner. The base is the drawn ground (ground map) at aAnchor,
@@ -80,6 +91,7 @@ in vec2 facade;
 in float aGround;
 in vec2 aAnchor;
 in float aSize;
+in vec2 aRoofUv;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
@@ -89,9 +101,11 @@ out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
 out vec2 vFacade;
+out vec2 vRoofUv;
 out float vKeep;
 flat out float vSeed;
 void main() {
+  vRoofUv = aRoofUv;
   vec4 a = modelMatrix * vec4(aAnchor.x, 0.0, aAnchor.y, 1.0);
   vSeed = hash(aAnchor * 0.731 + 17.3); // one per building (its anchor corner)
   float g = mapGround(a.xz, aGround);
@@ -134,10 +148,13 @@ in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
 in vec2 vFacade;
+in vec2 vRoofUv;
 in float vKeep;
 flat in float vSeed;
 uniform float uFade;
 uniform float uLit;
+uniform sampler2D uRoofTex;
+uniform float uRoofOn;
 out highp vec4 fragColor;
 ${LIT}
 void main() {
@@ -145,6 +162,14 @@ void main() {
   vec3 n = normalize(vN);
   if (!gl_FrontFacing) n = -n;
   vec3 albedo = vCol;
+  // Roofs (faces looking up) show the aerial photo of themselves (roofAtlas.ts),
+  // with the photo's colour cast pulled towards grey as for roof colours; red tile kept.
+  if (uRoofOn > 0.5 && vRoofUv.x >= 0.0 && n.y > 0.45) {
+    vec3 ph = texture(uRoofTex, vRoofUv).rgb * 1.25;
+    float L = dot(ph, vec3(0.2126, 0.7152, 0.0722));
+    if (!(ph.r > ph.g * 1.35 && ph.r > ph.b * 1.5)) ph = mix(vec3(L), ph, 0.7);
+    albedo = ph;
+  }
   vec3 glowC = vec3(0.0);
   if (vFacade.x >= 0.0 && vFacade.y > 0.6) {
     vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
@@ -375,6 +400,9 @@ type Tile = {
   used: number;
   mats: THREE.RawShaderMaterial[];
   treeMats: THREE.RawShaderMaterial[];
+  /** built with the sharp photo; its roofs' texture (roofAtlas.ts) */
+  photoHi: boolean;
+  tex: THREE.DataTexture | null;
 };
 
 export class Detail {
@@ -383,6 +411,7 @@ export class Detail {
   private extra = new Map<string, Promise<ArrayBuffer | null>>();
   private canopy = new Map<string, Promise<Uint8Array | null>>();
   private photos = new Map<string, Promise<ArrayBuffer | null>>();
+  private photosHi = new Map<string, Promise<ArrayBuffer | null>>();
   private pending = new Set<string>();
   private frame = 0;
   private last = 0;
@@ -472,16 +501,17 @@ export class Detail {
     return g;
   }
 
-  private async build(x: number, y: number, withTrees: boolean): Promise<Tile | null> {
-    const [buf, extraBuf, cover, photo] = await Promise.all([
+  private async build(x: number, y: number, withTrees: boolean, hi: boolean): Promise<Tile | null> {
+    const [buf, extraBuf, cover, photo, sharp] = await Promise.all([
       this.fetchTile(x, y),
       this.cached(this.extra, x, y, () => this.queued('overture', x, y, 'https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/', () => overtureTile(x, y))),
       withTrees ? this.cached(this.canopy, x, y, () => this.queued('canopy', x, y, '/api/canopy', () => fetchCanopy(x, y))) : null,
       this.cached(this.photos, x, y, () => {
         const url = roofPhotoUrl(x, y);
         // Slow (a rendered export): its own slots, after the ground imagery from the same server.
-        return this.queued('photo', x, y, url, () => fetch(url).then((r) => (r.ok && (r.headers.get('content-type') ?? '').includes('image') ? r.arrayBuffer() : null)).catch(() => null), 'usgs-export', -60);
+        return this.queued('photo', x, y, url, () => imageOrNull(url, 60000), 'usgs-export', -60);
       }),
+      hi ? this.cached(this.photosHi, x, y, () => { const url = naipUrl(x, y); return this.queued('naip', x, y, url, () => imageOrNull(url, 45000), 'naip-export', -60); }) : null,
     ]);
     const far = this.scene.farField;
     if (!far) return null;
@@ -497,12 +527,12 @@ export class Detail {
       probe.push(this.scene.groundAt(lx, lz) ?? 0);
     }
     const treeMats: THREE.RawShaderMaterial[] = [];
-    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, treeFade: 0, used: this.frame, mats, treeMats };
+    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, treeFade: 0, used: this.frame, mats, treeMats, photoHi: hi, tex: null };
     if (!buf && !extraBuf && !(withTrees && cover)) return tile;
     // Parsing, triangulating and placing run in a worker; the ground it needs
     // is sampled here on a grid.
     // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
-    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground: this.groundGrid(x, y), roofJpg: photo ? photo.slice(0) : null });
+    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground: this.groundGrid(x, y), roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
     if (!this.scene.farField) return null;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
     const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;
@@ -517,8 +547,22 @@ export class Detail {
       g.setAttribute('aGround', new THREE.BufferAttribute(b.aGround, 1));
       g.setAttribute('aAnchor', new THREE.BufferAttribute(b.aAnchor, 2));
       g.setAttribute('aSize', new THREE.BufferAttribute(b.aSize, 1));
+      g.setAttribute('aRoofUv', new THREE.BufferAttribute(b.roofUv, 2));
       gpuOnly(g, tileSphere);
       const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide, this.buildR);
+      const a = out.roofAtlas;
+      if (a) {
+        const tex = new THREE.DataTexture(a.data, a.w, a.h, THREE.RGBAFormat, THREE.UnsignedByteType);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.anisotropy = 4;
+        tex.needsUpdate = true;
+        tile.tex = tex;
+      }
+      m.uniforms.uRoofTex = { value: tile.tex };
+      m.uniforms.uRoofOn = { value: tile.tex ? 1 : 0 };
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
@@ -574,6 +618,7 @@ export class Detail {
     this.scene.layers.remove(t.group);
     t.group.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
     for (const m of [...t.mats, ...t.treeMats]) m.dispose();
+    t.tex?.dispose();
     this.tiles.delete(k);
   }
 
@@ -657,7 +702,8 @@ export class Detail {
     // different mesh drawing the ground (the window's tile came in or moved,
     // a sharper ring loaded).
     let missing = 0;
-    for (const [k, trees] of want) if (!this.tiles.has(k)) { missing++; this.load(k, false, trees); }
+    const hiAt = (k: string) => (this.wantRing.get(k) ?? 9) <= 1;
+    for (const [k, trees] of want) if (!this.tiles.has(k)) { missing++; this.load(k, false, trees, hiAt(k)); }
     this.missing = missing;
     if (this.frame % 15 === 0)
       for (const [k, trees] of want) {
@@ -667,7 +713,8 @@ export class Detail {
         // With the ground map, buildings and trees follow the drawn ground
         // on the GPU: no rebuild when it changes.
         const followsGround = !!this.scene.groundMap?.on;
-        if ((trees && !t.trees) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees);
+        // Near tiles built with the coarse photo get the sharp one (roofs).
+        if ((trees && !t.trees) || (hiAt(k) && !t.photoHi) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees, hiAt(k) || t.photoHi);
       }
     if (this.tiles.size > MAX_TILES) {
       const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - MAX_TILES);
@@ -675,11 +722,11 @@ export class Detail {
     }
   }
 
-  private load(k: string, replace: boolean, trees: boolean) {
+  private load(k: string, replace: boolean, trees: boolean, hi: boolean) {
     if (this.pending.has(k) || this.pending.size >= 3) return;
     this.pending.add(k);
     const [x, y] = k.split('/').map(Number);
-    this.build(x, y, trees).then((t) => {
+    this.build(x, y, trees, hi).then((t) => {
       if (!t) return;
       const old = this.tiles.get(k);
       if (old) {
