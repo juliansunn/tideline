@@ -261,7 +261,7 @@ export class Scene {
     const g = this.far.ground(lon, lat);
     return g && { h: g.h, src: String(g.z) };
   }
-  /** Extra layers (clouds, currents, buildings): drawn with the scene. */
+  /** Extra layers (clouds, buildings): drawn with the scene. */
   readonly layers = new THREE.Group();
   /** The uniforms every shader shares (sun, sky, haze, eye, exaggeration). */
   get shared() {

@@ -292,6 +292,93 @@ function addBridges(vt: VectorTile | null, k: Sink) {
   }
 }
 
+/** Piers and wharves (OpenMapTiles transportation class "pier"): a timber
+ *  deck above the water on pilings. The terrain under them is the sea floor
+ *  (or the sea), so without this they'd sit under water. Polygons as mapped;
+ *  pier lines get a 4 m walkway. Deck height: level with the land it leaves
+ *  from, at least 4.5 m (above high water), at most 8 m. */
+export type Pier = { ring: Pt[]; deck: number };
+const PIER_WOOD = colour('#a09382'), PILING = colour('#4d443b');
+export function piersOf(vt: VectorTile | null, ground: Sink['ground'], mx: Sink['mx'], mz: Sink['mz']): Pier[] {
+  const tl = vt?.layers.transportation;
+  if (!tl) return [];
+  const ext = tl.extent, out: Pier[] = [];
+  const deckFor = (ring: Pt[]) => {
+    let land = -Infinity;
+    for (const p of ring) { const g = ground(p.x, p.y, ext); if (g !== null && p.x >= 0 && p.y >= 0 && p.x <= ext && p.y <= ext) land = Math.max(land, g); }
+    return Math.min(8, Math.max(4.5, land + 0.4));
+  };
+  for (let i = 0; i < tl.length; i++) {
+    const f = tl.feature(i);
+    if ((f.properties as Record<string, unknown>).class !== 'pier') continue;
+    if (f.type === 3) for (const poly of polygons(f.loadGeometry() as Pt[][])) out.push({ ring: poly.outer, deck: deckFor(poly.outer) });
+    else if (f.type === 2) for (const line of f.loadGeometry() as Pt[][]) {
+      if (line.length < 2) continue;
+      // A walkway: the line widened to a thin polygon (in tile units).
+      const k = ext / mx(ext, ext), M = line.map((q) => ({ x: q.x, y: q.y }));
+      const L = offsetLine(M, 2 * k), R = offsetLine(M, -2 * k);
+      const ring = [...L, ...R.reverse()];
+      out.push({ ring, deck: deckFor(ring) });
+    }
+  }
+  void mz;
+  return out;
+}
+export function pierAt(piers: Pier[], px: number, py: number): Pier | null {
+  for (const p of piers) if (insideRing(px, py, p.ring)) return p;
+  return null;
+}
+
+/** The decks: top, a fascia round the edge, a thin rail, and pilings on a ~7 m grid. Absolute heights (aSize < 0). */
+function addPiers(piers: Pier[], k: Sink) {
+  const { ext, mx, mz, ground, exag } = k;
+  const add = (x: number, y: number, z: number, deck: number, c: readonly number[], ax: number, az: number, size: number) => {
+    k.pos.push(x, y, z); k.col.push(c[0], c[1], c[2]); k.fac.push(-1, -1); k.gnd.push(deck); k.anc.push(ax, az); k.siz.push(-size);
+  };
+  let pilings = 0;
+  for (const { ring, deck } of piers) {
+    if (ring.length < 3) continue;
+    const M = ring.map((q) => ({ x: mx(q.x, ext), y: mz(q.y, ext) }));
+    let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity;
+    for (const p of M) { bx0 = Math.min(bx0, p.x); bx1 = Math.max(bx1, p.x); bz0 = Math.min(bz0, p.y); bz1 = Math.max(bz1, p.y); }
+    const ax = (bx0 + bx1) / 2, az = (bz0 + bz1) / 2, size = Math.max(20, Math.hypot(bx1 - bx0, bz1 - bz0) * 0.5);
+    const owned = (q: Pt) => q.x >= 0 && q.y >= 0 && q.x < ext && q.y < ext;
+    // Deck top (triangles this tile owns: by centroid).
+    const tris = ShapeUtils.triangulateShape(M.map((p) => new Vector2(p.x, p.y)), []);
+    for (const t of tris) {
+      const c = { x: (ring[t[0]].x + ring[t[1]].x + ring[t[2]].x) / 3, y: (ring[t[0]].y + ring[t[1]].y + ring[t[2]].y) / 3 };
+      if (!owned(c)) continue;
+      for (const idx of t) add(M[idx].x, 0, M[idx].y, deck, PIER_WOOD, ax, az, size);
+    }
+    // Edges: the deck's side (1 m of beam) and a slim rail floating on posts' height.
+    for (let j = 0; j < M.length; j++) {
+      const a = M[j], b = M[(j + 1) % M.length];
+      if (!owned({ x: (ring[j].x + ring[(j + 1) % M.length].x) / 2, y: (ring[j].y + ring[(j + 1) % M.length].y) / 2 })) continue;
+      for (const [y0, y1, c] of [[-1.0, 0.05, PILING], [0.85, 1.0, PIER_WOOD]] as const) {
+        add(a.x, y0, a.y, deck, c, ax, az, size); add(b.x, y0, b.y, deck, c, ax, az, size); add(b.x, y1, b.y, deck, c, ax, az, size);
+        add(a.x, y0, a.y, deck, c, ax, az, size); add(b.x, y1, b.y, deck, c, ax, az, size); add(a.x, y1, a.y, deck, c, ax, az, size);
+      }
+    }
+    // Pilings where there's water or low ground under the deck.
+    const step = 7, kx = ext / mx(ext, ext), kz = ext / mz(ext, ext);
+    for (let z = bz0 + step / 2; z < bz1 && pilings < 6000; z += step)
+      for (let x = bx0 + step / 2; x < bx1 && pilings < 6000; x += step) {
+        const q = { x: x * kx, y: z * kz };
+        if (!owned(q) || !insideRing(q.x, q.y, ring)) continue;
+        const under = Math.max(-8, ground(q.x, q.y, ext) ?? 0);
+        if (deck - Math.max(0, under) < 1.5) continue;
+        pilings++;
+        const r = 0.3, y0 = -(deck - under) * exag - 1;
+        const cs = [[r, r], [r, -r], [-r, -r], [-r, r]].map(([s, t]) => ({ x: x + s, z: z + t }));
+        for (let m = 0; m < 4; m++) {
+          const S = cs[m], T = cs[(m + 1) % 4];
+          add(S.x, y0, S.z, deck, PILING, ax, az, size); add(T.x, y0, T.z, deck, PILING, ax, az, size); add(T.x, -1.0, T.z, deck, PILING, ax, az, size);
+          add(S.x, y0, S.z, deck, PILING, ax, az, size); add(T.x, -1.0, T.z, deck, PILING, ax, az, size); add(S.x, -1.0, S.z, deck, PILING, ax, az, size);
+        }
+      }
+  }
+}
+
 /** Lamp spacing (m) and pool radius (m) by road class; service roads only some of the time. */
 const LAMP: Record<string, [number, number]> = {
   motorway: [55, 18], trunk: [45, 17], primary: [36, 16], secondary: [36, 15], tertiary: [40, 13], minor: [38, 12], service: [45, 10],
@@ -427,8 +514,14 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const img = inp.roofImg ?? null;
   const aImg = inp.atlasImg ?? img;
   const atlas = aImg ? new RoofAtlas() : null;
+  // Piers and wharves: decks above the water; buildings on them stand on the deck.
+  const piers = piersOf(vt, ground, mx, mz);
+  const pierExt = vt?.layers.transportation?.extent ?? 4096;
+  /** The building being added stands on a pier deck: absolute heights (aSize < 0, see BUILDING_VS). */
+  let onDeck = false;
   const push = (tris: number[], c: readonly number[], base: number, ax0: number, az0: number, size: number) => {
-    for (let k = 0; k < tris.length; k += 3) { pos.push(tris[k], tris[k + 1], tris[k + 2]); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(base); anc.push(ax0, az0); siz.push(size); }
+    const sz = onDeck ? -size : size;
+    for (let k = 0; k < tris.length; k += 3) { pos.push(tris[k], tris[k + 1], tris[k + 2]); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(base); anc.push(ax0, az0); siz.push(sz); }
   };
   const addLayer = (bl: VectorTile['layers'][string] | undefined, pick: (p: Record<string, unknown>) => Pick | null) => {
     if (!bl) return;
@@ -449,6 +542,11 @@ export function buildTile(inp: BuildInput): BuildOutput {
         let base = Infinity, low = ring[0];
         for (const p of ring) { const h = ground(p.x, p.y, ext) ?? Infinity; if (h < base) { base = h; low = p; } }
         const ax0 = mx(low.x, ext), az0 = mz(low.y, ext);
+        let cxr = 0, cyr = 0;
+        for (const p of ring) { cxr += p.x; cyr += p.y; }
+        const deck = piers.length ? pierAt(piers, (cxr / ring.length) * (pierExt / ext), (cyr / ring.length) * (pierExt / ext)) : null;
+        onDeck = !!deck;
+        if (deck) base = deck.deck;
         if (!Number.isFinite(base) || base < 0.3) continue; // no ground yet, or in the sea
         const frac = ring.map((p) => ({ x: p.x / ext, y: p.y / ext }));
         let x0 = 1, y0b = 1, x1 = 0, y1b = 0;
@@ -477,7 +575,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
             pitched = pitchedRoof(r, eave, tan, hash(seed * 2.7) < 0.6);
           }
         }
-        const y0 = minH ? minH : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
+        const y0 = minH ? minH : onDeck ? -0.5 : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
         const vStart = pos.length / 3;
         let along = 0;
         for (let k = 0; k < ring.length - 1; k++) {
@@ -518,7 +616,16 @@ export function buildTile(inp: BuildInput): BuildOutput {
   addLayer(ov?.layers.building, (p) => (isExtraBuilding(p)
     ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0, colour: p.facade_color, roofColour: p.roof_color, known: Number(p.height) > 0 || Number(p.num_floors) > 0, flat: p.roof_shape === 'flat' }
     : null));
+  onDeck = false;
   addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz });
+  const pv0 = pos.length / 3;
+  addPiers(piers, { ext: pierExt, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz });
+  // The decks take the photo too (planks, cars, the wear), like roofs.
+  if (aImg && atlas && pos.length / 3 > pv0) {
+    let u0 = 1, v0 = 1, u1 = 0, v1 = 0;
+    for (const p of piers) for (const q of p.ring) { u0 = Math.min(u0, q.x / pierExt); u1 = Math.max(u1, q.x / pierExt); v0 = Math.min(v0, q.y / pierExt); v1 = Math.max(v1, q.y / pierExt); }
+    atlas.add(Math.max(0, u0), Math.max(0, v0), Math.min(1, u1), Math.min(1, v1), pv0, pos.length / 3, aImg);
+  }
   out.lamps = lampsOf(vt, mx, mz, ground);
   if (pos.length) {
     const position = new Float32Array(pos);

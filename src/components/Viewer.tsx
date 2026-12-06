@@ -11,7 +11,6 @@ import { World } from '@/sim/world';
 import { Scene } from '@/sim/scene';
 import { Labels, flyTo, tilesUrl } from '@/sim/labels';
 import { Clouds } from '@/sim/clouds';
-import { Currents } from '@/sim/currents';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
 import { GoogleTiles, googleTilesKey } from '@/sim/googleTiles';
@@ -129,14 +128,57 @@ async function refinePlace(engine: Engine, world: World, lat: number, lon: numbe
   return m;
 }
 
+/** Which way the view faces: a rose that turns with the camera (N on it
+ *  points to true north on screen) and the bearing. Click to face north. */
+function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
+  const rose = useRef<SVGGElement>(null);
+  const label = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    let raf = 0, last = NaN;
+    const tick = () => {
+      const yaw = engineRef.current?.scene.camera.yaw;
+      if (yaw != null) {
+        // yaw 0 faces north; positive turns west (camera.ts), so the bearing is −yaw.
+        const h = (((-yaw * 180) / Math.PI) % 360 + 360) % 360;
+        if (!(Math.abs(h - last) < 0.2)) {
+          last = h;
+          rose.current?.setAttribute('transform', `rotate(${-h})`);
+          if (label.current) label.current.textContent = `${Math.round(h) % 360}° ${compass(h)}`;
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [engineRef]);
+  const faceNorth = () => {
+    const e = engineRef.current;
+    if (!e) return;
+    e.scene.rig.easeFromHere(700);
+    e.scene.camera.yaw = 0;
+  };
+  return (
+    <button type="button" className="compass" onClick={faceNorth} title="Face north" aria-label="Compass (click to face north)">
+      <svg viewBox="-22 -22 44 44" aria-hidden="true">
+        <circle r="20" className="compass-ring" />
+        <g ref={rose}>
+          <path d="M0 -15 L4 0 L-4 0 Z" className="compass-n" />
+          <path d="M0 15 L4 0 L-4 0 Z" className="compass-s" />
+          <text y="-15.5" textAnchor="middle" className="compass-letter">N</text>
+        </g>
+      </svg>
+      <span ref={label} className="compass-deg" />
+    </button>
+  );
+}
+
 /** Camera distance to frame a picked place, by kind. */
 const FRAME_M: Record<string, number> = { country: 1_500_000, state: 600_000, city: 30000, town: 9000, village: 5000, water: 20000, peak: 7000, volcano: 9000, airport: 6000, park: 8000 };
 
-export type LayerKey = 'labels' | 'clouds' | 'currents' | 'detail';
+export type LayerKey = 'labels' | 'clouds' | 'detail';
 const LAYER_NAMES: Array<[LayerKey, string, string]> = [
   ['labels', 'Place names', 'Towns, peaks, beaches and landmarks'],
   ['clouds', 'Live clouds', 'Live satellite clouds (GOES-West), seen from high up'],
-  ['currents', 'Ocean currents', 'Surface currents from NOAA HF radar'],
   ['detail', 'Buildings and trees', '3D buildings and trees, close up'],
 ];
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
@@ -162,7 +204,6 @@ function attachWorld(engine: Engine, world: World, on: {
   const flyCam = (lat: number, lon: number, kind: string) => rig.start(flyTo(scene, lon, lat, FRAME_M[kind] ?? 3500));
   const labels = new Labels(scene, scene.canvas.parentElement ?? document.body, (l) => { on.place(l.name); flyCam(l.lat, l.lon, l.kind); });
   const clouds = new Clouds(scene);
-  const currents = new Currents(scene);
   const detail = new Detail(scene, tilesUrl());
   const closeup = new CloseUp(scene, Math.min(window.innerWidth, window.innerHeight) < 700);
   // Google Photorealistic 3D Tiles (opt-in): they replace our buildings, trees and close-up imagery.
@@ -170,7 +211,7 @@ function attachWorld(engine: Engine, world: World, on: {
   const google = gKey ? new GoogleTiles(scene, gKey) : null;
   const exagBefore = scene.exag;
   if (google) { closeup.enabled = false; engine.setExag(1); } // the mesh is true to scale
-  const layers: Session['layers'] = { labels, clouds, currents, detail };
+  const layers: Session['layers'] = { labels, clouds, detail };
   const plane = new Aircraft(scene);
   const offs: Array<() => void> = [];
   offs.push(engine.addFrameHook((dt) => plane.update(dt)));
@@ -183,7 +224,6 @@ function attachWorld(engine: Engine, world: World, on: {
   scene.onRender = () => {
     labels.place();
     clouds.update();
-    currents.update();
     detail.update();
     closeup.update();
     google?.update();
@@ -336,7 +376,6 @@ function attachWorld(engine: Engine, world: World, on: {
     plane.dispose();
     labels.dispose();
     clouds.dispose();
-    currents.dispose();
     detail.dispose();
     closeup.dispose();
     google?.dispose();
@@ -443,7 +482,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const [hudOpen, setHudOpen] = useState(true);
   const [chartOpen, setChartOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
-  const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, currents: true, detail: true });
+  const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true });
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
   const [flight, setFlight] = useState<FlightState | null>(null);
@@ -619,6 +658,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </p>
       </header>
 
+      {chrome && <Compass engineRef={engineRef} />}
       {chrome && (
         <button type="button" className="drawer-toggle" aria-expanded={drawerOpen} aria-controls="world-settings"
           onClick={() => setDrawerOpen((o) => !o)}>{drawerOpen ? 'Close' : 'World settings'}</button>
