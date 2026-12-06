@@ -9,6 +9,11 @@ import { terrariumGrid } from './terrarium';
 import { budget } from './budget';
 
 export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
+/** Window tiles in flight. These take seconds each on a cold server; over plain
+ *  http (HTTP/1.1: next dev) the browser has 6 connections to the site, and
+ *  8 of these held them all, so worker scripts, canopy and close-up imagery
+ *  queued behind them (a cold town stayed bare). HTTP/2 multiplexes. */
+const WINDOW_INFLIGHT = typeof location !== 'undefined' && location.protocol === 'https:' ? 8 : 4;
 const COARSE = { w: 360, h: 240 }; // the 3×3 block at 1/8 resolution
 const MAX_TILES = budget.worldTiles;
 /** With a height source: how long a window tile waits for all its heights before it takes what's in. */
@@ -60,6 +65,8 @@ export class World {
   private queue: string[] = [];
   private inflight = new Set<string>();
   private disposed = false;
+  /** Cancels this window's downloads on dispose (a remount, a new place): they'd hold connections otherwise. */
+  private abort = new AbortController();
 
   constructor(readonly opts: WorldOpts) {
     const r = opts.res;
@@ -149,7 +156,7 @@ export class World {
         if (any) this.onChange({ elev: false, image: true });
       });
     }
-    const elev = await fetch(this.url('terrain', i, j, true)).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+    const elev = await fetch(this.url('terrain', i, j, true), { signal: this.abort.signal }).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
     if (elev) this.coarse.set(k, new Float32Array(elev));
     else {
       // No NOAA coverage here (inland): coarser global heights instead.
@@ -161,7 +168,7 @@ export class World {
 
   private async bitmap(url: string): Promise<ImageBitmap | null> {
     try {
-      const r = await fetch(url);
+      const r = await fetch(url, { signal: this.abort.signal });
       if (!r.ok) return null;
       return await createImageBitmap(await r.blob());
     } catch {
@@ -177,7 +184,7 @@ export class World {
     this.inflight.add(id);
     try {
       if (kind === 't') {
-        const r = await fetch(this.url('terrain', i, j));
+        const r = await fetch(this.url('terrain', i, j), { signal: this.abort.signal });
         if (r.ok) {
           (r.headers.get('x-sources') ?? '').split('; ').filter(Boolean).forEach((s) => this.sources.add(s));
           this.full.set(k, new Float32Array(await r.arrayBuffer()));
@@ -271,7 +278,7 @@ export class World {
   }
 
   private pump() {
-    while (this.inflight.size < 8 && this.queue.length && !this.disposed) {
+    while (this.inflight.size < WINDOW_INFLIGHT && this.queue.length && !this.disposed) {
       const id = this.queue.shift()!;
       const [i, j] = id.slice(1).split(',').map(Number);
       void this.loadTile(id[0] as 't' | 'i', i, j).then(() => this.pump());
@@ -427,5 +434,6 @@ export class World {
     this.src?.want([]);
     this.disposed = true;
     this.queue = [];
+    this.abort.abort();
   }
 }

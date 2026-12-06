@@ -31,6 +31,8 @@ uniform vec3 uHorizon;
 uniform vec3 uAmbient;
 uniform float uNight;
 uniform float uCloud;
+uniform float uCloudHi;  // high cloud cover (forecast grid), for the dome while the cloud deck draws the low and mid
+uniform float uDeckOn;
 uniform float uRain;
 uniform vec2 uWind;      // m/s, toward
 uniform float uFogNear;
@@ -66,10 +68,11 @@ float fbm(vec2 p) {
 }
 // Cloud cover over the sky dome: fbm on a plane overhead, drifting with the wind.
 float cloudAt(vec3 r) {
-  if (r.y <= 0.01 || uCloud < 0.02) return 0.0;
+  float cc = mix(uCloud, uCloudHi, uDeckOn);
+  if (r.y <= 0.01 || cc < 0.02) return 0.0;
   vec2 p = r.xz / (r.y + 0.08) * 1.6 + uWind * uTime * 0.004;
   float n = fbm(p) * 0.75 + fbm(p * 3.1 + 7.0) * 0.25;
-  float cover = mix(0.72, 0.28, uCloud);
+  float cover = mix(0.72, 0.28, cc);
   return smoothstep(cover, cover + 0.18, n) * smoothstep(0.01, 0.15, r.y);
 }
 // Lunar maria as dark patches in selenographic lat/lon (degrees) and radius.

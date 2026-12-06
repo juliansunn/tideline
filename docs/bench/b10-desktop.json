@@ -1,0 +1,189 @@
+{
+  "base": "http://localhost:3000",
+  "cpu": 1,
+  "terrain": "window",
+  "date": "2026-12-06T21:41:39.673Z",
+  "runs": [
+    {
+      "run": "cold-beach",
+      "firstViewS": 1.2,
+      "fps": 30,
+      "p95ms": 41.5,
+      "maxms": 486,
+      "long50": 17,
+      "settleS": "never",
+      "pops": {
+        "detail-rebuild": {
+          "n": 4,
+          "max": 0
+        }
+      },
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 49,
+        "detail-rebuild": 4
+      },
+      "groundStepMaxPx": 0.12,
+      "gpu": {
+        "geometries": 121,
+        "textures": 37,
+        "tris": 1723092.0000000002
+      },
+      "busyAtEnd": {
+        "detail": 5
+      },
+      "heapMB": 511,
+      "reqs": 711,
+      "MB": 44.4,
+      "kinds": {
+        "other": "68/3.6MB (31 repeats)",
+        "app": "45/0.1MB (7 repeats)",
+        "window": "104/0.0MB (52 repeats)",
+        "vector": "91/3.2MB (32 repeats)",
+        "imagery": "255/25.6MB",
+        "terrarium": "148/11.9MB"
+      },
+      "errors": []
+    },
+    {
+      "run": "zoom-in",
+      "firstViewS": 1.1,
+      "fps": 30,
+      "p95ms": 35.8,
+      "maxms": 96,
+      "long50": 4,
+      "settleS": "never",
+      "pops": {
+        "detail-rebuild": {
+          "n": 1,
+          "max": 0
+        }
+      },
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 47,
+        "detail-rebuild": 1
+      },
+      "groundStepMaxPx": 0.08,
+      "gpu": {
+        "geometries": 173,
+        "textures": 33,
+        "tris": 1421520.3333333335
+      },
+      "busyAtEnd": {
+        "detail": 6
+      },
+      "heapMB": 621,
+      "reqs": 787,
+      "MB": 49.8,
+      "kinds": {
+        "other": "93/6.5MB (31 repeats)",
+        "app": "45/0.1MB (7 repeats)",
+        "window": "104/0.0MB (52 repeats)",
+        "imagery": "254/25.6MB",
+        "terrarium": "148/11.9MB",
+        "vector": "136/5.7MB (32 repeats)",
+        "naip": "7/0.0MB"
+      },
+      "errors": []
+    },
+    {
+      "run": "low-pass",
+      "firstViewS": 1.1,
+      "fps": 30,
+      "p95ms": 36.4,
+      "maxms": 94,
+      "long50": 12,
+      "settleS": 0.8,
+      "pops": {
+        "ground": {
+          "n": 2,
+          "max": 1.6815032956867242
+        },
+        "ring13": {
+          "n": 2,
+          "max": 0
+        },
+        "detail-rebuild": {
+          "n": 3,
+          "max": 0
+        }
+      },
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 63,
+        "ring13": 2,
+        "detail-rebuild": 3
+      },
+      "groundStepMaxPx": 1.68,
+      "gpu": {
+        "geometries": 136,
+        "textures": 42,
+        "tris": 3310447
+      },
+      "busyAtEnd": {},
+      "heapMB": 484,
+      "reqs": 892,
+      "MB": 60.1,
+      "kinds": {
+        "other": "115/3.6MB (69 repeats)",
+        "app": "45/0.1MB (7 repeats)",
+        "window": "124/0.0MB (52 repeats)",
+        "vector": "113/4.5MB (40 repeats)",
+        "imagery": "329/38.8MB",
+        "terrarium": "162/13.2MB",
+        "naip": "4/0.0MB"
+      },
+      "errors": []
+    },
+    {
+      "run": "cruise",
+      "firstViewS": 1,
+      "fps": 30,
+      "p95ms": 35.5,
+      "maxms": 147,
+      "long50": 9,
+      "settleS": 3.9,
+      "pops": {
+        "ring13": {
+          "n": 3,
+          "max": 0
+        },
+        "ring11": {
+          "n": 1,
+          "max": 0
+        },
+        "detail-rebuild": {
+          "n": 19,
+          "max": 0
+        }
+      },
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 74,
+        "ring13": 3,
+        "ring11": 1,
+        "detail-rebuild": 19
+      },
+      "groundStepMaxPx": 0.21,
+      "gpu": {
+        "geometries": 162,
+        "textures": 48,
+        "tris": 2528636
+      },
+      "busyAtEnd": {},
+      "heapMB": 499,
+      "reqs": 1002,
+      "MB": 65,
+      "kinds": {
+        "other": "137/5.0MB (78 repeats)",
+        "app": "45/0.1MB (7 repeats)",
+        "window": "123/0.0MB (52 repeats)",
+        "vector": "147/4.9MB (59 repeats)",
+        "imagery": "376/40.1MB",
+        "terrarium": "174/15.0MB"
+      },
+      "errors": []
+    }
+  ]
+}

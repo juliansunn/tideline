@@ -11,9 +11,9 @@ import { World } from '@/sim/world';
 import { Scene } from '@/sim/scene';
 import { Labels, flyTo, tilesUrl } from '@/sim/labels';
 import { Clouds } from '@/sim/clouds';
+import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
-import { GoogleTiles, googleTilesKey } from '@/sim/googleTiles';
 import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
@@ -178,7 +178,7 @@ const FRAME_M: Record<string, number> = { country: 1_500_000, state: 600_000, ci
 export type LayerKey = 'labels' | 'clouds' | 'detail';
 const LAYER_NAMES: Array<[LayerKey, string, string]> = [
   ['labels', 'Place names', 'Towns, peaks, beaches and landmarks'],
-  ['clouds', 'Live clouds', 'Live satellite clouds (GOES-West), seen from high up'],
+  ['clouds', 'Live clouds', 'Clouds and rain from the forecast around you (Open-Meteo); satellite clouds (GOES-West) from high up'],
   ['detail', 'Buildings and trees', '3D buildings and trees, close up'],
 ];
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
@@ -204,29 +204,23 @@ function attachWorld(engine: Engine, world: World, on: {
   const flyCam = (lat: number, lon: number, kind: string) => rig.start(flyTo(scene, lon, lat, FRAME_M[kind] ?? 3500));
   const labels = new Labels(scene, scene.canvas.parentElement ?? document.body, (l) => { on.place(l.name); flyCam(l.lat, l.lon, l.kind); });
   const clouds = new Clouds(scene);
+  // Forecast clouds and rain around the view (Open-Meteo grid); toggled with the satellite clouds.
+  const deck = new CloudDeck(scene, () => engine.t);
+  engine.weatherLocal = (t) => deck.local(t);
   const detail = new Detail(scene, tilesUrl());
   const closeup = new CloseUp(scene, Math.min(window.innerWidth, window.innerHeight) < 700);
-  // Google Photorealistic 3D Tiles (opt-in): they replace our buildings, trees and close-up imagery.
-  const gKey = googleTilesKey();
-  const google = gKey ? new GoogleTiles(scene, gKey) : null;
-  const exagBefore = scene.exag;
-  if (google) { closeup.enabled = false; engine.setExag(1); } // the mesh is true to scale
   const layers: Session['layers'] = { labels, clouds, detail };
   const plane = new Aircraft(scene);
   const offs: Array<() => void> = [];
   offs.push(engine.addFrameHook((dt) => plane.update(dt)));
   for (const k of Object.keys(layerOn) as LayerKey[]) layers[k].enabled = layerOn[k];
-  if (google) {
-    detail.enabled = false;
-    // Key rejected or API off: back to our own buildings and imagery.
-    google.onFail = () => { detail.enabled = layerOn.detail; closeup.enabled = true; engine.setExag(exagBefore); };
-  }
   scene.onRender = () => {
     labels.place();
+    deck.enabled = clouds.enabled;
     clouds.update();
+    deck.update();
     detail.update();
     closeup.update();
-    google?.update();
   };
   // Grabbing the view stops a fly-to.
   const stopFlight = () => rig.cancelMove();
@@ -376,9 +370,10 @@ function attachWorld(engine: Engine, world: World, on: {
     plane.dispose();
     labels.dispose();
     clouds.dispose();
+    engine.weatherLocal = null;
+    deck.dispose();
     detail.dispose();
     closeup.dispose();
-    google?.dispose();
     world.dispose();
   };
   return { layers, plane, flyTo: flyCam, stopFlight, detach };

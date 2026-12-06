@@ -14,7 +14,7 @@ const N = 5; // tiles across the sheet
 /** Cloud base above sea level (m, before vertical exaggeration). */
 const ALT = 3000;
 /** Shown from FADE_IN[0] camera distance, fully by FADE_IN[1]. */
-export const CLOUD_FADE: [number, number] = [15000, 90000];
+export const CLOUD_FADE: [number, number] = [40000, 90000]; // below, the forecast's cloud deck (cloudDeck.ts) shows
 
 const tileX = (lon: number, z: number) => ((lon + 180) / 360) * 2 ** z;
 const tileY = (lat: number, z: number) => {
@@ -127,7 +127,11 @@ export class Clouds {
     if (!p) {
       p = fetch(URL(z, x, y)).then((r) => (r.ok ? r.blob().then((b) => createImageBitmap(b)) : null)).catch(() => null);
       this.cache.set(k, p);
-      if (this.cache.size > 120) this.cache.delete(this.cache.keys().next().value!);
+      if (this.cache.size > 120) {
+        const old = this.cache.keys().next().value!;
+        void this.cache.get(old)?.then((b) => b?.close()); // free the decoded image now, not at the next GC
+        this.cache.delete(old);
+      }
     }
     return p;
   }

@@ -145,7 +145,7 @@ export class Scene {
   readonly renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private view = new THREE.PerspectiveCamera(45, 1, 1, 80000);
-  /** The camera the scene renders with (for layers that stream by view, like googleTiles.ts). */
+  /** The camera the scene renders with (for layers that stream by view). */
   get viewCamera() { return this.view; }
   private terrainMat: THREE.RawShaderMaterial;
   private waterMat: THREE.RawShaderMaterial;
@@ -176,6 +176,7 @@ export class Scene {
   private labelBox: HTMLDivElement | null = null;
   private labels: Array<{ el: HTMLDivElement; pos: THREE.Vector3; u: number; v: number }> = [];
   private tmpV = new THREE.Vector3();
+  private sizeV = new THREE.Vector2();
   /** Surf-peak dots and labels along the shore: off by default (tap the shore for the numbers). */
   showFocus = false;
   private far: FarField | null = null;
@@ -325,10 +326,17 @@ export class Scene {
   static readonly MAP_STEPS = 20;
   /** 0..1: how much of the waves to draw at the current height. */
   waveFade = 1;
-  /** Set by the quality governor: distance (m) trees start thinning at, and
+  /** Set by the quality governor: distance (m) trees start thinning at; and
    *  whether close-up imagery may load. */
   get thinD() { return this.uniforms.uThinD.value as number; }
-  set thinD(v: number) { this.uniforms.uThinD.value = v; }
+  set thinD(v: number) { this.thinTarget = v; }
+  private thinTarget = 900;
+  /** Moves thinD towards the governor's value over a couple of seconds: a
+   *  level change doesn't make a band of trees pop in or out at once. */
+  easeThin(dt: number) {
+    const u = this.uniforms.uThinD, step = 200 * dt;
+    u.value += Math.max(-step, Math.min(step, this.thinTarget - (u.value as number)));
+  }
   closeupAllowed = true;
   /** The water's projected grid at the quality's density, and a coarse one for a flat sea. */
   private waterGeom!: THREE.BufferGeometry;
@@ -493,6 +501,8 @@ export class Scene {
       /** share of windows lit at night (sky.ts litShare) */
       uLit: { value: 0.2 },
       uCloud: { value: 0 },
+      uCloudHi: { value: 0 },
+      uDeckOn: { value: 0 },
       uRain: { value: 0 },
       uWind: { value: new THREE.Vector2() },
       uFogNear: { value: 5000 },
@@ -902,7 +912,7 @@ export class Scene {
   private syncCamera() {
     const w = (this.cssW = this.canvas.clientWidth);
     const h = (this.cssH = this.canvas.clientHeight);
-    const size = this.renderer.getSize(new THREE.Vector2());
+    const size = this.renderer.getSize(this.sizeV);
     if (size.x !== w || size.y !== h) this.renderer.setSize(w, h, false);
     const d = this.drawn.distance;
     const v = this.view;
@@ -997,7 +1007,7 @@ export class Scene {
     (u.uHorizon.value as THREE.Vector3).set(...sk.horizon);
     (u.uAmbient.value as THREE.Vector3).set(...sk.ambient);
     (u.uFogColor.value as THREE.Vector3).set(...sk.horizon);
-    this.renderer.setClearColor(new THREE.Color(...sk.horizon), 1);
+    this.renderer.setClearColor(this.fog.setRGB(...sk.horizon), 1); // (scratch colour: nothing allocated per frame)
     u.uNight.value = sk.night;
     u.uCloud.value = sk.cloud;
     u.uRain.value = sk.rain;
@@ -1005,7 +1015,7 @@ export class Scene {
     u.uFogNear.value = sk.fogNear;
     u.uFogFar.value = sk.fogFar;
     // Wind across the screen, for the rain's slant.
-    const right = new THREE.Vector3().setFromMatrixColumn(this.view.matrixWorld, 0);
+    const right = this.tmpV.setFromMatrixColumn(this.view.matrixWorld, 0);
     (u.uWindScreen.value as THREE.Vector2).set(right.x * sk.wind[0] + right.z * sk.wind[1], 0);
     (u.uResolution.value as THREE.Vector2).set(this.canvas.clientWidth, this.canvas.clientHeight);
     u.uUseImagery.value = this.hasImagery && this.useImagery;
