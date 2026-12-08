@@ -15,6 +15,10 @@ import { GDRAW_GLSL } from './groundMap';
 import { hostOf, loads } from './loadQueue';
 import { budget } from './budget';
 import { gpuOnly } from './gpuOnly';
+import { tilesUrl } from './labels';
+import { Workers } from './terrain/workers';
+import { OCEAN_SHORE_M, type WaterMask } from './terrain/waterMask';
+import { LEVEE_HOLD_M } from './flood';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const IMAGERY = (z: number, x: number, y: number) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
@@ -34,6 +38,21 @@ const RINGS = [
 ];
 const NONE: [number, number, number, number] = [0, 0, 0, 0];
 const SEA_M = 1.5; // as SEA in the shaders
+
+/** Heights alone can't tell the sea from land below sea level (the
+ *  Sacramento delta, the South Bay behind its levees), so the water map's
+ *  verdict goes into the heights the rings draw, as isSea in waterMask.ts has
+ *  it: low ground in the ocean polygon is sea; mapped land below the sea line
+ *  is lifted just above it, dry until a raised sea overtops the levees.
+ *  Rivers and lakes keep their heights. */
+export function bakeWater(elev: Float32Array, w: WaterMask) {
+  const dry = SEA_M + LEVEE_HOLD_M + 0.01;
+  for (let i = 0; i < elev.length; i++) {
+    const e = elev[i];
+    if (w.ocean[i] >= 128) { if (e <= OCEAN_SHORE_M) elev[i] = Math.min(e, 0); }
+    else if (w.lake[i] < 128 && e <= SEA_M) elev[i] = dry;
+  }
+}
 
 const tileX = (lon: number, z: number) => ((lon + 180) / 360) * 2 ** z;
 const tileY = (lat: number, z: number) => {
@@ -353,6 +372,8 @@ export class FarField {
   private disposed = false;
   private scratch = new OffscreenCanvas(T, T);
   private sctx = this.scratch.getContext('2d', { willReadFrequently: true })!;
+  private workers = new Workers(2);
+  private vectorTiles = tilesUrl();
 
   /** Rings that matter at this distance still loading their current tiles. */
   busy(distance: number) {
@@ -568,7 +589,8 @@ export class FarField {
     const n = 2 ** z;
     const xx = ((x % n) + n) % n;
     const q = (kind: string, url: string) => loads.add(`ring:${kind}:${k}`, hostOf(url), () => this.tilePrio(z, x, y), () => bitmap(url));
-    p = Promise.all([q('t', TERRAIN(z, xx, y)), q('i', IMAGERY(z, xx, y))]).then(([eb, img]) => {
+    const water = loads.add(`ring:w:${k}`, 'tiles.openfreemap.org', () => this.tilePrio(z, x, y), async () => (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z, x: xx, y })).water ?? null).catch(() => null);
+    p = Promise.all([q('t', TERRAIN(z, xx, y)), q('i', IMAGERY(z, xx, y)), water]).then(([eb, img, wm]) => {
       let elev: Float32Array | null = null;
       if (eb) {
         this.sctx.drawImage(eb, 0, 0);
@@ -576,7 +598,9 @@ export class FarField {
         elev = new Float32Array(T * T);
         for (let i = 0; i < T * T; i++) elev[i] = d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768;
         eb.close();
+        if (wm) bakeWater(elev, wm);
       }
+      wm?.image.close();
       return { elev, img };
     });
     this.cache.set(k, p);
@@ -715,6 +739,7 @@ export class FarField {
 
   dispose() {
     this.disposed = true;
+    this.workers.dispose();
     this.blankElev.dispose();
     this.blankImg.dispose();
     for (const r of this.rings) {

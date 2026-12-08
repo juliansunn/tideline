@@ -149,12 +149,17 @@ describe('tile selection', () => {
 
 describe('land and water', () => {
   it('needs the mask to tell the sea from dry land below sea level', () => {
-    expect(isSea(-80, -1, 1.5, 0)).toBe(true); // no mask: by height (the old rule)
-    expect(isSea(-80, 0, 1.5, 0)).toBe(false); // Death Valley: land
-    expect(isSea(-30, 1, 1.5, 0)).toBe(true); // seafloor
-    expect(isSea(5, 1, 1.5, 0)).toBe(true); // soft DEM shoreline inside the ocean polygon
-    expect(isSea(40, 1, 1.5, 0)).toBe(false); // a cliff the polygon overlaps
-    expect(isSea(1, 0, 1.5, 0)).toBe(true); // low land near sea level
-    expect(isSea(2.5, 0, 1.5, 2)).toBe(true); // ...floods with a sea level rise
+    expect(isSea(-80, -1, -1, 1.5, 0)).toBe(true); // no mask: by height (the old rule)
+    expect(isSea(-80, 0, 0, 1.5, 0)).toBe(false); // Death Valley: land
+    expect(isSea(-80, 0, 0, 1.5, 5)).toBe(false); // ...even with a big rise
+    expect(isSea(-30, 1, 0, 1.5, 0)).toBe(true); // seafloor
+    expect(isSea(5, 1, 0, 1.5, 0)).toBe(true); // soft DEM shoreline inside the ocean polygon
+    expect(isSea(40, 1, 0, 1.5, 0)).toBe(false); // a cliff the polygon overlaps
+    expect(isSea(0.5, 0, 1, 1.5, 0)).toBe(true); // a slough near sea level
+    expect(isSea(1, 0, 0, 1.5, 0)).toBe(false); // low land at today's sea: dry (South Bay)
+    expect(isSea(-4, 0, 0, 1.5, 0)).toBe(false); // sunken island behind levees: dry (the delta)
+    expect(isSea(2.5, 0, 0, 1.5, 2)).toBe(true); // a sea level rise covers the band above today's sea
+    expect(isSea(-4, 0, 0, 1.5, 0.5)).toBe(false); // ...but levees hold a small rise
+    expect(isSea(-4, 0, 0, 1.5, 2)).toBe(true); // ...and are overtopped by a big one
   });
 });

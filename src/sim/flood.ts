@@ -21,11 +21,57 @@ export type RunupField = { fac: Float32Array; width: number; height: number };
 export const FAC_MIN = 0.4, FAC_MAX = 1.8;
 const FAC_BUCKETS = 16;
 
-/** Cells on the grid edge that are clearly sea (below `seaBelow` m MLLW). */
-export function findOceanSeeds(elev: Float32Array, width: number, height: number, seaBelow = -0.5): Int32Array {
+/** Land the sea can't enter: cells the map calls land (land[i] = 1) at least
+ *  SHORE_BUFFER_M from mapped water (core, from erodeLand) that lie below
+ *  `below` m; no mapped land is a flood seed. The map
+ *  draws the shore at about high water, so ground it still calls land that
+ *  lies below the high tide is held dry by levees or dunes (the Sacramento
+ *  delta's islands sit metres below the channels around them; the South Bay
+ *  behind its salt pond levees), and a coarse DEM often misses the levee, so
+ *  heights alone would let the sea pour in. */
+export type FloodGuard = { land: Uint8Array; core: Uint8Array; below: number } | null;
+/** What the water map says a cell is (world.ts land grid): no map, land, the sea, or a river, lake or slough. */
+export const MAP_NONE = 0, MAP_LAND = 1, MAP_OCEAN = 2, MAP_INLAND = 3;
+/** Levees are assumed to hold until the sea rises past this (m): above it, heights alone decide. */
+export const LEVEE_HOLD_M = 1;
+/** Mapped land up to this far above mean higher high water (m) is protected: spring and king tides. */
+export const PROTECT_ABOVE_MHHW_M = 0.5;
+/** Land this close to mapped water (m) floods by heights alone: the map's shoreline is only so exact, and beaches must still take the tide. */
+export const SHORE_BUFFER_M = 30;
+/** The height (m MLLW) below which mapped land is protected, for a sea raised by rise (m) over a place with this MHHW. */
+export const guardBelow = (rise: number, mhhw: number) => (rise <= LEVEE_HOLD_M ? mhhw + PROTECT_ABOVE_MHHW_M : -Infinity);
+
+/** land with every cell within r cells (a square) of a non-land cell cleared. */
+export function erodeLand(land: Uint8Array, width: number, height: number, r: number): Uint8Array {
+  const tmp = new Uint8Array(land.length), out = new Uint8Array(land.length);
+  // Rows, then columns: a cell stays when its window has no zero (running count of zeros).
+  for (let y = 0; y < height; y++) {
+    const o = y * width;
+    let zeros = 0;
+    for (let x = -r; x < width; x++) {
+      const a = x + r; if (a < width && land[o + a] !== 1) zeros++; // past the edge counts as land
+      const b = x - r - 1; if (b >= 0 && land[o + b] !== 1) zeros--;
+      if (x >= 0) tmp[o + x] = zeros === 0 ? 1 : 0;
+    }
+  }
+  for (let x = 0; x < width; x++) {
+    let zeros = 0;
+    for (let y = -r; y < height; y++) {
+      const a = y + r; if (a < height && tmp[a * width + x] !== 1) zeros++;
+      const b = y - r - 1; if (b >= 0 && tmp[b * width + x] !== 1) zeros--;
+      if (y >= 0) out[y * width + x] = zeros === 0 ? 1 : 0;
+    }
+  }
+  return out;
+}
+const guarded = (g: FloodGuard | undefined, elev: Float32Array, i: number) => !!g && g.core[i] === 1 && elev[i] < g.below;
+
+/** Cells on the grid edge that are clearly sea (below `seaBelow` m MLLW and
+ *  not mapped as land: a sunken island on the window edge is not the sea). */
+export function findOceanSeeds(elev: Float32Array, width: number, height: number, seaBelow = -0.5, guard?: FloodGuard): Int32Array {
   const seeds: number[] = [];
   const add = (i: number) => {
-    if (elev[i] < seaBelow) seeds.push(i);
+    if (elev[i] < seaBelow && !(guard && guard.land[i] === 1)) seeds.push(i);
   };
   for (let x = 0; x < width; x++) {
     add(x);
@@ -57,6 +103,7 @@ export function flood(
   out?: Uint8Array,
   scratch: FloodScratch = {},
   local?: RunupField | null,
+  guard?: FloodGuard,
 ): { mask: Uint8Array; wet: number; swash: number } {
   const n = width * height;
   const mask = out && out.length === n * 2 ? out : new Uint8Array(n * 2);
@@ -71,7 +118,7 @@ export function flood(
   let tail = 0;
 
   const visitWater = (j: number) => {
-    if (mask[j * 2] === 0 && elev[j] < level) {
+    if (mask[j * 2] === 0 && elev[j] < level && !guarded(guard, elev, j)) {
       mask[j * 2] = WATER;
       queue[tail++] = j;
     }
@@ -82,7 +129,7 @@ export function flood(
   let capAt: ((j: number) => number) | null = null;
   let code = swashCode(1);
   const visitSwash = (j: number, d: number, top: number) => {
-    if (mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0 || elev[j] >= top) return;
+    if (mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0 || elev[j] >= top || guarded(guard, elev, j)) return;
     if (capAt && elev[j] >= capAt(j)) return;
     mask[j * 2 + 1] = code;
     dist[j] = d;
@@ -170,7 +217,7 @@ export function flood(
       const neighbours = [x > 0 ? i - 1 : -1, x < width - 1 ? i + 1 : -1, i >= width ? i - width : -1, i < n - width ? i + width : -1];
       for (const j of neighbours) {
         if (j < 0 || mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0) continue;
-        if (elev[j] >= top) continue;
+        if (elev[j] >= top || guarded(guard, elev, j)) continue;
         mask[j * 2 + 1] = code;
         dist[j] = d;
         queue[tail++] = j;
@@ -182,8 +229,8 @@ export function flood(
 }
 
 /** Cells the sea reaches at `level` (1 = reached), e.g. mean higher high water. */
-export function reachMask(elev: Float32Array, width: number, height: number, seeds: Int32Array, level: number): Uint8Array {
-  const hi = flood(elev, width, height, seeds, level, 0, 0).mask;
+export function reachMask(elev: Float32Array, width: number, height: number, seeds: Int32Array, level: number, guard?: FloodGuard): Uint8Array {
+  const hi = flood(elev, width, height, seeds, level, 0, 0, undefined, {}, null, guard).mask;
   const out = new Uint8Array(width * height);
   for (let i = 0; i < out.length; i++) out[i] = hi[i * 2] ? 1 : 0;
   return out;

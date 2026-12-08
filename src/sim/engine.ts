@@ -3,7 +3,7 @@
 // snapshot this emits and calls its setters.
 
 import { TideChart } from './chart';
-import { findOceanSeeds, flood, markIntertidal, reachMask, MAX_SWASH_M, WATER, type FloodScratch } from './flood';
+import { erodeLand, MAP_OCEAN, findOceanSeeds, flood, guardBelow, INTERTIDAL, markIntertidal, SHORE_BUFFER_M, reachMask, MAX_SWASH_M, WATER, type FloodGuard, type FloodScratch } from './flood';
 import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
 import { surfFocus, type Focus } from './focus';
@@ -109,6 +109,8 @@ export type Snapshot = {
 export type EngineData = {
   info: RegionInfo;
   elev: Float32Array;
+  /** 1 where the water map calls a cell land (world.ts), changed in place with elev. */
+  land?: Uint8Array;
   tides: TideWindow;
   waves: WavesPayload | { error: string };
   imagery: HTMLImageElement | HTMLCanvasElement | null;
@@ -146,6 +148,18 @@ export class Engine {
   private waves: WavesPayload | null;
   private info: RegionInfo;
   private elev: Float32Array;
+  private land: Uint8Array | null;
+  /** land away from mapped water (flood.ts erodeLand), re-derived with the heights */
+  private landCore: Uint8Array | null = null;
+  /** Whether the open sea is in the window, by the water map (true without
+   *  one). Without it (the delta, a lake) no ocean swell, no runup. */
+  private openSea = true;
+  /** Per swell slot, 0..1: how much of it the way in from the open ocean lets through (exposure.ts); 1 without a source. */
+  private expo = [1, 1, 1];
+  private expoKey = '';
+  private expoId = 0;
+  private landVer = 0;
+  private exposureSrc: { exposure(points: Array<[number, number]>, froms: Array<number | null>): Promise<number[]> } | null = null;
   private seeds: Int32Array;
   private mask: Uint8Array;
   private reachMhhw: Uint8Array; // cells the sea reaches at mean higher high water
@@ -231,11 +245,13 @@ export class Engine {
     const { region, terrain } = info;
     this.info = info;
     this.elev = elev;
+    this.land = data.land ?? null;
+    this.cellM = Math.min(...info.terrain.cell_m);
+    this.refreshLand();
     this.tides = tides;
     this.waves = 'error' in data.waves ? null : data.waves;
     const { width, height } = terrain;
     const extent: [number, number] = [terrain.cell_m[0] * (width - 1), terrain.cell_m[1] * (height - 1)];
-    this.cellM = Math.min(...terrain.cell_m);
     this.shelter = this.waves?.shelter ?? region.shelter;
     const tz = region.time_zone;
     this.fmt = formats(tz);
@@ -270,7 +286,7 @@ export class Engine {
       scene.setGeo(region.bbox);
     }
 
-    this.seeds = findOceanSeeds(elev, width, height);
+    this.seeds = findOceanSeeds(elev, width, height, this.seaBelow, this.guard);
     this.mask = new Uint8Array(width * height * 2);
     // The high-tide reach is a full flood: the worker does it (below) when there is one.
     this.reachMhhw = new Uint8Array(width * height);
@@ -296,7 +312,7 @@ export class Engine {
     this.recomputeRunup();
     if (this.worker) this.quickMask(); // first paint: everything low is sea until the worker's flood (~0.1 s) lands
     else {
-      this.reachMhhw = reachMask(elev, width, height, this.seeds, region.datums.mhhw);
+      this.reachMhhw = reachMask(elev, width, height, this.seeds, region.datums.mhhw, this.guard);
       this.updateFlood(true, true);
     }
     this.updateSky();
@@ -313,8 +329,8 @@ export class Engine {
 
   /** A cheap stand-in for the first flood: every cell below the level is sea. */
   private quickMask() {
-    const m = this.mask, e = this.elev, L = this.level;
-    for (let i = 0; i < e.length; i++) { m[i * 2] = e[i] < L ? WATER : 0; m[i * 2 + 1] = 0; }
+    const m = this.mask, e = this.elev, L = this.level, g = this.guard;
+    for (let i = 0; i < e.length; i++) { m[i * 2] = e[i] < L && !(g && g.core[i] === 1 && e[i] < g.below) ? WATER : 0; m[i * 2 + 1] = 0; }
     this.scene.setMask(m);
   }
 
@@ -363,10 +379,11 @@ export class Engine {
   /** The elevation array changed in place: re-derive everything built on it. */
   terrainChanged() {
     const { width, height, cell_m } = this.info.terrain;
+    this.refreshLand();
     this.scene.elevChanged();
     // With a worker, it re-derives the wave grid from the heights it's sent
     // (postTerrain); same size, so this.waveGrid's dimensions stay right.
-    if (!this.worker) this.waveGrid = downsample(this.elev, width, height, cell_m, this.waveFactor);
+    if (!this.worker) this.waveGrid = downsample(this.elev, width, height, cell_m, this.waveFactor, this.land);
     // Ignore bakes in flight for the old terrain.
     this.bakeId++;
     this.bakePending = false;
@@ -378,13 +395,13 @@ export class Engine {
       this.postTerrain();
       this.updateFlood(true);
     } else {
-      this.seeds = findOceanSeeds(this.elev, width, height, this.seaBelow);
+      this.seeds = findOceanSeeds(this.elev, width, height, this.seaBelow, this.guard);
       this.updateFlood(true);
       // The high-tide reach (for the intertidal band) is a second full flood:
       // do it a frame later so one shift doesn't cost two floods at once.
       clearTimeout(this.reachTimer);
       this.reachTimer = window.setTimeout(() => {
-        this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.mhhw);
+        this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.mhhw, this.guard);
         this.updateFlood(true);
       }, 60);
     }
@@ -558,16 +575,84 @@ export class Engine {
     return -0.5 + this.sim.rise;
   }
 
+  /** Mapped land the sea can't enter (sunken land behind levees): see flood.ts. */
+  private get guard(): FloodGuard {
+    return this.land && this.landCore && { land: this.land, core: this.landCore, below: guardBelow(this.sim.rise, this.info.region.datums.mhhw) };
+  }
+  /** Where the ocean swell's ways in are looked up (exposure.ts SwellExposure), set by the viewer. */
+  setExposureSource(src: typeof this.exposureSrc) {
+    this.exposureSrc = src;
+    this.expoKey = '';
+    this.refreshExposure();
+  }
+
+  /** The four points on mapped sea nearest the middle of the window (where the camera is), lon/lat. */
+  private seaPoints(): Array<[number, number]> {
+    const map = this.land;
+    if (!map) return [];
+    const { width, height } = this.info.terrain;
+    const [w, s, e, n] = this.info.region.bbox;
+    const pts: Array<[number, number]> = [];
+    const L = 24, d: number[] = [];
+    for (let j = 0; j < L; j++) for (let i = 0; i < L; i++) {
+      const x = Math.floor(((i + 0.5) / L) * width), y = Math.floor(((j + 0.5) / L) * height);
+      if (map[y * width + x] !== MAP_OCEAN) continue;
+      pts.push([w + ((x + 0.5) / width) * (e - w), n - ((y + 0.5) / height) * (n - s)]);
+      d.push((i + 0.5 - L / 2) ** 2 + (j + 0.5 - L / 2) ** 2);
+    }
+    return pts.map((p, k) => [p, d[k]] as const).sort((a, b) => a[1] - b[1]).slice(0, 4).map(([p]) => p);
+  }
+
+  /** Look up the swell's ways in again when the window or the swell directions changed. */
+  private refreshExposure() {
+    const src = this.exposureSrc;
+    if (!src || !this.openSea) return;
+    const froms = this.slots.map((s) => (s ? Math.round(s.from / 5) * 5 : null));
+    const key = this.landVer + '|' + froms.join(',');
+    if (key === this.expoKey) return;
+    this.expoKey = key;
+    const id = ++this.expoId;
+    const points = this.seaPoints();
+    void src.exposure(points, froms).then((x) => {
+      if (id !== this.expoId || this.disposed) return;
+      const changed = x.some((v, i) => Math.abs(v - this.expo[i]) > 0.02);
+      this.expo = x;
+      if (changed) { this.updateSwells(); this.recomputeRunup(); this.emit(true); }
+    }).catch(() => {});
+  }
+
+  /** Swell slot i's share that reaches here: none inland, the open-ocean way in's share in a bay; what-if waves show anywhere. */
+  private reach(i: number) {
+    if (this.sim.waves) return 1;
+    return this.openSea ? this.expo[i] ?? 1 : 0;
+  }
+
+  private refreshLand() {
+    const { width, height } = this.info.terrain;
+    this.landVer++;
+    const map = this.land;
+    let land = 0, ocean = 0;
+    if (map) for (let i = 0; i < map.length; i++) { if (map[i] === 1) land++; else if (map[i] === MAP_OCEAN) ocean++; }
+    this.landCore = map && land ? erodeLand(map, width, height, Math.ceil(SHORE_BUFFER_M / this.cellM)) : null;
+    // Mapped, and less than 0.2% of it the sea: inland. (A sliver of bay at the edge isn't open sea either.)
+    const open = !map || land === 0 || ocean > map.length * 0.002;
+    if (open !== this.openSea) {
+      this.openSea = open;
+      if (this.scene) { this.updateSwells(); this.recomputeRunup(); this.emit(true); }
+    }
+    if (this.scene) this.refreshExposure();
+  }
+
   /** The sea level moved: new flood seeds and high-tide reach, then re-flood. */
   private riseChanged() {
     this.appliedRise = this.sim.rise;
     this.scene.mhhw = this.mhhw;
     this.scene.rise = this.sim.rise;
     const { width, height } = this.info.terrain;
-    if (this.worker && this.workerHasTerrain) this.worker.postMessage({ type: 'rise', seaBelow: this.seaBelow, mhhw: this.mhhw });
+    if (this.worker && this.workerHasTerrain) this.worker.postMessage({ type: 'rise', seaBelow: this.seaBelow, mhhw: this.mhhw, guardBelow: guardBelow(this.sim.rise, this.info.region.datums.mhhw) });
     else {
-      this.seeds = findOceanSeeds(this.elev, width, height, this.seaBelow);
-      this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.mhhw);
+      this.seeds = findOceanSeeds(this.elev, width, height, this.seaBelow, this.guard);
+      this.reachMhhw = reachMask(this.elev, width, height, this.seeds, this.mhhw, this.guard);
     }
     this.focusKey = '';
   }
@@ -605,10 +690,11 @@ export class Engine {
     // take a mild loss for directional spread; a stronger region "shelter"
     // (a stand-in from before refraction) would count the same shadow twice.
     const h3d = Math.max(this.shelter, 0.85);
-    this.scene.swells = slots.map((s) => (s && s.h > 0.01 ? { h: s.h * h3d, period: s.period, dir: travelVector(s.from) } : null));
+    this.scene.swells = slots.map((s, i) => { const h = s ? s.h * h3d * this.reach(i) : 0; return s && h > 0.01 ? { h, period: s.period, dir: travelVector(s.from) } : null; });
     const wind = slots[2];
     this.scene.chop = wind ? Math.min(0.35, wind.h * 0.25) : 0.05;
     this.requestBake();
+    this.refreshExposure();
   }
 
   private bakeKey() {
@@ -817,8 +903,8 @@ export class Engine {
   }
 
   private recomputeRunup() {
-    const live = this.slots.filter((s): s is Swell => !!s);
-    this.runup = stockdon(combinedHs(live) * this.shelter, peakPeriod(live), this.slope).r2;
+    const live = this.slots.map((s, i) => s && { ...s, h: s.h * this.reach(i) }).filter((s): s is Swell => !!s && s.h > 0.01);
+    this.runup = live.length ? stockdon(combinedHs(live) * this.shelter, peakPeriod(live), this.slope).r2 : 0;
   }
 
   /** Give the worker a copy of the heights (it floods and bakes light from it). */
@@ -826,8 +912,9 @@ export class Engine {
     if (!this.worker) return;
     const { width, height } = this.info.terrain;
     const elev = this.elev.slice();
+    const g = this.guard;
     this.terrainVer++;
-    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, [elev.buffer]);
+    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, map: this.land?.slice() ?? null, land: g?.land.slice() ?? null, core: g?.core.slice() ?? null, guardBelow: g?.below ?? 0, width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, [elev.buffer]);
     this.workerHasTerrain = true;
   }
 
@@ -845,7 +932,7 @@ export class Engine {
     }
     if (!force && (!moved || now - this.lastFlood < 45)) return;
     const { width, height } = this.info.terrain;
-    flood(this.elev, width, height, this.seeds, this.level, runup, Math.ceil(MAX_SWASH_M / this.cellM), this.mask, this.scratch);
+    flood(this.elev, width, height, this.seeds, this.level, runup, Math.ceil(MAX_SWASH_M / this.cellM), this.mask, this.scratch, null, this.guard);
     // R: 255 sea now, INTERTIDAL dry now but reached by the sea at MHHW, 0 otherwise.
     const m = this.mask;
     markIntertidal(m, this.reachMhhw);
@@ -893,7 +980,7 @@ export class Engine {
     let state: string;
     if (water) state = `Under ${ft(this.level - e)} of water`;
     else if (swash) state = 'In the wave runup zone';
-    else if (e < this.level) state = 'Below sea level but cut off from the sea';
+    else if (e < this.level) state = 'Below the water but cut off from the sea (levees or high ground)';
     else state = `Dry, ${ft(e - this.level)} above the water`;
     const day = this.tides.curve.filter((p) => p.t >= this.t && p.t <= this.t + 24 * 3600);
     // Raised sea: the tide runs on top of it, so it's the ground that's lower.
@@ -902,7 +989,9 @@ export class Engine {
     const reach = wetSpans(day, er, this.runup);
     const fmtSpan = ([a, b]: [number, number]) => `${dayHm.format(new Date(a * 1000))}–${hm.format(new Date(b * 1000))}`;
     let text: string;
-    if (er < -0.5) text = 'Always under water.';
+    const cutOff = !water && !swash && this.mask[cell * 2] !== INTERTIDAL && (e < this.level || er < -0.5);
+    if (cutOff) text = 'Stays dry: the sea can\'t reach it.';
+    else if (er < -0.5) text = 'Always under water.';
     else if (spans.length) text = `Next 24 h, tide covers it: ${spans.slice(0, 2).map(fmtSpan).join(', ')}.`;
     else if (reach.length && this.runup > 0) text = `Tide stays below it, but waves reach it: ${reach.slice(0, 2).map(fmtSpan).join(', ')}.`;
     else text = 'Stays dry for the next 24 h at these waves.';
@@ -967,6 +1056,8 @@ export class Engine {
     if (rise > 0) status = { tone: 'high', text: `Sea level raised ${ft(rise)} (${rise.toFixed(1)} m): the coast floods where the sea can reach.` };
     else if (!coastal) status = { tone: '', text: '' };
     else if (this.level < 0) status = { tone: 'low', text: 'Minus tide: reefs and tidepools below the low-water line are exposed.' };
+    else if (!this.openSea && !this.sim.waves) status = { tone: '', text: `Inland water: ocean swell doesn't reach here. ${trend?.rising ? 'Tide coming in.' : 'Tide going out.'}` };
+    else if (!this.sim.waves && this.slots.some(Boolean) && this.scene.swells.every((s) => !s)) status = { tone: '', text: `Sheltered: land blocks the ocean swell's way in. ${trend?.rising ? 'Tide coming in.' : 'Tide going out.'}` };
     else if (this.level + this.runup > mhhw + 0.6) status = { tone: 'high', text: 'Waves are running well above the usual high-tide line. Watch the cliff bases.' };
     else if (this.level > mhhw) status = { tone: 'high', text: 'Above the average higher high tide.' };
     else status = { tone: '', text: trend?.rising ? 'Tide coming in.' : 'Tide going out.' };
