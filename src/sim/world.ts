@@ -7,6 +7,10 @@
 import { shiftGrid } from './shift';
 import { terrariumGrid } from './terrarium';
 import { budget } from './budget';
+import { landGrid, type WaterMask } from './terrain/waterMask';
+
+/** Zoom of the water map tiles the window's land grid comes from (~15 m per mask pixel). */
+const LAND_Z = 13;
 
 export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
 /** Window tiles in flight. These take seconds each on a cold server; over plain
@@ -29,7 +33,7 @@ export interface HeightSource {
   want(boxes: Array<[number, number, number, number]>): void;
   /** NAVD88 heights at cell centres of a cols × rows grid, row 0 north; NaN
    *  where nothing is in yet. complete: at full detail everywhere. */
-  sample(box: [number, number, number, number], cols: number, rows: number): { e: Float32Array; complete: boolean };
+  sample(box: [number, number, number, number], cols: number, rows: number): { e: Float32Array; land?: Uint8Array; complete: boolean };
 }
 
 export type WorldOpts = { band: number; dLon: number; dLat: number; ci: number; cj: number; navd88: number; res: 1 | 2; imgW: number; latRef: number };
@@ -44,6 +48,10 @@ export class World {
   readonly iw: number;
   readonly ih: number;
   readonly elev: Float32Array;
+  /** The water map's verdict per cell (MAP_* in flood.ts: 1 land, 2 the sea,
+   *  3 a river, lake or slough; 0 not known). Land keeps sunken ground behind
+   *  levees from flooding (flood.ts FloodGuard); inland water keeps the swell out. */
+  readonly land: Uint8Array;
   readonly canvas: HTMLCanvasElement;
   /** Tile size in metres (x east, z south). */
   readonly tileM: [number, number];
@@ -59,7 +67,11 @@ export class World {
   private failed = new Set<string>();
   private src: HeightSource | null = null;
   /** With a height source: each tile's samples (window resolution), and the source version they're from. */
-  private sampled = new Map<Key, { e: Float32Array; complete: boolean }>();
+  private sampled = new Map<Key, { e: Float32Array; land?: Uint8Array; complete: boolean }>();
+  /** Without a height source: each window tile's land grid from the water map (null: none to be had). */
+  private landTiles = new Map<Key, Uint8Array | null>();
+  /** Water map tiles (waterMask.ts), set by the viewer; without it there's no land grid. */
+  landFrom: ((z: number, x: number, y: number) => Promise<WaterMask | null>) | null = null;
   /** With a height source: when each window tile was first wanted (ms). */
   private wantedSince = new Map<Key, number>();
   private queue: string[] = [];
@@ -75,6 +87,7 @@ export class World {
     this.W = this.tw * 3;
     this.H = this.th * 3;
     this.elev = new Float32Array(this.W * this.H).fill(-30);
+    this.land = new Uint8Array(this.W * this.H);
     const M = 111_132;
     this.tileM = [opts.dLon * M * Math.cos((opts.latRef * Math.PI) / 180), opts.dLat * M];
     this.iw = opts.imgW;
@@ -235,12 +248,30 @@ export class World {
    *  each ring the way the camera looks and moves first. */
   schedule() {
     if (this.src) { this.sampleWindow(); return; }
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) void this.loadLand(this.ci + di, this.cj + dj);
     const want: Array<[number, number, number]> = [];
     for (let dj = -2; dj <= 2; dj++)
       for (let di = -2; di <= 2; di++) want.push([this.ci + di, this.cj + dj, Math.max(Math.abs(di), Math.abs(dj)) * 10 + Math.abs(di) + Math.abs(dj) - (di || dj ? 6 * (this.bias?.(di, dj) ?? 0) : 0)]);
     want.sort((a, b) => a[2] - b[2]);
     this.queue = want.flatMap(([i, j]) => ['t' + key(i, j), 'i' + key(i, j)]);
     this.pump();
+  }
+
+  /** The water map's land grid for a window tile; re-floods when it lands. */
+  private async loadLand(i: number, j: number) {
+    const k = key(i, j);
+    if (!this.landFrom || this.landTiles.has(k)) return;
+    this.landTiles.set(k, null);
+    const g = await landGrid(this.box(i, j), this.tw, this.th, LAND_Z, this.landFrom).catch(() => null);
+    if (this.disposed) return;
+    if (!g) return; // none to be had: heights alone decide here
+    this.landTiles.set(k, g);
+    this.trim(this.landTiles);
+    if (Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1 && !this.src) {
+      const [col, row] = this.slot(i, j);
+      for (let y = 0; y < this.th; y++) this.land.set(g.subarray(y * this.tw, y * this.tw + this.tw), (row * this.th + y) * this.W + col * this.tw);
+      this.onChange({ elev: true, image: false });
+    }
   }
 
   private box(i: number, j: number): [number, number, number, number] {
@@ -293,6 +324,7 @@ export class World {
     this.ci += di;
     this.cj += dj;
     shiftGrid(this.elev, this.W, this.H, 1, di * this.tw, -dj * this.th, -30);
+    shiftGrid(this.land, this.W, this.H, 1, di * this.tw, -dj * this.th, 0);
     this.ctx.drawImage(this.canvas, -di * this.iw, dj * this.ih);
     for (let y = -1; y <= 1; y++)
       for (let x = -1; x <= 1; x++) {
@@ -335,6 +367,11 @@ export class World {
       const { tw, th, W } = this;
       const r = this.opts.res;
       const smp = this.src ? this.sampled.get(k) : undefined;
+      const lt = this.src ? smp?.land : this.landTiles.get(k);
+      for (let y = 0; y < th; y++) {
+        const o = (row * th + y) * W + col * tw;
+        if (lt) this.land.set(lt.subarray(y * tw, y * tw + tw), o); else this.land.fill(0, o, o + tw);
+      }
       if (smp) {
         this.placeCoarse(i, j, col, row); // under cells nothing has reached yet
         for (let y = 0; y < th; y++) {

@@ -6,6 +6,7 @@
 
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
+import { LEVEE_HOLD_M, MAP_INLAND, MAP_LAND, MAP_OCEAN } from '../flood';
 
 export const MASK_PX = 256;
 /** Zooms masks are fetched at; tiles in between reuse the one above. OpenMapTiles stops at z14. */
@@ -70,11 +71,46 @@ export function maskAt(m: Uint8Array, u: number, v: number) {
 }
 
 /** Whether ground at height e (m, in the scene's datum) is drawn as the sea.
- *  ocean: the mask's ocean value at the point, or -1 with no mask. */
-export function isSea(e: number, ocean: number, sea: number, rise: number) {
+ *  ocean, lake: the mask's values at the point, or -1 with no mask. */
+export function isSea(e: number, ocean: number, lake: number, sea: number, rise: number) {
   if (ocean < 0) return e <= sea + rise; // no mask: by height alone
   if (ocean > 0.5) return e <= OCEAN_SHORE_M + rise; // DEM shorelines are soft: low ground in the ocean polygon is sea
-  return e <= sea + rise && e > LAND_FLOOR_M; // land floods only near sea level (the what-if); below it, it's dry (Death Valley)
+  if (lake > 0.5) return e <= sea + rise; // sloughs, rivers and lagoons near sea level are open to it
+  // Mapped land is dry at today's sea, however low (the delta's islands, the
+  // South Bay behind its levees). A raised sea covers the band above today's
+  // sea line; sunken land only once the levees are overtopped, and never the
+  // deep basins (Death Valley).
+  return e <= sea + rise && e > (rise > LEVEE_HOLD_M ? LAND_FLOOR_M : sea);
 }
+/** MAP_* code for mask values (0..1) at a point. */
+export const mapCode = (ocean: number, lake: number) => (ocean >= 0.5 ? MAP_OCEAN : lake >= 0.5 ? MAP_INLAND : MAP_LAND);
 export const OCEAN_SHORE_M = 8;
-export const LAND_FLOOR_M = -1;
+export const LAND_FLOOR_M = -10;
+
+/** The water map's verdict (MAP_* in flood.ts: land, ocean, inland water; 0
+ *  where no mask) on a cols × rows grid of cell centres over a lon/lat box
+ *  (w s e n), row 0 north, from the zoom-z masks that get() returns. Null when
+ *  no mask could be had. */
+export async function landGrid(box: [number, number, number, number], cols: number, rows: number, z: number, get: (z: number, x: number, y: number) => Promise<WaterMask | null>): Promise<Uint8Array | null> {
+  const [w, s, e, n] = box, Z = 2 ** z;
+  const fxOf = (lon: number) => ((lon + 180) / 360) * Z;
+  const fyOf = (lat: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Z; };
+  const x0 = Math.floor(fxOf(w)), x1 = Math.floor(fxOf(e)), y0 = Math.floor(fyOf(n)), y1 = Math.floor(fyOf(s));
+  const masks = new Map<string, WaterMask | null>();
+  await Promise.all(Array.from({ length: (x1 - x0 + 1) * (y1 - y0 + 1) }, (_, k) => {
+    const x = x0 + (k % (x1 - x0 + 1)), y = y0 + Math.floor(k / (x1 - x0 + 1));
+    return get(z, x, y).catch(() => null).then((m) => { masks.set(x + ',' + y, m); m?.image.close(); });
+  }));
+  if (![...masks.values()].some(Boolean)) return null;
+  const out = new Uint8Array(cols * rows);
+  const fx = new Float64Array(cols);
+  for (let c = 0; c < cols; c++) fx[c] = fxOf(w + ((c + 0.5) / cols) * (e - w));
+  for (let r = 0; r < rows; r++) {
+    const fy = fyOf(n - ((r + 0.5) / rows) * (n - s)), ty = Math.floor(fy);
+    for (let c = 0; c < cols; c++) {
+      const tx = Math.floor(fx[c]), m = masks.get(tx + ',' + ty);
+      if (m) out[r * cols + c] = mapCode(maskAt(m.ocean, fx[c] - tx, fy - ty), maskAt(m.lake, fx[c] - tx, fy - ty));
+    }
+  }
+  return out;
+}

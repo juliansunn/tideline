@@ -6,6 +6,8 @@
 // directions to get the refraction coefficient Kr (focusing over reefs and
 // points, shadow behind them). The shader does shoaling and breaking live.
 
+import { MAP_INLAND } from './flood';
+
 export const G = 9.81;
 export const GAMMA = 0.78; // depth-limited breaking: H > 0.78 d
 
@@ -48,8 +50,12 @@ export function travelVector(fromDeg: number): [number, number] {
 
 export type WaveGrid = { elev: Float32Array; width: number; height: number; cell: [number, number] };
 
-/** Average-pool the terrain to a coarser grid for baking. */
-export function downsample(elev: Float32Array, width: number, height: number, cell: [number, number], factor: number): WaveGrid {
+/** Height the bake gives rivers, lakes and sloughs (map: MAP_INLAND): the swell can't travel up them. */
+export const INLAND_BANK_M = 50;
+
+/** Average-pool the terrain to a coarser grid for baking; cells that are
+ *  mostly inland water by the water map (map, world.ts codes) are walled off. */
+export function downsample(elev: Float32Array, width: number, height: number, cell: [number, number], factor: number, map?: Uint8Array | null): WaveGrid {
   const w = Math.ceil(width / factor);
   const h = Math.ceil(height / factor);
   const out = new Float32Array(w * h);
@@ -57,6 +63,7 @@ export function downsample(elev: Float32Array, width: number, height: number, ce
     for (let x = 0; x < w; x++) {
       let s = 0;
       let n = 0;
+      let inland = 0;
       for (let j = 0; j < factor; j++)
         for (let i = 0; i < factor; i++) {
           const sx = x * factor + i;
@@ -64,9 +71,10 @@ export function downsample(elev: Float32Array, width: number, height: number, ce
           if (sx < width && sy < height) {
             s += elev[sy * width + sx];
             n++;
+            if (map && map[sy * width + sx] === MAP_INLAND) inland++;
           }
         }
-      out[y * w + x] = s / n;
+      out[y * w + x] = inland * 2 > n ? INLAND_BANK_M : s / n;
     }
   // Keep the same world extent: the coarse grid spans (w - 1) cells.
   const ex = cell[0] * (width - 1);

@@ -28,7 +28,8 @@ import { gridMeshHeight } from '../meshHeight';
 import { stats } from '../stats';
 import type { FarField } from '../farField';
 import { tilesUrl } from '../labels';
-import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, maskAt, type WaterMask } from './waterMask';
+import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, mapCode, maskAt, type WaterMask } from './waterMask';
+import { LEVEE_HOLD_M } from '../flood';
 import { Workers } from './workers';
 import { ROAD_MIN_Z, roadsWanted } from '../roads';
 import {
@@ -100,12 +101,14 @@ uniform sampler2D uWaterT;
 uniform vec3 uWaterR;
 uniform float uHasWater;
 vec2 waterAt(vec2 uv) { return uHasWater > 0.5 ? texture(uWaterT, uWaterR.xy + uv * uWaterR.z).rg : vec2(-1.0); }
-bool isSea(float e, float ocean) {
-  if (ocean < 0.0) return e <= SEA + uRise;
-  if (ocean > 0.5) return e <= ${OCEAN_SHORE_M.toFixed(1)} + uRise;
-  return e <= SEA + uRise && e > ${LAND_FLOOR_M.toFixed(1)};
+// As isSea in waterMask.ts. w: ocean, lake.
+bool isSea(float e, vec2 w) {
+  if (w.r < 0.0) return e <= SEA + uRise;
+  if (w.r > 0.5) return e <= ${OCEAN_SHORE_M.toFixed(1)} + uRise;
+  if (w.g > 0.5) return e <= SEA + uRise;
+  return e <= SEA + uRise && e > (uRise > ${LEVEE_HOLD_M.toFixed(1)} ? ${LAND_FLOOR_M.toFixed(1)} : SEA);
 }
-float seaClamp(float e, float ocean) { return isSea(e, ocean) ? uLevel : e; }
+float seaClamp(float e, vec2 w) { return isSea(e, w) ? uLevel : e; }
 `;
 
 const tileVS = (height: boolean) => /* glsl */ `${COMMON}${GDRAW_GLSL}
@@ -144,7 +147,7 @@ out float vH;
 ${SAMPLE}
 float parE(vec2 uv) { return texE(uParT, uParR.xy + uv * uParR.z); }
 float fromV(vec2 a) {
-  float o = uHasFromW > 0.5 ? texture(uFromWT, uFromWR.xy + a * uFromWR.z).r : -1.0;
+  vec2 o = uHasFromW > 0.5 ? texture(uFromWT, uFromWR.xy + a * uFromWR.z).rg : vec2(-1.0);
   return seaClamp(texE(uFromT, uFromR.xy + a * uFromR.z), o);
 }
 // The ancestor's mesh at a point (cells split along b–c, as gridMeshHeight).
@@ -156,9 +159,9 @@ float fromMesh(vec2 uv) {
   float hd = fromV((c + 1.0) / uN);
   return hd + (1.0 - f.x) * (hc - hd) + (1.0 - f.y) * (hb - hd);
 }
-float pOcean(vec2 uv) { return uHasPWater > 0.5 ? texture(uPWaterT, uPWaterR.xy + uv * uPWaterR.z).r : -1.0; }
+vec2 pOcean(vec2 uv) { return uHasPWater > 0.5 ? texture(uPWaterT, uPWaterR.xy + uv * uPWaterR.z).rg : vec2(-1.0); }
 void main() {
-  float own = seaClamp(ownE(aUV), waterAt(aUV).r);
+  float own = seaClamp(ownE(aUV), waterAt(aUV));
   float y = own;
   vec2 xz = aPos;
   if (uHasPar > 0.5) {
@@ -209,7 +212,7 @@ void main() {
   float e = texE(uElevT, euv);
   vec2 w = waterAt(vUV);
   vec3 col;
-  if (isSea(e, w.r) || w.g > 0.5) {
+  if (isSea(e, w) || w.g > 0.5) {
     // Open sea away from the coast simulation, or a lake at its own height:
     // sky reflection, glint, slow ripples.
     vec2 q = vPos.xz * 0.004 + uTime * vec2(0.01, 0.006);
@@ -550,10 +553,12 @@ export class QuadTerrain {
    */
   sampleHeights([w, s, e, n]: [number, number, number, number], cols: number, rows: number) {
     const out = new Float32Array(cols * rows);
+    // The water map's verdict per cell (MAP_* in flood.ts; 0: no map).
+    const land = new Uint8Array(cols * rows);
     const fx = new Float64Array(cols);
     for (let c = 0; c < cols; c++) fx[c] = xOfLon(w + ((c + 0.5) / cols) * (e - w), SIM_Z);
     let complete = true;
-    let ck = '', src: Tile | null = null;
+    let ck = '', src: Tile | null = null, wsrc: Tile | null = null;
     for (let r = 0; r < rows; r++) {
       const fy = yOfLat(n - ((r + 0.5) / rows) * (n - s), SIM_Z);
       const ty = Math.floor(fy);
@@ -568,13 +573,18 @@ export class QuadTerrain {
             if (a?.state === 'ready' && a.elev) src = a;
           }
           if (!src || src.z < SIM_Z) complete = false;
+          wsrc = src && this.waterOf(src);
         }
         if (!src) { out[r * cols + c] = NaN; continue; }
         const m = 2 ** (SIM_Z - src.z);
         out[r * cols + c] = bilinear(src.elev!, fx[c] / m - src.x, fy / m - src.y);
+        if (wsrc?.water) {
+          const mw = 2 ** (SIM_Z - wsrc.z), u = fx[c] / mw - wsrc.x, v = fy / mw - wsrc.y;
+          land[r * cols + c] = mapCode(maskAt(wsrc.water.ocean, u, v), maskAt(wsrc.water.lake, u, v));
+        }
       }
     }
-    return { e: out, complete };
+    return { e: out, land, complete };
   }
 
   /** Changes whenever what's drawn changes (for the ground map). */
@@ -869,8 +879,9 @@ export class QuadTerrain {
     const waterFor = (tile: Tile | undefined): Water => { const w = tile && this.waterOf(tile); return w ? { src: w, r: rectIn(t, w) } : null; };
     const own = (src: Tile, rr: THREE.Vector3, wt: Water, u: number, v: number) => {
       const h = bilinear(src.elev!, rr.x + u * rr.z, rr.y + v * rr.z) + this.datum;
-      const ocean = wt ? maskAt(wt.src.water!.ocean, wt.r.x + u * wt.r.z, wt.r.y + v * wt.r.z) : -1;
-      return isSea(h, ocean, SEA, this.rise) ? this.level : h;
+      const mu = wt ? wt.r.x + u * wt.r.z : 0, mv = wt ? wt.r.y + v * wt.r.z : 0;
+      const ocean = wt ? maskAt(wt.src.water!.ocean, mu, mv) : -1, lake = wt ? maskAt(wt.src.water!.lake, mu, mv) : -1;
+      return isSea(h, ocean, lake, SEA, this.rise) ? this.level : h;
     };
     const p = this.parentOf(t), pe = p && this.elevOf(p), pr = pe ? rectIn(t, pe) : null;
     const wOwn = waterFor(t), wPar = waterFor(p);

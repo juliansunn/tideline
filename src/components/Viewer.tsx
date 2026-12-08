@@ -19,6 +19,8 @@ import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
 import { stats } from '@/sim/stats';
 import { loads } from '@/sim/loadQueue';
+import { Workers } from '@/sim/terrain/workers';
+import { SwellExposure } from '@/sim/exposure';
 import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 import { approxMhhw } from '@/data/coops';
@@ -212,6 +214,12 @@ function attachWorld(engine: Engine, world: World, on: {
   const layers: Session['layers'] = { labels, clouds, detail };
   const plane = new Aircraft(scene);
   const offs: Array<() => void> = [];
+  // The water map for the window's land grid (keeps sunken land behind levees dry; see flood.ts).
+  const waterWorkers = new Workers(2), vectorTiles = tilesUrl();
+  world.landFrom = (z, x, y) => loads.add(`win:w:${z}/${x}/${y}`, 'tiles.openfreemap.org', () => 320, async () => (await waterWorkers.run({ kind: 'water', url: await vectorTiles, z, x, y })).water ?? null);
+  // The same map, coarse, for whether the ocean swell has a way in (exposure.ts).
+  engine.setExposureSource(new SwellExposure(world.landFrom));
+  offs.push(() => { world.landFrom = null; engine.setExposureSource(null); waterWorkers.dispose(); });
   offs.push(engine.addFrameHook((dt) => plane.update(dt)));
   for (const k of Object.keys(layerOn) as LayerKey[]) layers[k].enabled = layerOn[k];
   scene.onRender = () => {
@@ -533,7 +541,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       await new Promise((r) => setTimeout(r, 0));
       if (cancelled || !sceneRef.current || !chartRef.current) return;
       const engine = new Engine(sceneRef.current, chartRef.current, {
-        info: data.info, elev: data.world.elev, tides: data.tides, waves: { error: 'pending' },
+        info: data.info, elev: data.world.elev, land: data.world.land, tides: data.tides, waves: { error: 'pending' },
         imagery: data.world.canvas, explore: { waveFactor: data.waveFactor },
       }, onSnap);
       engine.scene.datum = data.info.region.datums.navd88; // the quadtree's heights are NAVD88

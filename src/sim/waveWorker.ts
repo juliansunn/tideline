@@ -3,16 +3,16 @@
 //   in  {type:'grid', grid}                         on load and terrain change
 //   in  {type:'bake', id, level, swells}            swells: (null | {period, from})[]
 //   out {kind:'waves', id, fields: (Float32Array | null)[], gpu, ms}   gpu: baked with WebGPU
-//   in  {type:'terrain', ver, elev, width, height, mhhw, cell, waveFactor}   keeps a copy of the heights;
+//   in  {type:'terrain', ver, elev, map, land, core, guardBelow, width, height, mhhw, cell, waveFactor}   keeps a copy of the heights;
 //                                                   after the first, also re-derives the wave grid
-//   in  {type:'rise', seaBelow, mhhw}                re-derives seeds and the high-tide reach (sea level what-if)
+//   in  {type:'rise', seaBelow, mhhw, guardBelow}    re-derives seeds and the high-tide reach (sea level what-if)
 //   in  {type:'flood', id, ver, level, runup, maxSwash}
 //   out {kind:'flood', id, ver, level, runup, mask}
 //   in  {type:'focus', id, level, swells: ({h, period} | null)[]}   uses the last baked fields
 //   out {kind:'focus', id, focus | null}      also sets the local runup used by later floods
 //   in  {type:'light', id, width, height, cell, exag, sun, elev?}   elev defaults to the kept copy
 //   out {kind:'light', id, map}
-import { findOceanSeeds, flood, markIntertidal, reachMask, type FloodScratch, type RunupField } from './flood';
+import { findOceanSeeds, flood, markIntertidal, reachMask, type FloodGuard, type FloodScratch, type RunupField } from './flood';
 import { runupField, surfFocus, type FocusSwell } from './focus';
 import { bakeLight } from './lighting';
 import { bakeWaveField, downsample, type WaveGrid } from './waves';
@@ -60,7 +60,7 @@ async function bake(id: number, level: number, swells: SwellIn[], g: WaveGrid) {
 }
 
 let grid: WaveGrid | null = null;
-let terrain: { ver: number; elev: Float32Array; width: number; height: number; seeds: Int32Array; reach: Uint8Array } | null = null;
+let terrain: { ver: number; elev: Float32Array; width: number; height: number; seeds: Int32Array; reach: Uint8Array; guard: FloodGuard } | null = null;
 const scratch: FloodScratch = {};
 const ctx = self as unknown as { onmessage: (e: MessageEvent) => void; postMessage: (m: unknown, t: Transferable[]) => void };
 ctx.onmessage = (e: MessageEvent) => {
@@ -85,20 +85,22 @@ ctx.onmessage = (e: MessageEvent) => {
     const { elev, width, height, cell, waveFactor } = msg as { elev: Float32Array; width: number; height: number; cell: [number, number]; waveFactor: number };
     // Changed heights: a new wave grid from them (in place of a 'grid' message).
     if (terrain) {
-      grid = downsample(elev, width, height, cell, waveFactor);
+      grid = downsample(elev, width, height, cell, waveFactor, msg.map as Uint8Array | null);
       lastFields = [null, null, null];
       fieldsGrid = null;
       runup = null;
     }
-    const seeds = findOceanSeeds(elev, width, height, msg.seaBelow);
-    terrain = { ver: msg.ver, elev, width, height, seeds, reach: reachMask(elev, width, height, seeds, msg.mhhw) };
+    const guard: FloodGuard = msg.land && msg.core ? { land: msg.land, core: msg.core, below: msg.guardBelow } : null;
+    const seeds = findOceanSeeds(elev, width, height, msg.seaBelow, guard);
+    terrain = { ver: msg.ver, elev, width, height, seeds, guard, reach: reachMask(elev, width, height, seeds, msg.mhhw, guard) };
   } else if (msg.type === 'rise' && terrain) {
     const { elev, width, height } = terrain;
-    terrain.seeds = findOceanSeeds(elev, width, height, msg.seaBelow);
-    terrain.reach = reachMask(elev, width, height, terrain.seeds, msg.mhhw);
+    if (terrain.guard) terrain.guard.below = msg.guardBelow;
+    terrain.seeds = findOceanSeeds(elev, width, height, msg.seaBelow, terrain.guard);
+    terrain.reach = reachMask(elev, width, height, terrain.seeds, msg.mhhw, terrain.guard);
   } else if (msg.type === 'flood' && terrain) {
-    const { elev, width, height, seeds, reach, ver } = terrain;
-    const mask = flood(elev, width, height, seeds, msg.level, msg.runup, msg.maxSwash, undefined, scratch, runup).mask;
+    const { elev, width, height, seeds, reach, ver, guard } = terrain;
+    const mask = flood(elev, width, height, seeds, msg.level, msg.runup, msg.maxSwash, undefined, scratch, runup, guard).mask;
     markIntertidal(mask, reach);
     ctx.postMessage({ kind: 'flood', id: msg.id, ver, level: msg.level, runup: msg.runup, mask }, [mask.buffer as ArrayBuffer]);
   } else if (msg.type === 'light') {
