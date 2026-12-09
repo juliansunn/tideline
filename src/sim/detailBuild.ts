@@ -195,13 +195,15 @@ export type Buildings = { position: Float32Array; normal: Float32Array; color: F
 export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32Array; aRank: Float32Array };
 /** Streetlights: x, ground, z, code per lamp (code: pool radius in m, negative for sodium orange). */
 /** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; roofAtlas: Atlas | null };
+/** roads: drivable roads for the traffic layer (roadsOf), packed. */
+export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
   ...(o.buildings ? Object.values(o.buildings) : []),
   ...o.trees.flatMap((t) => (t ? Object.values(t) : [])),
   ...(o.lamps ? [o.lamps] : []),
+  ...(o.roads ? [o.roads] : []),
   ...(o.roofAtlas ? [o.roofAtlas.data] : []),
 ].map((a) => a.buffer);
 
@@ -442,6 +444,58 @@ export function lampsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
   return out.length ? new Float32Array(out) : null;
 }
 
+/** Road classes the traffic layer drives on (index = code in roadsOf's output). */
+export const ROAD_CLASSES = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'ramp'] as const;
+
+/** Drivable roads in the tile for the traffic layer (cars.ts), as runs of
+ *  points inside the tile: [n, class code, oneway (1, 0, -1), width (m),
+ *  bridge (0/1), seed (0..1), then n × (x, ground or NaN, z)] after another.
+ *  No tunnels, service roads, tracks or unpaved lanes. */
+export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground']): Float32Array | null {
+  const tl = vt?.layers.transportation;
+  if (!tl) return null;
+  const ext = tl.extent, tw = mx(ext, ext), th = mz(ext, ext);
+  const inside = (x: number, z: number) => x >= 0 && z >= 0 && x < tw && z < th;
+  const out: number[] = [];
+  for (let i = 0; i < tl.length && out.length < 600_000; i++) {
+    const f = tl.feature(i);
+    if (f.type !== 2) continue;
+    const p = f.properties as Record<string, unknown>;
+    if (p.brunnel === 'tunnel') continue;
+    const ramp = Number(p.ramp ?? 0) === 1;
+    let code = (ROAD_CLASSES as readonly string[]).indexOf(String(p.class));
+    if (code < 0 || code === 6) continue;
+    if (ramp && code <= 2) code = 6;
+    const st = roadStyle(p);
+    if (!st || (code === 5 && st.rgb[0] > 120)) continue; // unpaved
+    const oneway = ramp ? (st.oneway || 1) : st.oneway;
+    const bridge = p.brunnel === 'bridge' ? 1 : 0;
+    const seed = hash(i * 7.31 + tl.length * 0.17);
+    for (const line of f.loadGeometry() as Pt[][]) {
+      const M = line.map((q) => ({ x: mx(q.x, ext), y: mz(q.y, ext) }));
+      // Runs of segments whose middles are in this tile (the buffer is the neighbour's).
+      let run: Pt[] = [];
+      const flush = () => {
+        if (run.length >= 2) {
+          out.push(run.length, code, oneway, st.w, bridge, seed);
+          for (const q of run) {
+            const g = ground((q.x / tw) * ext, (q.y / th) * ext, ext);
+            out.push(q.x, g ?? NaN, q.y);
+          }
+        }
+        run = [];
+      };
+      for (let j = 0; j < M.length - 1; j++) {
+        const a = M[j], b = M[j + 1];
+        if (inside((a.x + b.x) / 2, (a.y + b.y) / 2)) { if (!run.length) run.push(a); run.push(b); }
+        else flush();
+      }
+      flush();
+    }
+  }
+  return out.length ? new Float32Array(out) : null;
+}
+
 /** A box's top and sides (triangles as x, y, z lists): centred at (cx, cz), axes (ux, uz) and its normal, half sizes hw × hd. */
 function box(cx: number, cz: number, ux: number, uz: number, hw: number, hd: number, y0: number, y1: number) {
   const vx = -uz, vz = ux;
@@ -489,7 +543,7 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
 
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
-  const out: BuildOutput = { buildings: null, trees: [], lamps: null, roofAtlas: null };
+  const out: BuildOutput = { buildings: null, trees: [], lamps: null, roofAtlas: null, roads: null };
   const vt = inp.osm ? new VectorTile(new PbfReader(new Uint8Array(inp.osm))) : null;
   const ov = inp.overture ? new VectorTile(new PbfReader(new Uint8Array(inp.overture))) : null;
   const lon0 = lonOf(x), lat0 = latOf(y), lon1 = lonOf(x + 1), lat1 = latOf(y + 1);
@@ -648,6 +702,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
     atlas.add(Math.max(0, u0), Math.max(0, v0), Math.min(1, u1), Math.min(1, v1), pv0, pos.length / 3, aImg);
   }
   out.lamps = lampsOf(vt, mx, mz, ground);
+  out.roads = roadsOf(vt, mx, mz, ground);
   if (pos.length) {
     const position = new Float32Array(pos);
     const roofUv = new Float32Array((pos.length / 3) * 2).fill(-1);

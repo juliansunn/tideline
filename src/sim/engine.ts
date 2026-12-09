@@ -437,6 +437,10 @@ export class Engine {
 
   // --- controls ---
   /** Move to a moment (pauses the clock there), as dragging the tide chart does. */
+  /** The place's time zone (IANA). */
+  get timeZone() {
+    return this.info.region.time_zone;
+  }
   setTime(t: number) {
     this.t = Math.min(this.tides.end, Math.max(this.tides.start, t));
     this.mode = 'paused';
@@ -1135,7 +1139,8 @@ export class Engine {
     const r = Math.min(cam.distance * 0.15, 4000);
     const g = (at(tx, tz) * 2 + at(tx + r, tz) + at(tx - r, tz) + at(tx, tz + r) + at(tx, tz - r)) / 6;
     this.camGround = ease(this.camGround, g * exag, 0.3);
-    if (!scene.flying) cam.target[1] = this.camGround;
+    if (scene.followY !== null) cam.target[1] = scene.followY;
+    else if (!scene.flying) cam.target[1] = this.camGround;
     // The eye: the highest ground near it, plus a margin.
     const [ex, ey, ez] = Scene.eyeOf(cam);
     const m = 80;

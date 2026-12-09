@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { Engine, compass, stillWater, type Snapshot } from '@/sim/engine';
 import { autoFrame } from '@/sim/frame';
 import { hasWebGpu } from '@/sim/gpu/detect';
@@ -15,6 +15,9 @@ import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
 import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
+import { Traffic } from '@/sim/traffic';
+import { Cars } from '@/sim/cars';
+import { demand, localTime } from '@/data/roadDemand';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
 import { stats } from '@/sim/stats';
@@ -177,15 +180,24 @@ function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
 /** Camera distance to frame a picked place, by kind. */
 const FRAME_M: Record<string, number> = { country: 1_500_000, state: 600_000, city: 30000, town: 9000, village: 5000, water: 20000, peak: 7000, volcano: 9000, airport: 6000, park: 8000 };
 
-export type LayerKey = 'labels' | 'clouds' | 'detail';
+export type LayerKey = 'labels' | 'clouds' | 'detail' | 'traffic' | 'roads';
 const LAYER_NAMES: Array<[LayerKey, string, string]> = [
   ['labels', 'Place names', 'Towns, peaks, beaches and landmarks'],
   ['clouds', 'Live clouds', 'Clouds and rain from the forecast around you (Open-Meteo); satellite clouds (GOES-West) from high up'],
   ['detail', 'Buildings and trees', '3D buildings and trees, close up'],
+  ['roads', 'Road traffic', 'Cars and trucks on the mapped roads, as busy as they usually are at this hour and weekday (a prediction from typical patterns, not live data); follows the timeline'],
+  ['traffic', 'Live planes and ships', 'Aircraft from ADS-B (adsb.lol, ODbL) and ships from AIS (aisstream.io), a few seconds behind real time'],
 ];
+/** What road traffic is drawn like now: the typical level for the local hour. */
+function roadNote(t: number, tz: string | undefined) {
+  if (!tz) return '';
+  const { hour, day } = localTime(t, tz);
+  const when = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit' }).format(new Date(t * 1000));
+  return `Typical for ${when}: freeways ${demand('motorway', hour, day).level}, main roads ${demand('primary', hour, day).level}`;
+}
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
 type Session = {
-  layers: Record<LayerKey, { enabled: boolean }>;
+  layers: Record<LayerKey, { enabled: boolean }> & { traffic: Traffic };
   plane: Aircraft;
   /** Glide the camera to a place (cancels any flight in progress). */
   flyTo(lat: number, lon: number, kind: string): void;
@@ -211,7 +223,9 @@ function attachWorld(engine: Engine, world: World, on: {
   engine.weatherLocal = (t) => deck.local(t);
   const detail = new Detail(scene, tilesUrl());
   const closeup = new CloseUp(scene, Math.min(window.innerWidth, window.innerHeight) < 700);
-  const layers: Session['layers'] = { labels, clouds, detail };
+  const traffic = new Traffic(scene);
+  const roads = new Cars(scene, detail, () => ({ t: engine.t, tz: engine.timeZone }));
+  const layers: Session['layers'] = { labels, clouds, detail, traffic, roads };
   const plane = new Aircraft(scene);
   const offs: Array<() => void> = [];
   // The water map for the window's land grid (keeps sunken land behind levees dry; see flood.ts).
@@ -229,12 +243,14 @@ function attachWorld(engine: Engine, world: World, on: {
     deck.update();
     detail.update();
     closeup.update();
+    traffic.update();
+    roads.update();
   };
   // Grabbing the view stops a fly-to.
   const stopFlight = () => rig.cancelMove();
   scene.canvas.addEventListener('pointerdown', stopFlight);
   scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
-  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup });
+  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __roads: roads });
 
   // What's still loading, for the HUD ('' once everything is in): the
   // quadtree's wanted tiles, or the window's nine.
@@ -382,6 +398,8 @@ function attachWorld(engine: Engine, world: World, on: {
     deck.dispose();
     detail.dispose();
     closeup.dispose();
+    traffic.dispose();
+    roads.dispose();
     world.dispose();
   };
   return { layers, plane, flyTo: flyCam, stopFlight, detach };
@@ -485,7 +503,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const [hudOpen, setHudOpen] = useState(true);
   const [chartOpen, setChartOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
-  const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true });
+  const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
   const [flight, setFlight] = useState<FlightState | null>(null);
@@ -506,6 +524,14 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
     window.addEventListener('keydown', esc);
     return () => { window.clearInterval(id); window.removeEventListener('keydown', esc); };
   }, [flight !== null]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [highlight, setHighlight] = useState(false);
+  const highlightRef = useRef(highlight);
+  highlightRef.current = highlight;
+  const toggleHighlight = () => setHighlight((h) => {
+    const t = sessionRef.current?.layers.traffic;
+    if (t) t.highlight = !h;
+    return !h;
+  });
   const toggleLayer = (k: LayerKey) => setLayerOn((l) => {
     const next = { ...l, [k]: !l[k] };
     const layers = sessionRef.current?.layers;
@@ -548,6 +574,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       engineRef.current = engine;
       const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); offReady(); } });
       sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
+      sessionRef.current.layers.traffic.highlight = highlightRef.current;
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
       // Everything below is optional and arrives after first paint.
       void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
@@ -734,9 +761,17 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
           <summary>Layers</summary>
           <div className="section-body">
             {LAYER_NAMES.map(([k, label, title]) => (
-              <label className="check" key={k} title={title}>
-                <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
-              </label>
+              <Fragment key={k}>
+                <label className="check" title={title}>
+                  <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
+                </label>
+                {k === 'roads' && layerOn.roads && s && <p className="check-note">{roadNote(s.t, engine()?.timeZone)}</p>}
+                {k === 'traffic' && layerOn.traffic && (
+                  <label className="check sub" title="Draw planes larger, each in a ring, so they're easy to spot">
+                    <input type="checkbox" checked={highlight} onChange={toggleHighlight} /> Highlight planes
+                  </label>
+                )}
+              </Fragment>
             ))}
             <label className="check">
               <input type="checkbox" checked={s?.layers.imagery ?? true} disabled={!s?.hasImagery}

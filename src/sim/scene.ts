@@ -284,6 +284,8 @@ export class Scene {
   }
   /** Flying: the camera target is the aircraft, not the ground. */
   flying = false;
+  /** Set while following live traffic: the orbit target's height (drawn units), instead of the ground's. */
+  followY: number | null = null;
   /** How far the view reaches: the camera distance, or the eye's height
    *  above the ground when that's more (a chase camera high up). */
   get viewRange() {
