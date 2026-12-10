@@ -202,7 +202,9 @@ function roadNote(t: number, tz: string | undefined) {
   if (!tz) return '';
   const { hour, day } = localTime(t, tz);
   const when = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit' }).format(new Date(t * 1000));
-  return `Typical for ${when}: freeways ${demand('motorway', hour, day).level}, main roads ${demand('primary', hour, day).level}`;
+  const SPEED = { light: 'flowing', moderate: 'slowing', heavy: 'slow', jammed: 'stop-and-go' } as const;
+  const say = (cls: 'motorway' | 'primary') => { const d = demand(cls, hour, day); return d.volume === 'almost none' ? 'almost empty' : `${d.volume}, ${SPEED[d.level]}`; };
+  return `Typical for ${when}: freeways ${say('motorway')}; main roads ${say('primary')}`;
 }
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
 type Session = {

@@ -14,6 +14,15 @@ describe('roadDemand', () => {
     expect(rush.speed).toBeLessThan(night.speed * 0.6);
     expect(rush.gap).toBeLessThan(night.gap / 5);
   });
+  it('counts cars by the hour, not by how fast they go: free-flowing at 2 am is nearly empty, at 4 pm a stream', () => {
+    const night = demand('motorway', 2, 3), afternoon = demand('motorway', 16, 3), dawn = demand('motorway', 6, 3);
+    expect(night.level).toBe('light');
+    expect(night.volume).toBe('almost none');
+    expect(afternoon.volume).toBe('busy');
+    expect(night.gap).toBeGreaterThan(afternoon.gap * 20);
+    expect(['a few cars', 'steady']).toContain(dawn.volume);
+    expect(dawn.gap).toBeGreaterThan(demand('motorway', 8, 3).gap * 3);
+  });
   it('keeps side streets light', () => {
     expect(demand('minor', 8, 2).level).toBe('light');
   });

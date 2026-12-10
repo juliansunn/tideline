@@ -13,8 +13,10 @@ const CAP: Record<RoadClass, number> = { motorway: 2000, trunk: 1700, primary: 8
 /** Volume over capacity in the busiest hour. */
 const PEAK: Record<RoadClass, number> = { motorway: 1.15, trunk: 1.0, primary: 0.88, secondary: 0.78, tertiary: 0.62, minor: 0.35, ramp: 0.95 };
 /** Share of the busiest hour's volume, hour by hour from midnight. */
-const WEEKDAY = [0.1, 0.06, 0.05, 0.05, 0.09, 0.25, 0.55, 0.9, 1.0, 0.78, 0.66, 0.68, 0.72, 0.71, 0.75, 0.85, 0.97, 1.0, 0.82, 0.6, 0.48, 0.38, 0.27, 0.17];
-const WEEKEND = [0.18, 0.12, 0.09, 0.07, 0.07, 0.1, 0.17, 0.28, 0.42, 0.56, 0.66, 0.72, 0.74, 0.74, 0.72, 0.7, 0.68, 0.64, 0.56, 0.48, 0.42, 0.36, 0.28, 0.22];
+// Early morning builds late and fast (few cars before 6, the rush at 7-9),
+// nights are nearly empty, midday a steady half of the peak.
+const WEEKDAY = [0.06, 0.04, 0.03, 0.03, 0.05, 0.12, 0.3, 0.7, 1.0, 0.72, 0.52, 0.52, 0.58, 0.56, 0.6, 0.78, 0.95, 1.0, 0.88, 0.55, 0.38, 0.3, 0.2, 0.11];
+const WEEKEND = [0.14, 0.1, 0.07, 0.05, 0.04, 0.06, 0.1, 0.18, 0.3, 0.45, 0.58, 0.65, 0.68, 0.68, 0.66, 0.64, 0.62, 0.58, 0.5, 0.42, 0.36, 0.3, 0.24, 0.18];
 /** Jam density (one car per this many metres of lane). */
 const JAM_M = 7.5;
 
@@ -25,7 +27,10 @@ export type Demand = {
   speed: number;
   /** metres from one car to the next in a lane */
   gap: number;
+  /** how fast it moves (the traffic-map colour: green to dark red) */
   level: 'light' | 'moderate' | 'heavy' | 'jammed';
+  /** how many cars there are: free-flowing at 2 am is a near-empty road, at 4 pm a steady stream */
+  volume: 'almost none' | 'a few cars' | 'steady' | 'busy';
 };
 
 /** Share of the busiest hour at a local time (hour 0-24, fractional; day 0 = Sunday). */
@@ -42,7 +47,11 @@ export function demand(cls: RoadClass, hour: number, day: number, mult = 1): Dem
   const flow = (Math.min(vc, 1.6) * CAP[cls]) / 3600; // vehicles/s/lane wanting through
   const gap = Math.max(JAM_M, speed / Math.max(flow, 1e-4));
   const r = speed / FREE[cls];
-  return { vc, speed, gap, level: r > 0.85 ? 'light' : r > 0.6 ? 'moderate' : r > 0.3 ? 'heavy' : 'jammed' };
+  return {
+    vc, speed, gap,
+    level: r > 0.85 ? 'light' : r > 0.6 ? 'moderate' : r > 0.3 ? 'heavy' : 'jammed',
+    volume: vc < 0.1 ? 'almost none' : vc < 0.3 ? 'a few cars' : vc < 0.7 ? 'steady' : 'busy',
+  };
 }
 
 /** Local hour (fractional) and weekday at a time (s) in a time zone. */
