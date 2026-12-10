@@ -2,8 +2,10 @@
 // (OpenStreetMap, from the detail tiles: detailBuild.ts roadsOf) at the
 // density and speed typical for the local hour and weekday (data/roadDemand.ts),
 // following the timeline, so scrubbing to 8 am fills the freeways. Not live
-// traffic: a prediction from usual patterns. Each lane is a loop of evenly
-// spaced cars sliding along it; headlights and tail lights at night.
+// traffic: a prediction from usual patterns. Each lane is a loop of cars that
+// follow the one ahead and stop at junctions: traffic lights where main roads
+// cross, stop signs where side streets meet them. Headlights and tail lights
+// (brighter when braking) at night.
 
 import * as THREE from 'three';
 import { COMMON } from './shaders';
@@ -20,6 +22,14 @@ const MIN_CAR = 0.0035;
 const CAR_LEN = 4.6, TRUCK_LEN = 16;
 /** Trucks' share of vehicles by class. */
 const TRUCKS = [0.07, 0.05, 0.03, 0.02, 0.01, 0.0, 0.04];
+/** Share of the demand model's vehicles drawn, by class: side streets thinned hard (few cars, less to draw). */
+const DENSITY = [1, 1, 1, 0.75, 0.4, 0.12, 1];
+/** Car following (IDM): comfortable accel, braking (m/s²), standstill gap (m), time headway (s). */
+const ACC = 1.6, BRAKE = 2.5, GAP0 = 2, HEADWAY = 1.2;
+/** Signal cycle (s): green, then amber, then all-red, for each of two phases. */
+const CYCLE = 60, GREEN = 26, AMBER = 3;
+/** Stop line this far before the junction's centre (m); a stop sign holds a car this long (s). */
+const SETBACK = 7, STOP_HOLD = 1.5;
 /** Lanes each way: one-way carriageways, two-way roads (by class code). */
 const LANES_ONEWAY = [3, 2, 2, 1, 1, 1, 1], LANES_TWOWAY = [2, 2, 2, 1, 1, 1, 1];
 /** Where traffic keeps left (lon0, lat0, lon1, lat1). */
@@ -134,6 +144,9 @@ const truckGeometry = () => boxes([
 
 const hash = (n: number) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
 
+/** Junction control on a lane's approach: traffic light (phase 0 or 1 of the junction's cycle) or stop sign. */
+type Stop = { s: number; kind: 'signal' | 'stop'; phase: number; offset: number };
+type Car = { s: number; v: number; h: number; /** last stop sign served (s along the lane) */ done: number; wait: number; brake: boolean };
 type Lane = {
   cls: number;
   /** points (tile-local metres; y: ground in metres) and distance along at each */
@@ -142,7 +155,9 @@ type Lane = {
   /** bounds (tile-local) */
   x0: number; z0: number; x1: number; z1: number;
   /** cars on it now, how far the loop has slid (m), its speed (m/s) */
-  n: number; off: number; v: number;
+  n: number; v: number;
+  /** stop lines in order along the lane; the cars on it, in order */
+  stops: Stop[]; cars: Car[];
 };
 type RoadTile = { key: string; size: number; lanes: Lane[]; /** middle of its lanes (tile-local) */ mx: number; mz: number };
 
@@ -162,14 +177,65 @@ function offsetRight(p: number[], d: number) {
   return out;
 }
 
+type Leg = { road: number; cls: number; hx: number; hz: number };
+type Junction = { legs: Leg[]; /** a main road's axis there (unit) */ ax: number; az: number; signals: boolean; offset: number };
+const vkey = (x: number, z: number) => `${Math.round(x * 10)},${Math.round(z * 10)}`;
+/** Main roads (they get lights where they cross): trunk to tertiary, ramps. */
+const MAIN = (c: number) => (c >= 1 && c <= 4) || c === 6;
+
+/** Where roads meet (OpenStreetMap ways sharing a node: same point): three or more legs out of one point. */
+export function junctionsOf(a: Float32Array) {
+  const at = new Map<string, Leg[]>();
+  for (let i = 0, road = 0; i < a.length; road++) {
+    const n = a[i], code = a[i + 1];
+    const p = a.subarray(i + 6, i + 6 + n * 3);
+    i += 6 + n * 3;
+    for (let k = 0; k < n; k++) {
+      const key = vkey(p[k * 3], p[k * 3 + 2]);
+      let legs = at.get(key);
+      for (const o of [k - 1, k + 1]) {
+        if (o < 0 || o >= n) continue;
+        const hx = p[o * 3] - p[k * 3], hz = p[o * 3 + 2] - p[k * 3 + 2], l = Math.hypot(hx, hz) || 1;
+        if (!legs) at.set(key, (legs = []));
+        legs.push({ road, cls: code, hx: hx / l, hz: hz / l });
+      }
+    }
+  }
+  const out = new Map<string, Junction>();
+  for (const [key, legs] of at) {
+    if (legs.length < 3) continue;
+    const main = legs.filter((g) => MAIN(g.cls)).sort((p, q) => p.cls - q.cls);
+    // Lights where main roads cross (main legs not all along one line); a main road through a side street has priority.
+    const lead = main[0] ?? legs[0];
+    const signals = main.some((g) => Math.abs(g.hx * lead.hx + g.hz * lead.hz) < 0.8);
+    const [kx, kz] = key.split(',').map(Number);
+    out.set(key, { legs, ax: lead.hx, az: lead.hz, signals, offset: hash(kx * 0.013 + kz * 0.71) * CYCLE });
+  }
+  return out;
+}
+
+/** What a lane of this class (on this road) meets at a junction: lights, a stop sign or nothing (it has priority, or a freeway). */
+function control(jn: Junction, cls: number, road: number): Stop['kind'] | null {
+  if (cls === 0) return null;
+  const others = jn.legs.filter((g) => g.road !== road);
+  if (others.every((g) => g.cls === 0 || g.cls === 6)) return null; // merging on and off freeways
+  if (jn.signals) return 'signal';
+  const mine = MAIN(cls) ? 1 : 0, best = Math.max(...others.map((g) => (MAIN(g.cls) ? 1 : 0)));
+  if (mine < best) return 'stop';
+  // Side streets meeting: half are all-way stops.
+  return !mine && hash(jn.offset * 3.7) < 0.5 ? 'stop' : null;
+}
+
 /** A tile's packed roads (roadsOf) → lanes, keeping to the right (or left). */
 export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
   const lanes: Lane[] = [];
-  for (let i = 0; i < a.length;) {
+  const junctions = junctionsOf(a);
+  for (let i = 0, road = 0; i < a.length; road++) {
     const n = a[i], code = a[i + 1], oneway = a[i + 2], w = a[i + 3], bridge = a[i + 4] === 1, seed = a[i + 5];
     i += 6;
     const raw = Array.from(a.subarray(i, i + n * 3));
     i += n * 3;
+    const keys = [...Array(n).keys()].map((k) => vkey(raw[k * 3], raw[k * 3 + 2]));
     // Heights the worker couldn't sample: from the nearest that it could (bridges: between the ends).
     const ok = [...Array(n).keys()].filter((k) => Number.isFinite(raw[k * 3 + 1]));
     for (let k = 0; k < n; k++) {
@@ -194,11 +260,89 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
           x0 = Math.min(x0, pts[k * 3]); x1 = Math.max(x1, pts[k * 3]); z0 = Math.min(z0, pts[k * 3 + 2]); z1 = Math.max(z1, pts[k * 3 + 2]);
         }
         if (cum[n - 1] < 15) continue;
-        lanes.push({ cls: code, pts, cum, L: cum[n - 1], bridge, seed: hash(seed * 97 + j * 13 + dir), x0, z0, x1, z1, n: 0, off: 0, v: 0 });
+        // Stop lines where this lane runs into a controlled junction (not where it leaves one).
+        const stops: Stop[] = [];
+        for (let k = 1; k < n; k++) {
+          const jn = junctions.get(keys[dir > 0 ? k : n - 1 - k]);
+          if (!jn) continue;
+          const kind = control(jn, code, road);
+          if (!kind) continue;
+          const hx = pts[k * 3] - pts[k * 3 - 3], hz = pts[k * 3 + 2] - pts[k * 3 - 1];
+          const ax = Math.abs(hx * jn.ax + hz * jn.az) / (Math.hypot(hx, hz) || 1);
+          const s = cum[k] - SETBACK;
+          if (s > 4 && (!stops.length || s > stops[stops.length - 1].s + 8)) stops.push({ s, kind, phase: ax > 0.707 ? 0 : 1, offset: jn.offset });
+        }
+        lanes.push({ cls: code, pts, cum, L: cum[n - 1], bridge, seed: hash(seed * 97 + j * 13 + dir), x0, z0, x1, z1, n: 0, v: 0, stops, cars: [] });
       }
     }
   }
   return lanes;
+}
+
+/** Add cars into the widest gaps, or take some out, to reach the lane's count; kept in order along it. */
+function fill(l: Lane) {
+  const cs = l.cars;
+  if (!cs.length && l.n > 0) {
+    for (let k = 0; k < l.n; k++) cs.push({ s: ((k + 0.35 * hash(l.seed * 1000 + k)) * l.L) / l.n, v: l.v, h: hash(l.seed * 1000 + k), done: -1, wait: 0, brake: false });
+    return;
+  }
+  while (cs.length > l.n) cs.splice(Math.floor(hash(l.seed + cs.length) * cs.length), 1);
+  while (cs.length < l.n) {
+    let at = 0, wide = -1;
+    for (let k = 0; k < cs.length; k++) {
+      const g = (k + 1 < cs.length ? cs[k + 1].s : cs[0].s + l.L) - cs[k].s;
+      if (g > wide) { wide = g; at = k; }
+    }
+    const s = cs.length ? (cs[at].s + wide / 2) % l.L : hash(l.seed) * l.L;
+    const car: Car = { s, v: l.v, h: hash(l.seed * 1000 + cs.length * 7.3 + s), done: -1, wait: 0, brake: false };
+    const i = cs.findIndex((c) => c.s > s);
+    cs.splice(i < 0 ? cs.length : i, 0, car);
+  }
+}
+
+/** Is a light red for this approach (amber counts if the car can still stop)? */
+function red(st: Stop, T: number, dist: number, v: number) {
+  const u = (T + st.offset + st.phase * (CYCLE / 2)) % CYCLE;
+  if (u < GREEN) return false;
+  // Too close to stop (it went on amber): carry on through.
+  return dist > (v * v) / (2 * (u < GREEN + AMBER ? 4 : 7));
+}
+
+/** One step of the lane's cars: each follows the one ahead (IDM) and stops for red lights and stop signs. */
+export function step(l: Lane, dt: number, T: number) {
+  const cs = l.cars, n = cs.length;
+  if (!n) return;
+  const v0 = l.v * 1.12;
+  const acc = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const c = cs[i], half = (c.h < TRUCKS[l.cls] ? TRUCK_LEN : CAR_LEN) / 2;
+    const ahead = i + 1 < n ? cs[i + 1] : cs[0];
+    const aheadS = i + 1 < n ? ahead.s : ahead.s + l.L;
+    let gap = n > 1 ? aheadS - (ahead.h < TRUCKS[l.cls] ? TRUCK_LEN : CAR_LEN) / 2 - (c.s + half) : 1e9, dv = n > 1 ? c.v - ahead.v : 0;
+    // The next stop line, if it holds this car: a still obstacle nearer than the car ahead.
+    for (const st of l.stops) {
+      if (st.s < c.s + half - 0.5) continue;
+      const d = st.s - (c.s + half);
+      const hold = st.kind === 'signal' ? red(st, T, d, c.v) : c.done !== st.s;
+      if (hold && d < gap) { gap = d; dv = c.v; }
+      if (st.kind === 'stop' && hold && d < GAP0 + 1 && c.v < 0.4 && (c.wait += dt) > STOP_HOLD) { c.done = st.s; c.wait = 0; }
+      break;
+    }
+    const want = GAP0 + Math.max(0, c.v * HEADWAY + (c.v * dv) / (2 * Math.sqrt(ACC * BRAKE)));
+    acc[i] = ACC * (1 - (c.v / v0) ** 4 - (want / Math.max(0.1, gap)) ** 2);
+  }
+  for (let i = 0; i < n; i++) {
+    const c = cs[i];
+    c.brake = acc[i] < -0.8;
+    c.v = Math.max(0, c.v + Math.max(-9, acc[i]) * dt);
+    c.s += c.v * dt;
+  }
+  // Off the end: round to the start (the lane is a loop), keeping the order.
+  while (cs.length && cs[cs.length - 1].s >= l.L) {
+    const c = cs.pop()!;
+    c.s -= l.L; c.done = -1; c.wait = 0;
+    cs.unshift(c);
+  }
 }
 
 export class Cars {
@@ -212,6 +356,8 @@ export class Cars {
   private slot = '';
   private prev = 0;
   private resample = 0;
+  /** seconds driven (the lights' clock) */
+  private T = 0;
   private c = new THREE.Color();
   private palette = COLOURS.map(([p, h]) => [p, new THREE.Color(h)] as const);
 
@@ -279,7 +425,8 @@ export class Cars {
         const mult = 0.7 + 0.6 * l.seed;
         const d = demand(ROAD_CLASSES[l.cls] as RoadClass, hour, day, mult);
         l.v = d.speed * (0.92 + 0.16 * hash(l.seed * 31));
-        l.n = Math.floor(l.L / d.gap + hash(l.seed * 17));
+        l.n = Math.floor((l.L / d.gap) * DENSITY[l.cls] + hash(l.seed * 17));
+        fill(l);
       }
   }
 
@@ -312,6 +459,7 @@ export class Cars {
     const nowMs = performance.now();
     const dt = this.prev ? Math.min(0.1, (nowMs - this.prev) / 1000) : 0;
     this.prev = nowMs;
+    this.T += dt;
     const on = this.enabled && !!far && sc.camera.distance < CAR_FAR;
     this.carMesh.visible = this.truckMesh.visible = this.lights.visible = on;
     if (!on) return;
@@ -338,28 +486,25 @@ export class Cars {
       const tile = this.tiles.get(r.key);
       if (!tile) continue;
       for (const l of tile.lanes) {
-        if (l.n <= 0) continue;
-        l.off = (l.off + l.v * dt) % l.L;
-        // Lanes out of reach: slide on, draw nothing.
+        if (!l.cars.length) continue;
+        // Lanes out of reach: wait there, drawn and driven again when near.
         const bx0 = r.ox + l.x0 * r.kx, bx1 = r.ox + l.x1 * r.kx, bz0 = r.oz + l.z0 * r.kz, bz1 = r.oz + l.z1 * r.kz;
         const dx = Math.max(bx0 - cx, 0, cx - bx1), dz = Math.max(bz0 - cz, 0, cz - bz1);
         if (dx * dx + dz * dz > R2) continue;
-        const step = l.L / l.n, P = l.pts, C = l.cum;
+        if (dt > 0) { const k = dt > 0.05 ? 2 : 1; for (let j = 0; j < k; j++) step(l, dt / k, this.T); }
+        const P = l.pts, C = l.cum;
         let seg = 0;
-        for (let k = 0; k < l.n; k++) {
-          const hk = hash(l.seed * 1000 + k);
-          let s = (k + 0.35 * hk) * step + l.off;
-          if (s >= l.L) s -= l.L;
-          // Segment: lanes are short, a walk from the last one or a restart.
+        for (const car of l.cars) {
+          const hk = car.h, s = Math.min(car.s, l.L - 0.01);
           if (C[seg] > s) seg = 0;
           while (seg < C.length - 2 && C[seg + 1] < s) seg++;
-          const sl = C[seg + 1] - C[seg] || 1, f = (s - C[seg]) / sl;
+          const sl = C[seg + 1] - C[seg] || 1, f = Math.max(0, (s - C[seg]) / sl);
           const ax = P[seg * 3], az = P[seg * 3 + 2], bx = P[seg * 3 + 3], bz = P[seg * 3 + 5];
           const x = r.ox + (ax + (bx - ax) * f) * r.kx, z = r.oz + (az + (bz - az) * f) * r.kz;
           const gy = P[seg * 3 + 1] + (P[seg * 3 + 4] - P[seg * 3 + 1]) * f;
           if ((x - cx) ** 2 + (z - cz) ** 2 > R2) continue;
           const y = gy * exag;
-          const truck = hash(hk * 7.7) < TRUCKS[l.cls];
+          const truck = hk < TRUCKS[l.cls];
           if (truck ? nt >= MAX_TRUCKS : nc >= MAX_CARS) { if (nc >= MAX_CARS && nt >= MAX_TRUCKS) break outer; continue; }
           let hx = (bx - ax) * r.kx, hz = (bz - az) * r.kz;
           const hl = Math.hypot(hx, hz) || 1; hx /= hl; hz /= hl;
@@ -386,9 +531,10 @@ export class Cars {
           if (night) {
             // A pair each end: headlights (brighter, drawn bigger) and tail lights.
             const h = (len / 2) * sz, ly = y + 0.7 * sz, sx = -hz * 0.7 * sz, sz2 = hx * 0.7 * sz;
+            const tr = car.brake ? 1 : 0.55;
             for (const s of [-1, 1]) {
               light(x + hx * h + sx * s, ly, z + hz * h + sz2 * s, 1.6, 1.5, 1.25);
-              light(x - hx * h + sx * s, ly, z - hz * h + sz2 * s, 1, 0.06, 0.04);
+              light(x - hx * h + sx * s, ly, z - hz * h + sz2 * s, tr, 0.06 * tr, 0.04 * tr);
             }
           }
         }
