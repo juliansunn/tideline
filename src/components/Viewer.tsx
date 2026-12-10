@@ -133,10 +133,11 @@ async function refinePlace(engine: Engine, world: World, lat: number, lon: numbe
   return m;
 }
 
-/** Which way the view faces: a rose that turns with the camera (N on it
- *  points to true north on screen) and the bearing. Click to face north. */
-function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
-  const rose = useRef<SVGGElement>(null);
+/** Which way the view faces: a compass card that turns with the camera (its
+ *  N points to true north on screen) under a fixed mark, and the bearing.
+ *  Click to face north (exploring; while flying it follows the plane). */
+function Compass({ engineRef, flying }: { engineRef: { current: Engine | null }; flying: boolean }) {
+  const card = useRef<SVGGElement>(null);
   const label = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     let raf = 0, last = NaN;
@@ -147,7 +148,7 @@ function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
         const h = (((-yaw * 180) / Math.PI) % 360 + 360) % 360;
         if (!(Math.abs(h - last) < 0.2)) {
           last = h;
-          rose.current?.setAttribute('transform', `rotate(${-h})`);
+          card.current?.setAttribute('transform', `rotate(${-h})`);
           if (label.current) label.current.textContent = `${Math.round(h) % 360}° ${compass(h)}`;
         }
       }
@@ -158,19 +159,27 @@ function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
   }, [engineRef]);
   const faceNorth = () => {
     const e = engineRef.current;
-    if (!e) return;
+    if (!e || flying) return;
     e.scene.rig.easeFromHere(700);
     e.scene.camera.yaw = 0;
   };
+  const ticks = Array.from({ length: 24 }, (_, i) => i * 15);
   return (
-    <button type="button" className="compass" onClick={faceNorth} title="Face north" aria-label="Compass (click to face north)">
-      <svg viewBox="-22 -22 44 44" aria-hidden="true">
-        <circle r="20" className="compass-ring" />
-        <g ref={rose}>
-          <path d="M0 -15 L4 0 L-4 0 Z" className="compass-n" />
-          <path d="M0 15 L4 0 L-4 0 Z" className="compass-s" />
-          <text y="-15.5" textAnchor="middle" className="compass-letter">N</text>
+    <button type="button" className={`compass${flying ? ' flying' : ''}`} onClick={faceNorth}
+      title={flying ? 'Heading' : 'Face north'} aria-label={flying ? 'Compass heading' : 'Compass (click to face north)'}>
+      <svg viewBox="-30 -30 60 60" aria-hidden="true">
+        <circle r="28" className="compass-face" />
+        <g ref={card}>
+          {ticks.map((d) => (
+            <line key={d} y1={-26} y2={d % 90 === 0 ? -21 : d % 45 === 0 ? -23 : -24.5} transform={`rotate(${d})`}
+              className={d === 0 ? 'compass-tick n' : 'compass-tick'} />
+          ))}
+          {(['N', 'E', 'S', 'W'] as const).map((c, i) => (
+            <text key={c} transform={`rotate(${i * 90}) translate(0 -14) rotate(${-i * 90})`} textAnchor="middle" dominantBaseline="central"
+              className={c === 'N' ? 'compass-letter n' : 'compass-letter'}>{c}</text>
+          ))}
         </g>
+        <path d="M0 -29 L3.5 -22 L-3.5 -22 Z" className="compass-mark" />
       </svg>
       <span ref={label} className="compass-deg" />
     </button>
@@ -688,7 +697,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </p>
       </header>
 
-      {chrome && <Compass engineRef={engineRef} />}
+      {!chromeHidden && <Compass engineRef={engineRef} flying={flying} />}
       {chrome && (
         <button type="button" className="drawer-toggle" aria-expanded={drawerOpen} aria-controls="world-settings"
           onClick={() => setDrawerOpen((o) => !o)}>{drawerOpen ? 'Close' : 'World settings'}</button>
