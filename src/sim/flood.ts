@@ -19,6 +19,8 @@ export type FloodScratch = { queue?: Int32Array; dist?: Uint16Array };
  *  (e.g. the wave grid): exposed shore > 1, sheltered < 1. */
 export type RunupField = { fac: Float32Array; width: number; height: number };
 export const FAC_MIN = 0.4, FAC_MAX = 1.8;
+/** Share of the swash code lost by MAX_SWASH_M from the waterline. */
+const SWASH_TAPER = 0.8;
 const FAC_BUCKETS = 16;
 
 /** Land the sea can't enter: cells the map calls land (land[i] = 1) at least
@@ -128,10 +130,15 @@ export function flood(
   // exposed stretch doesn't run sideways along the beach into a sheltered one.
   let capAt: ((j: number) => number) | null = null;
   let code = swashCode(1);
+  // The code tapers with distance from the waterline: the shaders read it as
+  // how high the swash runs, so on a flat shelf (hydro-flattened lidar
+  // beaches are dead level) the sheet stops partway up instead of flooding
+  // the whole flat at once as a rectangle.
+  const taper = (c: number, d: number) => Math.max(1, Math.round(c * (1 - SWASH_TAPER * Math.min(1, d / maxSwashCells))));
   const visitSwash = (j: number, d: number, top: number) => {
     if (mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0 || elev[j] >= top || guarded(guard, elev, j)) return;
     if (capAt && elev[j] >= capAt(j)) return;
-    mask[j * 2 + 1] = code;
+    mask[j * 2 + 1] = taper(code, d);
     dist[j] = d;
     queue[tail++] = j;
     swash++;
@@ -218,7 +225,7 @@ export function flood(
       for (const j of neighbours) {
         if (j < 0 || mask[j * 2] !== 0 || mask[j * 2 + 1] !== 0) continue;
         if (elev[j] >= top || guarded(guard, elev, j)) continue;
-        mask[j * 2 + 1] = code;
+        mask[j * 2 + 1] = taper(code, d);
         dist[j] = d;
         queue[tail++] = j;
         swash++;
