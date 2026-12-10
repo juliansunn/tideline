@@ -689,7 +689,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
           <ul className="legend" aria-label="Map key">
             <li><i className="sw water" />Sea at this tide</li>
             <li><i className="sw swash" />Wave runup</li>
-            <li><i className="sw tidal" />Exposed intertidal</li>
             <li><i className="sw cut" />Low but cut off from the sea</li>
           </ul>
         )}
@@ -790,10 +789,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
             </label>
             {coastal && (
               <>
-                <label className="check">
-                  <input type="checkbox" checked={s?.layers.intertidal ?? true}
-                    onChange={(e) => engine()?.setLayers({ intertidal: e.target.checked })} /> Intertidal zone
-                </label>
                 <label className="check">
                   <input type="checkbox" checked={s?.layers.swash ?? true}
                     onChange={(e) => engine()?.setLayers({ swash: e.target.checked })} /> Wave runup

@@ -4,7 +4,7 @@
 
 import * as THREE from 'three';
 import {
-  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
+  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, SOFT_ELEV_FS, SOFT_ELEV_VS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
   TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
@@ -124,7 +124,6 @@ export class Scene {
   datum = 0;
   /** Sea level what-if (m): the horizon rings flood ground up to it (the window floods via the mask). */
   rise = 0;
-  showIntertidal = true;
   showSwash = true;
   useImagery = false;
   hasImagery = false;
@@ -157,6 +156,8 @@ export class Scene {
   private rainCam = new THREE.Camera();
   private uniforms: Record<string, THREE.IUniform>;
   private elevTex: THREE.DataTexture;
+  /** Elevation low-passed for the waves (SOFT_ELEV_FS); null where float targets don't render (waves use uElev). */
+  private soft: { rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
   private maskTex: THREE.DataTexture;
   private lightTex: THREE.DataTexture;
   private imageTex: THREE.Texture;
@@ -450,6 +451,7 @@ export class Scene {
     // One set of uniform objects shared by every material: one update feeds all.
     this.uniforms = {
       uElev: { value: this.elevTex },
+      uElevSoft: { value: this.elevTex },
       uThinD: { value: 900 },
       uMask: { value: this.maskTex },
       uLight: { value: this.lightTex },
@@ -465,7 +467,6 @@ export class Scene {
       uFogColor: { value: new THREE.Vector3(this.fog.r, this.fog.g, this.fog.b) },
       uInvViewProj: { value: this.invViewProj },
       uUseImagery: { value: false },
-      uShowIntertidal: { value: true },
       uShowSwash: { value: true },
       uRunup: { value: 0 },
       uMhhw: { value: this.mhhw },
@@ -538,6 +539,22 @@ export class Scene {
     };
     const mat = (vs: string, fs: string, extra: Partial<THREE.ShaderMaterialParameters> = {}) =>
       new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, uniforms: this.uniforms, ...extra });
+    if (this.renderer.extensions.has('EXT_color_buffer_float')) {
+      const rt = new THREE.WebGLRenderTarget(width, height, {
+        type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: false,
+        minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false,
+      });
+      const quad = new THREE.Mesh(
+        new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)),
+        mat(SOFT_ELEV_VS, SOFT_ELEV_FS, { depthTest: false, depthWrite: false }),
+      );
+      quad.frustumCulled = false;
+      const scene = new THREE.Scene();
+      scene.add(quad);
+      this.soft = { rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
+      this.uniforms.uElevSoft.value = rt.texture;
+      this.disposables.push(rt, quad.geometry, quad.material as THREE.Material);
+    }
     // Screen-space quads: their triangles wind clockwise in NDC, so draw both sides.
     this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: false, side: THREE.DoubleSide });
     this.terrainMat = mat(TERRAIN_VS, TERRAIN_FS);
@@ -783,6 +800,23 @@ export class Scene {
     });
   }
 
+  /** Re-smooth the waves' seabed when the heights change, or the tide moves
+   *  enough to matter for the land clamp (at most every 10th frame then). */
+  private updateSoftElev() {
+    const s = this.soft;
+    if (!s) return;
+    s.frame++;
+    const verChanged = s.ver !== this.elevTex.version;
+    const tideMoved = !(Math.abs(this.level - s.level) < 0.1) && s.frame % 10 === 0;
+    if (!verChanged && !tideMoved) return;
+    s.ver = this.elevTex.version;
+    s.level = this.level;
+    const prev = this.renderer.getRenderTarget();
+    this.renderer.setRenderTarget(s.rt);
+    this.renderer.render(s.scene, s.cam);
+    this.renderer.setRenderTarget(prev);
+  }
+
   /** The elevation array was edited in place (explore mode streaming). */
   elevChanged() {
     let mn = Infinity, mxe = -Infinity;
@@ -1021,7 +1055,6 @@ export class Scene {
     (u.uWindScreen.value as THREE.Vector2).set(right.x * sk.wind[0] + right.z * sk.wind[1], 0);
     (u.uResolution.value as THREE.Vector2).set(this.canvas.clientWidth, this.canvas.clientHeight);
     u.uUseImagery.value = this.hasImagery && this.useImagery;
-    u.uShowIntertidal.value = this.showIntertidal;
     u.uShowSwash.value = this.showSwash;
     u.uRunup.value = this.runup;
     u.uMhhw.value = this.mhhw;
@@ -1135,6 +1168,7 @@ export class Scene {
       const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
       this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
     }
+    this.updateSoftElev();
     this.renderer.render(this.scene, this.view);
     if (sk.rain > 0.01) {
       this.renderer.autoClear = false;
