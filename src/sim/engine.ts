@@ -36,7 +36,7 @@ const TAU = 2 * Math.PI;
 const HAVE_FIELD = new Float32Array(0);
 
 export type Mode = 'live' | 'paused' | 'playing';
-export type Layers = { imagery: boolean; intertidal: boolean; swash: boolean; focus: boolean };
+export type Layers = { imagery: boolean; swash: boolean; focus: boolean };
 /** Sandbox overrides. null = use live data. */
 /** rise: sea level rise (m) on top of the tide (and surge), for what-ifs. */
 export type Sim = { tide: number | null; surge: number; rise: number; waves: Swell | null; weather: Partial<Weather> | null };
@@ -437,6 +437,10 @@ export class Engine {
 
   // --- controls ---
   /** Move to a moment (pauses the clock there), as dragging the tide chart does. */
+  /** The place's time zone (IANA). */
+  get timeZone() {
+    return this.info.region.time_zone;
+  }
   setTime(t: number) {
     this.t = Math.min(this.tides.end, Math.max(this.tides.start, t));
     this.mode = 'paused';
@@ -456,7 +460,6 @@ export class Engine {
   }
   setLayers(layers: Partial<Layers>) {
     if (layers.imagery !== undefined) this.scene.useImagery = layers.imagery;
-    if (layers.intertidal !== undefined) this.scene.showIntertidal = layers.intertidal;
     if (layers.focus !== undefined) {
       this.scene.showFocus = layers.focus;
       this.focusKey = '';
@@ -1097,7 +1100,7 @@ export class Engine {
       exag: this.scene.exag,
       waveExag: this.scene.waveExag,
       waveSpeed: this.waveSpeed,
-      layers: { imagery: this.scene.useImagery, intertidal: this.scene.showIntertidal, swash: this.scene.showSwash, focus: this.scene.showFocus },
+      layers: { imagery: this.scene.useImagery, swash: this.scene.showSwash, focus: this.scene.showFocus },
       hasImagery: this.scene.hasImagery,
       probe: this.probeText,
     });
@@ -1135,7 +1138,8 @@ export class Engine {
     const r = Math.min(cam.distance * 0.15, 4000);
     const g = (at(tx, tz) * 2 + at(tx + r, tz) + at(tx - r, tz) + at(tx, tz + r) + at(tx, tz - r)) / 6;
     this.camGround = ease(this.camGround, g * exag, 0.3);
-    if (!scene.flying) cam.target[1] = this.camGround;
+    if (scene.followY !== null) cam.target[1] = scene.followY;
+    else if (!scene.flying) cam.target[1] = this.camGround;
     // The eye: the highest ground near it, plus a margin.
     const [ex, ey, ez] = Scene.eyeOf(cam);
     const m = 80;

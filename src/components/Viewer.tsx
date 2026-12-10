@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { Engine, compass, stillWater, type Snapshot } from '@/sim/engine';
 import { autoFrame } from '@/sim/frame';
 import { hasWebGpu } from '@/sim/gpu/detect';
@@ -15,6 +15,9 @@ import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
 import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
+import { Traffic } from '@/sim/traffic';
+import { Cars } from '@/sim/cars';
+import { demand, localTime } from '@/data/roadDemand';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
 import { stats } from '@/sim/stats';
@@ -130,10 +133,11 @@ async function refinePlace(engine: Engine, world: World, lat: number, lon: numbe
   return m;
 }
 
-/** Which way the view faces: a rose that turns with the camera (N on it
- *  points to true north on screen) and the bearing. Click to face north. */
-function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
-  const rose = useRef<SVGGElement>(null);
+/** Which way the view faces: a compass card that turns with the camera (its
+ *  N points to true north on screen) under a fixed mark, and the bearing.
+ *  Click to face north (exploring; while flying it follows the plane). */
+function Compass({ engineRef, flying }: { engineRef: { current: Engine | null }; flying: boolean }) {
+  const card = useRef<SVGGElement>(null);
   const label = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     let raf = 0, last = NaN;
@@ -144,7 +148,7 @@ function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
         const h = (((-yaw * 180) / Math.PI) % 360 + 360) % 360;
         if (!(Math.abs(h - last) < 0.2)) {
           last = h;
-          rose.current?.setAttribute('transform', `rotate(${-h})`);
+          card.current?.setAttribute('transform', `rotate(${-h})`);
           if (label.current) label.current.textContent = `${Math.round(h) % 360}° ${compass(h)}`;
         }
       }
@@ -155,19 +159,27 @@ function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
   }, [engineRef]);
   const faceNorth = () => {
     const e = engineRef.current;
-    if (!e) return;
+    if (!e || flying) return;
     e.scene.rig.easeFromHere(700);
     e.scene.camera.yaw = 0;
   };
+  const ticks = Array.from({ length: 24 }, (_, i) => i * 15);
   return (
-    <button type="button" className="compass" onClick={faceNorth} title="Face north" aria-label="Compass (click to face north)">
-      <svg viewBox="-22 -22 44 44" aria-hidden="true">
-        <circle r="20" className="compass-ring" />
-        <g ref={rose}>
-          <path d="M0 -15 L4 0 L-4 0 Z" className="compass-n" />
-          <path d="M0 15 L4 0 L-4 0 Z" className="compass-s" />
-          <text y="-15.5" textAnchor="middle" className="compass-letter">N</text>
+    <button type="button" className={`compass${flying ? ' flying' : ''}`} onClick={faceNorth}
+      title={flying ? 'Heading' : 'Face north'} aria-label={flying ? 'Compass heading' : 'Compass (click to face north)'}>
+      <svg viewBox="-30 -30 60 60" aria-hidden="true">
+        <circle r="28" className="compass-face" />
+        <g ref={card}>
+          {ticks.map((d) => (
+            <line key={d} y1={-26} y2={d % 90 === 0 ? -21 : d % 45 === 0 ? -23 : -24.5} transform={`rotate(${d})`}
+              className={d === 0 ? 'compass-tick n' : 'compass-tick'} />
+          ))}
+          {(['N', 'E', 'S', 'W'] as const).map((c, i) => (
+            <text key={c} transform={`rotate(${i * 90}) translate(0 -14) rotate(${-i * 90})`} textAnchor="middle" dominantBaseline="central"
+              className={c === 'N' ? 'compass-letter n' : 'compass-letter'}>{c}</text>
+          ))}
         </g>
+        <path d="M0 -29 L3.5 -22 L-3.5 -22 Z" className="compass-mark" />
       </svg>
       <span ref={label} className="compass-deg" />
     </button>
@@ -177,15 +189,26 @@ function Compass({ engineRef }: { engineRef: { current: Engine | null } }) {
 /** Camera distance to frame a picked place, by kind. */
 const FRAME_M: Record<string, number> = { country: 1_500_000, state: 600_000, city: 30000, town: 9000, village: 5000, water: 20000, peak: 7000, volcano: 9000, airport: 6000, park: 8000 };
 
-export type LayerKey = 'labels' | 'clouds' | 'detail';
+export type LayerKey = 'labels' | 'clouds' | 'detail' | 'traffic' | 'roads';
 const LAYER_NAMES: Array<[LayerKey, string, string]> = [
   ['labels', 'Place names', 'Towns, peaks, beaches and landmarks'],
   ['clouds', 'Live clouds', 'Clouds and rain from the forecast around you (Open-Meteo); satellite clouds (GOES-West) from high up'],
   ['detail', 'Buildings and trees', '3D buildings and trees, close up'],
+  ['roads', 'Road traffic', 'Cars and trucks on the mapped roads, as busy as they usually are at this hour and weekday (a prediction from typical patterns, not live data); follows the timeline'],
+  ['traffic', 'Live planes and ships', 'Aircraft from ADS-B (adsb.lol, ODbL) and ships from AIS (aisstream.io), a few seconds behind real time'],
 ];
+/** What road traffic is drawn like now: the typical level for the local hour. */
+function roadNote(t: number, tz: string | undefined) {
+  if (!tz) return '';
+  const { hour, day } = localTime(t, tz);
+  const when = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit' }).format(new Date(t * 1000));
+  const SPEED = { light: 'flowing', moderate: 'slowing', heavy: 'slow', jammed: 'stop-and-go' } as const;
+  const say = (cls: 'motorway' | 'primary') => { const d = demand(cls, hour, day); return d.volume === 'almost none' ? 'almost empty' : `${d.volume}, ${SPEED[d.level]}`; };
+  return `Typical for ${when}: freeways ${say('motorway')}; main roads ${say('primary')}`;
+}
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
 type Session = {
-  layers: Record<LayerKey, { enabled: boolean }>;
+  layers: Record<LayerKey, { enabled: boolean }> & { traffic: Traffic };
   plane: Aircraft;
   /** Glide the camera to a place (cancels any flight in progress). */
   flyTo(lat: number, lon: number, kind: string): void;
@@ -211,7 +234,9 @@ function attachWorld(engine: Engine, world: World, on: {
   engine.weatherLocal = (t) => deck.local(t);
   const detail = new Detail(scene, tilesUrl());
   const closeup = new CloseUp(scene, Math.min(window.innerWidth, window.innerHeight) < 700);
-  const layers: Session['layers'] = { labels, clouds, detail };
+  const traffic = new Traffic(scene);
+  const roads = new Cars(scene, detail, () => ({ t: engine.t, tz: engine.timeZone }));
+  const layers: Session['layers'] = { labels, clouds, detail, traffic, roads };
   const plane = new Aircraft(scene);
   const offs: Array<() => void> = [];
   // The water map for the window's land grid (keeps sunken land behind levees dry; see flood.ts).
@@ -229,12 +254,14 @@ function attachWorld(engine: Engine, world: World, on: {
     deck.update();
     detail.update();
     closeup.update();
+    traffic.update();
+    roads.update();
   };
   // Grabbing the view stops a fly-to.
   const stopFlight = () => rig.cancelMove();
   scene.canvas.addEventListener('pointerdown', stopFlight);
   scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
-  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup });
+  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __roads: roads });
 
   // What's still loading, for the HUD ('' once everything is in): the
   // quadtree's wanted tiles, or the window's nine.
@@ -382,6 +409,8 @@ function attachWorld(engine: Engine, world: World, on: {
     deck.dispose();
     detail.dispose();
     closeup.dispose();
+    traffic.dispose();
+    roads.dispose();
     world.dispose();
   };
   return { layers, plane, flyTo: flyCam, stopFlight, detach };
@@ -485,7 +514,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const [hudOpen, setHudOpen] = useState(true);
   const [chartOpen, setChartOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
-  const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true });
+  const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
   const [flight, setFlight] = useState<FlightState | null>(null);
@@ -506,6 +535,14 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
     window.addEventListener('keydown', esc);
     return () => { window.clearInterval(id); window.removeEventListener('keydown', esc); };
   }, [flight !== null]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [highlight, setHighlight] = useState(false);
+  const highlightRef = useRef(highlight);
+  highlightRef.current = highlight;
+  const toggleHighlight = () => setHighlight((h) => {
+    const t = sessionRef.current?.layers.traffic;
+    if (t) t.highlight = !h;
+    return !h;
+  });
   const toggleLayer = (k: LayerKey) => setLayerOn((l) => {
     const next = { ...l, [k]: !l[k] };
     const layers = sessionRef.current?.layers;
@@ -548,6 +585,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       engineRef.current = engine;
       const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); offReady(); } });
       sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
+      sessionRef.current.layers.traffic.highlight = highlightRef.current;
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
       // Everything below is optional and arrives after first paint.
       void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
@@ -651,7 +689,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
           <ul className="legend" aria-label="Map key">
             <li><i className="sw water" />Sea at this tide</li>
             <li><i className="sw swash" />Wave runup</li>
-            <li><i className="sw tidal" />Exposed intertidal</li>
             <li><i className="sw cut" />Low but cut off from the sea</li>
           </ul>
         )}
@@ -661,7 +698,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </p>
       </header>
 
-      {chrome && <Compass engineRef={engineRef} />}
+      {!chromeHidden && <Compass engineRef={engineRef} flying={flying} />}
       {chrome && (
         <button type="button" className="drawer-toggle" aria-expanded={drawerOpen} aria-controls="world-settings"
           onClick={() => setDrawerOpen((o) => !o)}>{drawerOpen ? 'Close' : 'World settings'}</button>
@@ -734,9 +771,17 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
           <summary>Layers</summary>
           <div className="section-body">
             {LAYER_NAMES.map(([k, label, title]) => (
-              <label className="check" key={k} title={title}>
-                <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
-              </label>
+              <Fragment key={k}>
+                <label className="check" title={title}>
+                  <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
+                </label>
+                {k === 'roads' && layerOn.roads && s && <p className="check-note">{roadNote(s.t, engine()?.timeZone)}</p>}
+                {k === 'traffic' && layerOn.traffic && (
+                  <label className="check sub" title="Draw planes larger, each in a ring, so they're easy to spot">
+                    <input type="checkbox" checked={highlight} onChange={toggleHighlight} /> Highlight planes
+                  </label>
+                )}
+              </Fragment>
             ))}
             <label className="check">
               <input type="checkbox" checked={s?.layers.imagery ?? true} disabled={!s?.hasImagery}
@@ -744,10 +789,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
             </label>
             {coastal && (
               <>
-                <label className="check">
-                  <input type="checkbox" checked={s?.layers.intertidal ?? true}
-                    onChange={(e) => engine()?.setLayers({ intertidal: e.target.checked })} /> Intertidal zone
-                </label>
                 <label className="check">
                   <input type="checkbox" checked={s?.layers.swash ?? true}
                     onChange={(e) => engine()?.setLayers({ swash: e.target.checked })} /> Wave runup

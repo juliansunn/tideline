@@ -443,6 +443,8 @@ const NO_MAP = { uGround: { value: null }, uGOn: { value: 0 }, uGSize: { value: 
 
 type Tile = {
   group: THREE.Group;
+  /** drivable roads (detailBuild.ts roadsOf), for the traffic layer */
+  roads?: Float32Array | null;
   /** metres per degree when built (the local frame can be re-centred) */
   scale: [number, number];
   /** what drew the ground at a few points when built (see groundSig) */
@@ -663,6 +665,7 @@ export class Detail {
     // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
     const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
     if (!this.scene.farField) return null;
+    tile.roads = out.roads;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
     const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;
     const tileSphere = new THREE.Sphere(new THREE.Vector3(tw / 2, 0, th / 2), Math.hypot(tw, th, 2000) / 2);
@@ -740,6 +743,19 @@ export class Detail {
       group.add(mesh);
     });
     return tile;
+  }
+
+  /** Every built tile's roads and where its frame is now: world = (ox + x·kx, oz + z·kz). */
+  roadTiles() {
+    const far = this.scene.farField, out: Array<{ key: string; roads: Float32Array; ox: number; oz: number; kx: number; kz: number }> = [];
+    if (!far) return out;
+    for (const [key, t] of this.tiles) {
+      if (!t.roads) continue;
+      const [x, y] = key.split('/').map(Number);
+      const [ox, oz] = far.toLocal(lonOf(x), latOf(y));
+      out.push({ key, roads: t.roads, ox, oz, kx: far.scale.x / t.scale[0], kz: far.scale.y / t.scale[1] });
+    }
+    return out;
   }
 
   private drop(k: string) {
