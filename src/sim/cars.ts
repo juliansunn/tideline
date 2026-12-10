@@ -239,7 +239,7 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
     // Heights the worker couldn't sample: from the nearest that it could (bridges: between the ends).
     const ok = [...Array(n).keys()].filter((k) => Number.isFinite(raw[k * 3 + 1]));
     for (let k = 0; k < n; k++) {
-      if (Number.isFinite(raw[k * 3 + 1]) && !bridge) continue;
+      if (Number.isFinite(raw[k * 3 + 1])) continue; // bridges: the deck's height (roadsOf)
       if (bridge && ok.length) {
         const h0 = raw[ok[0] * 3 + 1], h1 = raw[ok[ok.length - 1] * 3 + 1];
         raw[k * 3 + 1] = Math.max(raw[k * 3 + 1] || 0, h0 + ((h1 - h0) * k) / Math.max(1, n - 1));

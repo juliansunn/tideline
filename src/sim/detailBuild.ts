@@ -193,16 +193,18 @@ export type BuildInput = {
 /** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none) */
 export type Buildings = { position: Float32Array; normal: Float32Array; color: Float32Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Float32Array };
 export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32Array; aRank: Float32Array };
-/** Streetlights: x, ground, z, code per lamp (code: pool radius in m, negative for sodium orange). */
+/** Streetlights: x, ground, z, code per lamp (code: pool radius in m, negative for sodium orange);
+ *  lampArm: per lamp, the unit direction (x, z) from the road out to its pole. */
 /** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
 /** roads: drivable roads for the traffic layer (roadsOf), packed. */
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null };
+export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
   ...(o.buildings ? Object.values(o.buildings) : []),
   ...o.trees.flatMap((t) => (t ? Object.values(t) : [])),
   ...(o.lamps ? [o.lamps] : []),
+  ...(o.lampArm ? [o.lampArm] : []),
   ...(o.roads ? [o.roads] : []),
   ...(o.roofAtlas ? [o.roofAtlas.data] : []),
 ].map((a) => a.buffer);
@@ -221,6 +223,27 @@ type Sink = {
   pos: number[]; col: number[]; fac: number[]; gnd: number[]; anc: number[]; siz: number[];
 };
 
+/** A bridge's deck height (m) at each point of its line (tile units in line,
+ *  metres in M): straight between the heights of the ground at its two ends
+ *  (one end in the next tile: level with the other), at the real height on
+ *  one of the big bridges, never under the ground. Shared by the decks drawn
+ *  (addBridges) and the cars on them (roadsOf), so cars ride on the deck. */
+function deckOf(line: Pt[], M: { x: number; y: number }[], ext: number, ground: Sink['ground'], laid: Laid[]) {
+  const g = (q: Pt) => ground(q.x, q.y, ext);
+  const inside = (q: Pt) => q.x > 8 && q.y > 8 && q.x < ext - 8 && q.y < ext - 8;
+  const end = (q: Pt) => (inside(q) ? Math.max(0.5, g(q) ?? 0.5) + 0.3 : null);
+  let h0 = end(line[0]), h1 = end(line[line.length - 1]);
+  h0 ??= h1 ?? 6; h1 ??= h0;
+  const at = [0];
+  for (let j = 1; j < M.length; j++) at.push(at[j - 1] + Math.hypot(M[j].x - M[j - 1].x, M[j].y - M[j - 1].y));
+  const len = at[at.length - 1] || 1;
+  const deck = M.map((q, j) => {
+    const own = h0 + ((h1 - h0) * at[j]) / len, b = onBigBridge(laid, q.x, q.y);
+    return Math.max(b ? b.h * b.w + own * (1 - b.w) : own, (g(line[j]) ?? -Infinity) + 0.3);
+  });
+  return { at, len, deck };
+}
+
 /** Bridges from the OpenMapTiles transportation layer as decks in the air:
  *  a deck as wide as the road (roads.ts), parapets, and piers where it's high
  *  over the ground or water. The deck runs straight between the heights of the
@@ -234,7 +257,6 @@ function addBridges(vt: VectorTile | null, k: Sink, laid: Laid[] = []) {
   const add = (x: number, y: number, z: number, deck: number, c: readonly number[], ax: number, az: number, size: number) => {
     k.pos.push(x, y, z); k.col.push(c[0], c[1], c[2]); k.fac.push(-1, -1); k.gnd.push(deck); k.anc.push(ax, az); k.siz.push(-size);
   };
-  const inside = (q: Pt) => q.x > 8 && q.y > 8 && q.x < ext - 8 && q.y < ext - 8;
   for (let i = 0; i < tl.length; i++) {
     const f = tl.feature(i);
     if (f.type !== 2) continue;
@@ -248,19 +270,8 @@ function addBridges(vt: VectorTile | null, k: Sink, laid: Laid[] = []) {
     for (const line of f.loadGeometry() as Pt[][]) {
       if (line.length < 2) continue;
       const g = (q: Pt) => ground(q.x, q.y, ext);
-      const end = (q: Pt) => (inside(q) ? Math.max(0.5, g(q) ?? 0.5) + 0.3 : null);
-      let h0 = end(line[0]), h1 = end(line[line.length - 1]);
-      h0 ??= h1 ?? 6; h1 ??= h0;
       const M = line.map((q) => ({ x: mx(q.x, ext), y: mz(q.y, ext) }));
-      const at = [0];
-      for (let j = 1; j < M.length; j++) at.push(at[j - 1] + Math.hypot(M[j].x - M[j - 1].x, M[j].y - M[j - 1].y));
-      const len = at[at.length - 1] || 1;
-      // On one of the big bridges (bigBridges.ts) the deck is at its real height.
-      const big = M.map((q) => onBigBridge(laid, q.x, q.y));
-      const deck = M.map((_, j) => {
-        const own = h0 + ((h1 - h0) * at[j]) / len, b = big[j];
-        return Math.max(b ? b.h * b.w + own * (1 - b.w) : own, (g(line[j]) ?? -Infinity) + 0.3);
-      });
+      const { at, len, deck } = deckOf(line, M, ext, ground, laid);
       const Lf = offsetLine(M, half), Rt = offsetLine(M, -half);
       const mid = M[Math.floor(M.length / 2)];
       const size = Math.max(15, Math.min(len, 200) * 0.5);
@@ -400,11 +411,11 @@ export const MAX_LAMPS = 8000;
 /** Streetlights along the tile's roads: spaced by class, staggered both sides
  *  on wide roads, one side on small ones, at the road's edge; none in
  *  tunnels, on tracks and paths, or in the water. */
-export function lampsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground']): Float32Array | null {
+export function lampsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground']): { lamps: Float32Array; arm: Float32Array } | null {
   const tl = vt?.layers.transportation;
   if (!tl) return null;
   const ext = tl.extent, tw = mx(ext, ext), th = mz(ext, ext);
-  const out: number[] = [];
+  const out: number[] = [], arm: number[] = [];
   for (let i = 0; i < tl.length && out.length < MAX_LAMPS * 4; i++) {
     const f = tl.feature(i);
     if (f.type !== 2) continue;
@@ -436,12 +447,13 @@ export function lampsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
           const g = ground((x / tw) * ext, (z / th) * ext, ext);
           if (g == null || g < 0.3) continue;
           out.push(x, g, z, sodium ? -pool : pool);
+          arm.push(uy * side, -ux * side);
         }
         walked += len;
       }
     }
   }
-  return out.length ? new Float32Array(out) : null;
+  return out.length ? { lamps: new Float32Array(out), arm: new Float32Array(arm) } : null;
 }
 
 /** Road classes the traffic layer drives on (index = code in roadsOf's output). */
@@ -451,7 +463,7 @@ export const ROAD_CLASSES = ['motorway', 'trunk', 'primary', 'secondary', 'terti
  *  points inside the tile: [n, class code, oneway (1, 0, -1), width (m),
  *  bridge (0/1), seed (0..1), then n × (x, ground or NaN, z)] after another.
  *  No tunnels, service roads, tracks or unpaved lanes. */
-export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground']): Float32Array | null {
+export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground'], laid: Laid[] = []): Float32Array | null {
   const tl = vt?.layers.transportation;
   if (!tl) return null;
   const ext = tl.extent, tw = mx(ext, ext), th = mz(ext, ext);
@@ -473,13 +485,16 @@ export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
     const seed = hash(i * 7.31 + tl.length * 0.17);
     for (const line of f.loadGeometry() as Pt[][]) {
       const M = line.map((q) => ({ x: mx(q.x, ext), y: mz(q.y, ext) }));
-      // Runs of segments whose middles are in this tile (the buffer is the neighbour's).
-      let run: Pt[] = [];
+      // On a bridge: the drawn deck's heights (addBridges), not the ground or water under it.
+      const deck = bridge && line.length >= 2 ? deckOf(line, M, ext, ground, laid).deck : null;
+      // Runs of segments whose middles are in this tile (the buffer is the neighbour's), as point indices.
+      let run: number[] = [];
       const flush = () => {
         if (run.length >= 2) {
           out.push(run.length, code, oneway, st.w, bridge, seed);
-          for (const q of run) {
-            const g = ground((q.x / tw) * ext, (q.y / th) * ext, ext);
+          for (const j of run) {
+            const q = M[j];
+            const g = deck ? deck[j] : ground((q.x / tw) * ext, (q.y / th) * ext, ext);
             out.push(q.x, g ?? NaN, q.y);
           }
         }
@@ -487,7 +502,7 @@ export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
       };
       for (let j = 0; j < M.length - 1; j++) {
         const a = M[j], b = M[j + 1];
-        if (inside((a.x + b.x) / 2, (a.y + b.y) / 2)) { if (!run.length) run.push(a); run.push(b); }
+        if (inside((a.x + b.x) / 2, (a.y + b.y) / 2)) { if (!run.length) run.push(j); run.push(j + 1); }
         else flush();
       }
       flush();
@@ -543,7 +558,7 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
 
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
-  const out: BuildOutput = { buildings: null, trees: [], lamps: null, roofAtlas: null, roads: null };
+  const out: BuildOutput = { buildings: null, trees: [], lamps: null, lampArm: null, roofAtlas: null, roads: null };
   const vt = inp.osm ? new VectorTile(new PbfReader(new Uint8Array(inp.osm))) : null;
   const ov = inp.overture ? new VectorTile(new PbfReader(new Uint8Array(inp.overture))) : null;
   const lon0 = lonOf(x), lat0 = latOf(y), lon1 = lonOf(x + 1), lat1 = latOf(y + 1);
@@ -701,8 +716,10 @@ export function buildTile(inp: BuildInput): BuildOutput {
     for (const p of piers) for (const q of p.ring) { u0 = Math.min(u0, q.x / pierExt); u1 = Math.max(u1, q.x / pierExt); v0 = Math.min(v0, q.y / pierExt); v1 = Math.max(v1, q.y / pierExt); }
     atlas.add(Math.max(0, u0), Math.max(0, v0), Math.min(1, u1), Math.min(1, v1), pv0, pos.length / 3, aImg);
   }
-  out.lamps = lampsOf(vt, mx, mz, ground);
-  out.roads = roadsOf(vt, mx, mz, ground);
+  const lamps = lampsOf(vt, mx, mz, ground);
+  out.lamps = lamps?.lamps ?? null;
+  out.lampArm = lamps?.arm ?? null;
+  out.roads = roadsOf(vt, mx, mz, ground, laid);
   if (pos.length) {
     const position = new Float32Array(pos);
     const roofUv = new Float32Array((pos.length / 3) * 2).fill(-1);
