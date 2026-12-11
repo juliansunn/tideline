@@ -5,6 +5,7 @@
 // neighbouring tile shifts the window by one tile (see Engine.shiftWorld).
 
 import { shiftGrid } from './shift';
+import { GRID_ENC, readGrid } from '../data/gridCodec';
 import { terrariumGrid } from './terrarium';
 import { budget } from './budget';
 import { landGrid, type WaterMask } from './terrain/waterMask';
@@ -114,7 +115,7 @@ export class World {
   }
 
   private url(kind: 'terrain' | 'imagery', i: number, j: number, coarse = false) {
-    return `/api/scene/${kind}?band=${this.opts.band}&i=${i}&j=${j}${coarse ? '&coarse=1' : ''}`;
+    return `/api/scene/${kind}?band=${this.opts.band}&i=${i}&j=${j}${coarse ? '&coarse=1' : ''}${kind === 'terrain' ? `&enc=${GRID_ENC}` : ''}`;
   }
 
   /** Fetch the coarse 3×3 block (fast: one small request). */
@@ -169,8 +170,8 @@ export class World {
         if (any) this.onChange({ elev: false, image: true });
       });
     }
-    const elev = await fetch(this.url('terrain', i, j, true), { signal: this.abort.signal }).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
-    if (elev) this.coarse.set(k, new Float32Array(elev));
+    const elev = await fetch(this.url('terrain', i, j, true), { signal: this.abort.signal }).then((r) => (r.ok ? readGrid(r) : null)).catch(() => null);
+    if (elev) this.coarse.set(k, elev);
     else {
       // No NOAA coverage here (inland): coarser global heights instead.
       const { dLon, dLat } = this.opts;
@@ -200,7 +201,7 @@ export class World {
         const r = await fetch(this.url('terrain', i, j), { signal: this.abort.signal });
         if (r.ok) {
           (r.headers.get('x-sources') ?? '').split('; ').filter(Boolean).forEach((s) => this.sources.add(s));
-          this.full.set(k, new Float32Array(await r.arrayBuffer()));
+          this.full.set(k, await readGrid(r));
         } else {
           // No NOAA coverage here: global ~15 m heights instead.
           const { dLon, dLat } = this.opts;

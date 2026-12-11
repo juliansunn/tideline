@@ -1,3 +1,4 @@
+import { gridBody } from '@/data/gridCodec';
 import { DEM_TILE_PX, demTile } from '@/data/scene';
 
 // NOAA land + seafloor elevation as quadtree terrain tiles: ?z=&x=&y= (Web
@@ -13,13 +14,15 @@ export async function GET(request: Request) {
   try {
     const t = await demTile(z, x, y);
     if (!t) return new Response('no NOAA elevation here', { status: 404, headers: { 'Cache-Control': 'public, s-maxage=2592000' } });
-    return new Response(t.grid.buffer as ArrayBuffer, {
+    const enc = await gridBody(request, t.grid, DEM_TILE_PX);
+    return new Response(enc.body, {
       headers: {
+        ...enc.headers,
         'Content-Type': 'application/octet-stream',
         'Cache-Control': 'public, max-age=604800, s-maxage=31536000, immutable',
         'X-Grid': `${DEM_TILE_PX}x${DEM_TILE_PX}`,
         'X-Sources': t.sources.join('; '),
-        'Access-Control-Expose-Headers': 'X-Grid, X-Sources',
+        'Access-Control-Expose-Headers': 'X-Grid, X-Sources, X-Encoding',
       },
     });
   } catch {

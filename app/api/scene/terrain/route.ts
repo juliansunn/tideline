@@ -1,5 +1,6 @@
 import { parseLatLon } from '@/data/geo';
 import { FetchError } from '@/data/net';
+import { gridBody } from '@/data/gridCodec';
 import { SCENE, gridTile, sceneElevation, sceneTile } from '@/data/scene';
 
 // Elevation tiles never change: cache at the CDN for 30 days.
@@ -23,13 +24,15 @@ export async function GET(request: Request) {
   }
   try {
     const { grid, sources } = await sceneElevation(tile, w, h);
-    return new Response(grid.buffer as ArrayBuffer, {
+    const enc = await gridBody(request, grid, w);
+    return new Response(enc.body, {
       headers: {
+        ...enc.headers,
         'Content-Type': 'application/octet-stream',
         'Cache-Control': 'public, max-age=86400, s-maxage=2592000, immutable',
         'X-Grid': `${w}x${h}`,
         'X-Sources': sources.join('; '),
-        'Access-Control-Expose-Headers': 'X-Grid, X-Sources',
+        'Access-Control-Expose-Headers': 'X-Grid, X-Sources, X-Encoding',
       },
     });
   } catch (err) {
