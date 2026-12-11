@@ -26,7 +26,7 @@ import { hostOf, loads, Cancelled } from '../loadQueue';
 import { lowMemory } from '../budget';
 import { gridMeshHeight } from '../meshHeight';
 import { stats } from '../stats';
-import { GRID_ENC, readGrid } from '../../data/gridCodec';
+import { NAIP_BLANK_BYTES, naipTileUrl } from '../../data/elevation';
 import type { FarField } from '../farField';
 import { tilesUrl } from '../labels';
 import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, mapCode, maskAt, type WaterMask } from './waterMask';
@@ -39,13 +39,13 @@ import {
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 // USGS imagery basemap to z16 (~2 m); z17 is NAIP (~0.5 m, 512 px) through
-// /api/closeup, slow when cold, so it's fetched last and the z16 tile fills
+// a direct NAIP export, slow when cold, so it's fetched last and the z16 tile fills
 // in meanwhile (and where NAIP has nothing).
 const IMAGERY = (z: number, x: number, y: number) =>
-  z <= 16 ? `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}` : `/api/closeup?x=${x}&y=${y}`;
+  z <= 16 ? `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}` : naipTileUrl(z, x, y);
 const ROOT_Z = 2;
 // NOAA coastal DEMs (CUDEM 1/9", ~3 m, land and seafloor) as z16 heights,
-// through /api/dem; asked for only where the z15 tile has low ground (they
+// fetched straight from NOAA in a tile worker; asked for only where the z15 tile has low ground (they
 // cover the coast). Cells NOAA lacks are filled from the z15 tile.
 const NOAA_Z = 16;
 const NOAA_BELOW_M = 100;
@@ -305,10 +305,9 @@ function rectIn(t: { z: number; x: number; y: number }, a: { z: number; x: numbe
   return out.set((t.x - a.x * k) * s, (t.y - a.y * k) * s, s);
 }
 
-function dem(t: { z: number; x: number; y: number }): Promise<Float32Array | null> {
-  return fetch(`/api/dem?z=${t.z}&x=${t.x}&y=${t.y}&enc=${GRID_ENC}`)
-    .then((r) => (r.ok ? readGrid(r) : null))
-    .then((g) => (g && g.length === TILE_PX * TILE_PX ? g : null))
+function dem(w: Workers, t: { z: number; x: number; y: number }): Promise<Float32Array | null> {
+  return w.run({ kind: 'dem', z: t.z, x: t.x, y: t.y })
+    .then((r) => (r.elev && r.elev.length === TILE_PX * TILE_PX ? r.elev : null))
     .catch(() => null);
 }
 function minOf(e: Float32Array) { let m = Infinity; for (let i = 0; i < e.length; i++) if (e[i] < m) m = e[i]; return m; }
@@ -717,23 +716,23 @@ export class QuadTerrain {
     const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, async () => {
       // Roads (roads.ts) are painted onto the imagery in the worker.
       const roads = this.roads && t.z >= ROAD_MIN_Z ? await this.vectorTiles : undefined;
-      return (await this.workers.run({ kind: 'image', url, z: t.z, x: t.x, y: t.y, roads })).img ?? null;
+      return (await this.workers.run({ kind: 'image', url, z: t.z, x: t.x, y: t.y, roads, minBytes: t.z > 16 ? NAIP_BLANK_BYTES : 0 })).img ?? null;
     });
     const tp: Promise<Float32Array | null> = t.z <= ELEV_MAX_Z
       ? loads.add(`qt:t:${t.key}`, 's3.amazonaws.com', prio, () => this.workers.run({ kind: 'terrarium', url: TERRAIN(t.z, t.x, t.y) }).then((r) => r.elev ?? null))
       : Promise.resolve(null);
     const np: Promise<Float32Array | null> = t.z === NOAA_Z
-      ? loads.add(`qt:n:${t.key}`, 'local', prio, () => {
+      ? loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => {
         // Decided when it starts, by when the z15 heights are usually in.
         const up = this.get(ELEV_MAX_Z, t.x >> (t.z - ELEV_MAX_Z), t.y >> (t.z - ELEV_MAX_Z));
         if (up?.elev && up.minE > NOAA_BELOW_M) return Promise.resolve(null);
-        return dem(t);
+        return dem(this.workers, t);
       })
       : Promise.resolve(null);
     const simNoaa: Promise<Float32Array | null> = t.z === SIM_Z
       ? tp.then((e) => {
         if (!e || minOf(e) > NOAA_BELOW_M) return null;
-        return loads.add(`qt:n:${t.key}`, 'local', prio, () => dem(t));
+        return loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => dem(this.workers, t));
       }).catch(() => null)
       : Promise.resolve(null);
     // Imagery on its own track: the shape draws once the heights are in, and

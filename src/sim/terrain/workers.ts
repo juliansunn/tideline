@@ -5,17 +5,22 @@
 import { decodeTerrarium } from './decode';
 import { waterMask, type WaterMask } from './waterMask';
 import { paintGround } from '../groundPaint';
+import { elevationJob, isElevationJob, type ElevationJob } from './elevationJobs';
 
 export type TileJob = {
   kind: 'terrarium' | 'water' | 'image'; url: string; z?: number; x?: number; y?: number;
   /** image: the vector tile URL template to paint roads from (none: no roads) */
   roads?: string;
+  /** image: smaller bodies are a service's blank "no imagery" tile (NAIP outside coverage) */
+  minBytes?: number;
 };
-export type TileResult = { elev?: Float32Array; water?: WaterMask; img?: ImageBitmap };
+export type TileResult = { elev?: Float32Array; water?: WaterMask; img?: ImageBitmap; sources?: string[] };
+export type AnyJob = TileJob | ElevationJob;
 
-async function mainThread(msg: TileJob): Promise<TileResult> {
+async function mainThread(msg: AnyJob): Promise<TileResult> {
+  if (isElevationJob(msg)) return elevationJob(msg).catch(() => ({}));
   if (msg.kind === 'image') {
-    const img = await bitmap(msg.url);
+    const img = await bitmap(msg.url, msg.minBytes);
     return { img: img && msg.roads ? await paintGround(img, msg.roads, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0) : img ?? undefined };
   }
   if (msg.kind === 'water') return { water: (await waterMask(msg.url, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0)) ?? undefined };
@@ -30,7 +35,7 @@ export class Workers {
   private id = 0;
   private waiting = new Map<number, (v: TileResult) => void>();
   constructor(private max = 4) {}
-  run(msg: TileJob): Promise<TileResult> {
+  run(msg: AnyJob): Promise<TileResult> {
     if (typeof Worker === 'undefined') return mainThread(msg); // same code, on this thread
     if (!this.pool.length) for (let i = 0; i < Math.max(Math.min(2, this.max), Math.min(this.max, (navigator.hardwareConcurrency ?? 4) >> 1)); i++) {
       const w = new Worker(new URL('./tileWorker.ts', import.meta.url), { type: 'module' });
@@ -47,14 +52,20 @@ export class Workers {
     const w = this.pool[this.next++ % this.pool.length];
     return new Promise<TileResult>((res) => { this.waiting.set(id, res); w.postMessage({ id, ...msg }); });
   }
-  dispose() { for (const w of this.pool) w.terminate(); this.pool = []; }
+  dispose() {
+    for (const w of this.pool) w.terminate();
+    this.pool = [];
+    for (const done of this.waiting.values()) done({}); // nothing left hanging on a terminated worker
+    this.waiting.clear();
+  }
 }
 
-async function bitmap(url: string): Promise<ImageBitmap | null> {
+async function bitmap(url: string, minBytes = 0): Promise<ImageBitmap | null> {
   try {
     const r = await fetch(url);
     if (!r.ok) return null;
-    return await createImageBitmap(await r.blob());
+    const blob = await r.blob();
+    return blob.size < minBytes ? null : await createImageBitmap(blob);
   } catch {
     return null;
   }

@@ -4,12 +4,23 @@
 import { decodeTerrarium } from './decode';
 import { waterMask } from './waterMask';
 import { paintGround } from '../groundPaint';
-import type { TileJob } from './workers';
+import type { AnyJob, TileJob } from './workers';
+import { elevationJob, isElevationJob } from './elevationJobs';
 
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
 
-self.onmessage = async (e: MessageEvent<TileJob & { id: number }>) => {
-  const { id, kind, url, z = 0, x = 0, y = 0, roads } = e.data;
+self.onmessage = async (e: MessageEvent<AnyJob & { id: number }>) => {
+  const { id } = e.data;
+  if (isElevationJob(e.data)) {
+    try {
+      const r = await elevationJob(e.data);
+      if (!r.elev && !r.img) return post({ id, none: true });
+      return post({ id, ...r }, r.elev ? [r.elev.buffer] : r.img ? [r.img] : []);
+    } catch {
+      return post({ id, none: true });
+    }
+  }
+  const { kind, url, z = 0, x = 0, y = 0, roads, minBytes = 0 } = e.data as TileJob;
   try {
     if (kind === 'terrarium') {
       const r = await fetch(url);
@@ -19,8 +30,9 @@ self.onmessage = async (e: MessageEvent<TileJob & { id: number }>) => {
     }
     if (kind === 'image') {
       const r = await fetch(url);
-      if (!r.ok) return post({ id, none: true });
-      let img = await createImageBitmap(await r.blob());
+      const blob = r.ok ? await r.blob() : null;
+      if (!blob || blob.size < minBytes) return post({ id, none: true });
+      let img = await createImageBitmap(blob);
       if (roads) img = await paintGround(img, roads, z, x, y); // enhanced, sports grounds and roads painted on
       return post({ id, img }, [img]);
     }
