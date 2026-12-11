@@ -5,7 +5,7 @@
 // neighbouring tile shifts the window by one tile (see Engine.shiftWorld).
 
 import { shiftGrid } from './shift';
-import { GRID_ENC, readGrid } from '../data/gridCodec';
+import { Workers } from './terrain/workers';
 import { terrariumGrid } from './terrarium';
 import { budget } from './budget';
 import { landGrid, type WaterMask } from './terrain/waterMask';
@@ -13,7 +13,7 @@ import { landGrid, type WaterMask } from './terrain/waterMask';
 /** Zoom of the water map tiles the window's land grid comes from (~15 m per mask pixel). */
 const LAND_Z = 13;
 
-export const TILE = { w: 960, h: 640 }; // cells per tile from /api/scene/terrain
+export const TILE = { w: 960, h: 640 }; // cells per tile (SCENE in data/grid.ts)
 /** Window tiles in flight. These take seconds each on a cold server; over plain
  *  http (HTTP/1.1: next dev) the browser has 6 connections to the site, and
  *  8 of these held them all, so worker scripts, canopy and close-up imagery
@@ -24,7 +24,7 @@ const MAX_TILES = budget.worldTiles;
 /** With a height source: how long a window tile waits for all its heights before it takes what's in. */
 const SAMPLE_WAIT_MS = 20_000;
 
-/** Heights for the window from somewhere other than /api/scene/terrain: the
+/** Heights for the window from somewhere other than the NOAA window tiles: the
  *  quadtree terrain's tiles (see Scene.quadTerrain). Then the window is only
  *  the coast simulation's grid: it fetches no terrain or imagery of its own. */
 export interface HeightSource {
@@ -78,8 +78,8 @@ export class World {
   private queue: string[] = [];
   private inflight = new Set<string>();
   private disposed = false;
-  /** Cancels this window's downloads on dispose (a remount, a new place): they'd hold connections otherwise. */
-  private abort = new AbortController();
+  /** Fetch NOAA heights and USGS imagery straight from those services (elevationJobs.ts), off the main thread. */
+  private workers = new Workers(2);
 
   constructor(readonly opts: WorldOpts) {
     const r = opts.res;
@@ -112,10 +112,6 @@ export class World {
   bbox(): [number, number, number, number] {
     const { dLon, dLat } = this.opts;
     return [(this.ci - 1) * dLon, (this.cj - 1) * dLat, (this.ci + 2) * dLon, (this.cj + 2) * dLat];
-  }
-
-  private url(kind: 'terrain' | 'imagery', i: number, j: number, coarse = false) {
-    return `/api/scene/${kind}?band=${this.opts.band}&i=${i}&j=${j}${coarse ? '&coarse=1' : ''}${kind === 'terrain' ? `&enc=${GRID_ENC}` : ''}`;
   }
 
   /** Fetch the coarse 3×3 block (fast: one small request). */
@@ -160,7 +156,7 @@ export class World {
     if (this.coarse.has(k)) return;
     if (!this.coarseImg.has(k) && !this.src) {
       this.coarseImg.set(k, null);
-      void this.bitmap(this.url('imagery', i, j, true)).then((img) => {
+      void this.image(i, j, true).then((img) => {
         if (!img || this.disposed) return;
         this.coarseImg.set(k, img);
         let any = false;
@@ -170,7 +166,7 @@ export class World {
         if (any) this.onChange({ elev: false, image: true });
       });
     }
-    const elev = await fetch(this.url('terrain', i, j, true), { signal: this.abort.signal }).then((r) => (r.ok ? readGrid(r) : null)).catch(() => null);
+    const elev = await this.workers.run({ kind: 'grid', band: this.opts.band, i, j, coarse: true }).then((r) => r.elev ?? null).catch(() => null);
     if (elev) this.coarse.set(k, elev);
     else {
       // No NOAA coverage here (inland): coarser global heights instead.
@@ -180,14 +176,9 @@ export class World {
     }
   }
 
-  private async bitmap(url: string): Promise<ImageBitmap | null> {
-    try {
-      const r = await fetch(url, { signal: this.abort.signal });
-      if (!r.ok) return null;
-      return await createImageBitmap(await r.blob());
-    } catch {
-      return null;
-    }
+  private async image(i: number, j: number, coarse = false): Promise<ImageBitmap | null> {
+    if (this.disposed) return null;
+    return (await this.workers.run({ kind: 'gridImage', band: this.opts.band, i, j, coarse }).catch(() => ({ img: undefined }))).img ?? null;
   }
 
   /** kind t = terrain, i = imagery. */
@@ -198,21 +189,22 @@ export class World {
     this.inflight.add(id);
     try {
       if (kind === 't') {
-        const r = await fetch(this.url('terrain', i, j), { signal: this.abort.signal });
-        if (r.ok) {
-          (r.headers.get('x-sources') ?? '').split('; ').filter(Boolean).forEach((s) => this.sources.add(s));
-          this.full.set(k, await readGrid(r));
+        const r = await this.workers.run({ kind: 'grid', band: this.opts.band, i, j });
+        if (this.disposed) return;
+        if (r.elev) {
+          r.sources?.forEach((s) => this.sources.add(s));
+          this.full.set(k, r.elev);
         } else {
           // No NOAA coverage here: global ~15 m heights instead.
           const { dLon, dLat } = this.opts;
           const g = await terrariumGrid([i * dLon, j * dLat, (i + 1) * dLon, (j + 1) * dLat], TILE.w, TILE.h);
-          if (!g) throw new Error('terrain ' + r.status);
+          if (!g) throw new Error('no terrain');
           this.sources.add('AWS Terrain Tiles');
           this.full.set(k, g);
         }
         this.trim(this.full);
       } else {
-        this.imgs.set(k, await this.bitmap(this.url('imagery', i, j)));
+        this.imgs.set(k, await this.image(i, j));
         this.trim(this.imgs);
       }
     } catch {
@@ -472,6 +464,6 @@ export class World {
     this.src?.want([]);
     this.disposed = true;
     this.queue = [];
-    this.abort.abort();
+    this.workers.dispose();
   }
 }

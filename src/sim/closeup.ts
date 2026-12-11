@@ -1,7 +1,7 @@
 // Close-up aerial imagery for the explore window: sharper tiles around what
 // the camera looks at, laid over the window's own imagery (~4 m/px).
 //   level 0: USGS imagery basemap z16 (~1.9 m/px), 8×8 tiles (~4 km)
-//   level 1: USGS NAIP z17 at 512 px (~0.5 m/px), 4×4 tiles (~1 km), via /api/closeup
+//   level 1: USGS NAIP z17 at 512 px (~0.5 m/px), 4×4 tiles (~1 km), fetched directly
 // Each level is a GPU atlas addressed toroidally (tile x mod N, y mod N), so
 // re-centring only loads the new tiles; a tile is copied in on the GPU when
 // it arrives and fades in (slower near the eye). The terrain shader shows a
@@ -15,6 +15,7 @@ import { gpuOnlyTex } from './gpuOnly';
 import { tilesUrl } from './labels';
 import { roadsWanted } from './roads';
 import { Workers } from './terrain/workers';
+import { NAIP_BLANK_BYTES, naipTileUrl } from '../data/elevation';
 
 /** Per-tile fade-in: slower for the tiles nearest the eye (most magnified, most
  *  visible), quicker for the outer ones. */
@@ -100,7 +101,7 @@ export class CloseUp {
     };
     this.levels = [
       mk(16, small ? 6 : 8, 256, 6000, 6, (x, y) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/16/${y}/${x}`),
-      mk(17, 4, 512, 1500, 2, (x, y) => `/api/closeup?x=${x}&y=${y}`),
+      mk(17, 4, 512, 1500, 2, (x, y) => naipTileUrl(17, x, y)),
     ];
     const u = scene.shared;
     this.levels.forEach((L, i) => {
@@ -174,7 +175,7 @@ export class CloseUp {
     };
     loads.add(`close:${L.z}/${k}`, hostOf(url), prio, async () => {
       const roads = (await this.vectorTiles) ?? undefined;
-      const r = await this.workers.run({ kind: 'image', url: new URL(url, location.href).href, z: L.z, x: tx, y: ty, roads });
+      const r = await this.workers.run({ kind: 'image', url: new URL(url, location.href).href, z: L.z, x: tx, y: ty, roads, minBytes: L.z > 16 ? NAIP_BLANK_BYTES : 0 });
       if (!r.img) throw new Error('no imagery');
       return r.img;
     })
