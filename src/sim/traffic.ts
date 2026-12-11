@@ -681,10 +681,9 @@ class PlaneCard {
     const p = t?.info;
     if (p && !this.info.has(id)) {
       this.info.set(id, 'loading');
-      const q = new URLSearchParams({ hex: p.id });
-      if (/^[A-Za-z0-9]{2,8}$/.test(p.call)) q.set('call', p.call);
-      fetch(`/api/traffic/info?${q}`, { signal: this.off.signal })
-        .then((r) => (r.ok ? (r.json() as Promise<Info>) : null))
+      // adsbdb straight from the browser (src/data/aircraftInfo.ts).
+      import('../data/aircraftInfo').then((m) => m.aircraftInfo(p.id, /^[A-Za-z0-9]{2,8}$/.test(p.call) ? p.call : null) as Promise<Info | null>)
+        .then((i) => (this.off.signal.aborted ? Promise.reject(new Error('closed')) : i))
         .then((i) => { this.info.set(id, i ?? { aircraft: null, route: null }); if (this.selected === id) this.fill(true); })
         .catch(() => { this.info.set(id, { aircraft: null, route: null }); if (this.selected === id) this.fill(true); });
     }

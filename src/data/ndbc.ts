@@ -2,9 +2,8 @@
 // published there under their NDBC ids).
 
 import type { BuoyReading, Partition } from '@/sim/types';
-import { FetchError, getText } from './net';
+import { FetchError, getText, ndbcUrl } from './net';
 
-const NDBC_URL = 'https://www.ndbc.noaa.gov/data/realtime2/';
 
 const num = (v: string | undefined): number | null => {
   if (v === undefined || v === 'MM' || v === '') return null;
@@ -91,8 +90,8 @@ export async function latestWaves(buoys: string[]): Promise<BuoyReading> {
   for (const buoy of buoys) {
     try {
       const [obs, spec] = await Promise.all([
-        getText(`${NDBC_URL}${buoy}.txt`).then(parseNdbc),
-        getText(`${NDBC_URL}${buoy}.spec`, { retries: 0 }).then(parseSpec).catch(() => null),
+        getText(ndbcUrl(`${buoy}.txt`)).then(parseNdbc),
+        getText(ndbcUrl(`${buoy}.spec`), { retries: 0 }).then(parseSpec).catch(() => null),
       ]);
       // The spectral summary only counts if it's from about the same time.
       const parts = spec && obs && Math.abs(spec.observed - obs.observed) < 3 * 3600 ? { swell: spec.swell, wind_sea: spec.wind_sea } : {};

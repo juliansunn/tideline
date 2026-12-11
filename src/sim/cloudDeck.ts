@@ -137,9 +137,9 @@ export class CloudDeck {
   private async fetch(lat: number, lon: number) {
     this.loading = true;
     try {
-      const r = await fetch(`/api/weather?lat=${lat.toFixed(3)}&lon=${lon.toFixed(3)}`);
-      if (!r.ok) throw new Error(String(r.status));
-      const g = (await r.json()) as WeatherGrid;
+      // Open-Meteo straight from the browser, on the same 0.25° snap the server used.
+      const { weatherGrid, snapCentre } = await import('../data/weatherGrid');
+      const g = (await weatherGrid(snapCentre(+lat.toFixed(3)), snapCentre(+lon.toFixed(3)))) as WeatherGrid;
       if (!g.times?.length) throw new Error('empty');
       this.grid = g;
       this.frame = new Float32Array(g.n * g.n * 4);

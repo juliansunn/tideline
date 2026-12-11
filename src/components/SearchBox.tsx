@@ -37,9 +37,9 @@ export default function SearchBox({ autoFocus = false, onPick }: { autoFocus?: b
     const timer = query.length >= 3 ? setTimeout(async () => {
       setBusy(true);
       try {
-        const res = await fetch(`/api/geocode?q=${encodeURIComponent(query)}`);
-        const body = (await res.json()) as { results: Array<{ name: string; detail: string; lat: number; lon: number }> };
-        if (!stale) setRemote(body.results.map((r) => ({ ...r, kind: 'place' as const })));
+        const { geocode } = await import('@/data/geocode');
+        const results = await geocode(query);
+        if (!stale) setRemote(results.map((r) => ({ ...r, kind: 'place' as const })));
       } catch {
         if (!stale) setRemote([]);
       } finally {
