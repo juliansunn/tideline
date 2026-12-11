@@ -152,6 +152,8 @@ type Lane = {
   /** points (tile-local metres; y: ground in metres) and distance along at each */
   pts: Float32Array; cum: Float32Array; L: number;
   bridge: boolean; seed: number;
+  /** on a bridge: the deck's heights as built (pts' y is lifted from these, as the deck's drawing is: BUILDING_VS) */
+  deck: Float32Array | null;
   /** bounds (tile-local) */
   x0: number; z0: number; x1: number; z1: number;
   /** cars on it now, how far the loop has slid (m), its speed (m/s) */
@@ -272,7 +274,7 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
           const s = cum[k] - SETBACK;
           if (s > 4 && (!stops.length || s > stops[stops.length - 1].s + 8)) stops.push({ s, kind, phase: ax > 0.707 ? 0 : 1, offset: jn.offset });
         }
-        lanes.push({ cls: code, pts, cum, L: cum[n - 1], bridge, seed: hash(seed * 97 + j * 13 + dir), x0, z0, x1, z1, n: 0, v: 0, stops, cars: [] });
+        lanes.push({ cls: code, pts, cum, L: cum[n - 1], bridge, deck: bridge ? pts.filter((_, q) => q % 3 === 1) : null, seed: hash(seed * 97 + j * 13 + dir), x0, z0, x1, z1, n: 0, v: 0, stops, cars: [] });
       }
     }
   }
@@ -446,10 +448,11 @@ export class Cars {
     const tile = this.tiles.get(best.key)! as RoadTile & { grounded?: number };
     tile.grounded = performance.now();
     for (const l of tile.lanes) {
-      if (l.bridge) continue;
       for (let k = 0; k < l.pts.length / 3; k++) {
         const g = sc.groundAt(best.ox + l.pts[k * 3] * best.kx, best.oz + l.pts[k * 3 + 2] * best.kz);
-        if (g !== null && Number.isFinite(g)) l.pts[k * 3 + 1] = g;
+        if (g === null || !Number.isFinite(g)) continue;
+        // A deck is drawn never under the drawn ground (BUILDING_VS): its cars likewise, so they stay on it, not inside.
+        l.pts[k * 3 + 1] = l.deck ? Math.max(l.deck[k], g + 0.25) : g;
       }
     }
   }
