@@ -26,6 +26,7 @@ import { hostOf, loads, Cancelled } from '../loadQueue';
 import { lowMemory } from '../budget';
 import { gridMeshHeight } from '../meshHeight';
 import { stats } from '../stats';
+import { GRID_ENC, readGrid } from '../../data/gridCodec';
 import type { FarField } from '../farField';
 import { tilesUrl } from '../labels';
 import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, mapCode, maskAt, type WaterMask } from './waterMask';
@@ -305,9 +306,9 @@ function rectIn(t: { z: number; x: number; y: number }, a: { z: number; x: numbe
 }
 
 function dem(t: { z: number; x: number; y: number }): Promise<Float32Array | null> {
-  return fetch(`/api/dem?z=${t.z}&x=${t.x}&y=${t.y}`)
-    .then((r) => (r.ok ? r.arrayBuffer() : null))
-    .then((b) => (b && b.byteLength === TILE_PX * TILE_PX * 4 ? new Float32Array(b) : null))
+  return fetch(`/api/dem?z=${t.z}&x=${t.x}&y=${t.y}&enc=${GRID_ENC}`)
+    .then((r) => (r.ok ? readGrid(r) : null))
+    .then((g) => (g && g.length === TILE_PX * TILE_PX ? g : null))
     .catch(() => null);
 }
 function minOf(e: Float32Array) { let m = Infinity; for (let i = 0; i < e.length; i++) if (e[i] < m) m = e[i]; return m; }
