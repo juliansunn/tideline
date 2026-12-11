@@ -242,6 +242,28 @@ void main() {
 // pool of light on the ground (a flat disc that follows the drawn ground,
 // added on), and the lamp head, a dot at least ~2 px across, so streets
 // still read as strings of lights from far off. Night only.
+/** Past this (m) poles are gone (the heads stay). */
+const POLE_FAR = 600;
+/** A streetlight pole in its own frame (POLE_VS): x out from the road, the
+ *  head at the origin. Pole (y below 7.45), then arm and housing above. */
+function poleShape() {
+  const parts = [
+    [1.0, 0.16, 0, 7.44, 0.16], // pole: centre x, size x, y0, y1, size z
+    [0.5, 1.0, 7.5, 7.58, 0.1], // arm
+    [0.05, 0.5, 7.46, 7.62, 0.24], // housing
+  ].map(([cx, sx, y0, y1, sz]) => new THREE.BoxGeometry(sx, y1 - y0, sz).translate(cx, (y0 + y1) / 2, 0));
+  const pos: number[] = [], nor: number[] = [];
+  for (const b of parts) {
+    const nb = b.toNonIndexed();
+    pos.push(...(nb.getAttribute('position').array as Float32Array));
+    nor.push(...(nb.getAttribute('normal').array as Float32Array));
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  return g;
+}
+
 const LAMP_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
 in vec3 position;
 in vec4 aLamp;
@@ -264,7 +286,7 @@ void main() {
   vQ = position.xz;
   vec4 w;
   if (uHead > 0.5) {
-    w = vec4(base.x, g * uExag + 7.5, base.z, 1.0);
+    w = vec4(base.x, g * uExag + 7.3, base.z, 1.0); // under the housing (POLE_VS)
     vec2 d = w.xz - uEye.xz;
     w.y -= dot(d, d) / (2.0 * 6371000.0);
     float dist = length(w.xyz - uEye);
@@ -285,6 +307,58 @@ void main() {
   vPos = w.xyz;
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
+// Streetlight poles: a grey pole set back from the road's edge (aArm, unit, from
+// the road outward), an arm reaching back over the kerb and the lamp housing at
+// its end, under the glowing head (LAMP_VS). Day and night. Kept at least ~1 px
+// wide so they don't shimmer, and gone past a few hundred metres, where
+// they're under a pixel anyway.
+const POLE_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
+in vec3 position;
+in vec3 normal;
+in vec4 aLamp;
+in vec2 aArm;
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 modelMatrix;
+uniform float uPixelAngle;
+uniform vec2 uFadeR;
+uniform float uFade;
+out vec3 vPos;
+out vec3 vN;
+void main() {
+  vec4 base = modelMatrix * vec4(aLamp.x, 0.0, aLamp.z, 1.0);
+  float g = mapGround(base.xz, aLamp.y);
+  float dist = max(1.0, length(vec3(base.x, g * uExag + 4.0, base.z) - uEye));
+  float r = length(base.xz - uEye.xz);
+  float keep = (1.0 - smoothstep(${(POLE_FAR * 0.6).toFixed(1)}, ${POLE_FAR.toFixed(1)}, dist)) * (1.0 - smoothstep(uFadeR.x, uFadeR.y, r)) * smoothstep(0.0, 0.5, uFade);
+  if (keep <= 0.02) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+  // Thin parts (|x|, |z| under 0.2 m) widened to ~1 px.
+  float px = uPixelAngle * dist * 0.6;
+  vec3 p = position;
+  float wide = max(1.0, px / 0.07);
+  p.z *= wide;
+  if (p.y < 7.45) p.x = 1.0 + (p.x - 1.0) * wide; // the pole (the arm's length stays)
+  else p.y = 7.54 + (p.y - 7.54) * wide;
+  p.y *= keep;
+  vec2 u = aArm, v = vec2(-aArm.y, aArm.x);
+  vec2 xz = u * p.x + v * p.z;
+  vec4 w = modelMatrix * vec4(aLamp.x + xz.x, g * uExag + p.y, aLamp.z + xz.y, 1.0);
+  vec2 d = w.xz - uEye.xz;
+  w.y -= dot(d, d) / (2.0 * 6371000.0);
+  vPos = w.xyz;
+  vN = vec3(u * normal.x + v * normal.z, normal.y).xzy;
+  gl_Position = projectionMatrix * viewMatrix * w;
+}`;
+const POLE_FS = /* glsl */ `${COMMON}
+in vec3 vPos;
+in vec3 vN;
+out highp vec4 fragColor;
+${LIT}
+void main() {
+  vec3 col = litColor(vec3(0.22, 0.23, 0.24), normalize(vN));
+  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+}`;
+
 const LAMP_FS = /* glsl */ `${COMMON}
 in vec2 vQ;
 in vec3 vCol;
@@ -695,6 +769,21 @@ export class Detail {
       }
       m.uniforms.uRoofTex = { value: tile.tex };
       m.uniforms.uRoofOn = { value: tile.tex ? 1 : 0 };
+      mats.push(m);
+      const mesh = new THREE.Mesh(g, m);
+      mesh.frustumCulled = false;
+      group.add(mesh);
+    }
+    if (out.lamps && out.lampArm) {
+      const shape = poleShape();
+      const g = new THREE.InstancedBufferGeometry();
+      g.setAttribute('position', shape.getAttribute('position'));
+      g.setAttribute('normal', shape.getAttribute('normal'));
+      g.setAttribute('aLamp', new THREE.InstancedBufferAttribute(out.lamps.slice(), 4));
+      g.setAttribute('aArm', new THREE.InstancedBufferAttribute(out.lampArm, 2));
+      g.instanceCount = out.lamps.length / 4;
+      gpuOnly(g, tileSphere);
+      const m = this.material(POLE_VS, POLE_FS, THREE.FrontSide, this.treeR);
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
