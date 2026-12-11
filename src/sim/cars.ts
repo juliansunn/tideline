@@ -3,8 +3,10 @@
 // density and speed typical for the local hour and weekday (data/roadDemand.ts),
 // following the timeline, so scrubbing to 8 am fills the freeways. Not live
 // traffic: a prediction from usual patterns. Each lane is a loop of cars that
-// follow the one ahead and stop at junctions: traffic lights where main roads
-// cross, stop signs where side streets meet them. Headlights and tail lights
+// follow the one ahead and stop at junctions: at the traffic lights and stop
+// signs mapped in OpenStreetMap (signals.ts) once they've loaded, and until
+// then (or where none are mapped) guessed: lights where main roads cross, stop
+// signs where side streets meet them. Headlights and tail lights
 // (brighter when braking) at night.
 
 import * as THREE from 'three';
@@ -13,6 +15,7 @@ import type { Scene } from './scene';
 import type { Detail } from './detail';
 import { ROAD_CLASSES } from './detailBuild';
 import { demand, localTime, type RoadClass } from '../data/roadDemand';
+import { controlsIn, toLocal, type LocalControl } from './signals';
 
 const MAX_CARS = 5000, MAX_TRUCKS = 1200;
 /** No cars with the camera farther than this (m): they'd be under a pixel. */
@@ -28,6 +31,10 @@ const DENSITY = [1, 1, 1, 0.75, 0.4, 0.12, 1];
 const ACC = 1.6, BRAKE = 2.5, GAP0 = 2, HEADWAY = 1.2;
 /** Signal cycle (s): green, then amber, then all-red, for each of two phases. */
 const CYCLE = 60, GREEN = 26, AMBER = 3;
+/** A mapped light this near a junction's centre is its (m: dual carriageways map one per approach). */
+const SIGNAL_R = 30;
+/** A mapped stop or give-way sign up to this far along a leg from the junction (m), this near its line, is that leg's. */
+const SIGN_R = 25, SIGN_SIDE = 8;
 /** Stop line this far before the junction's centre (m); a stop sign holds a car this long (s). */
 const SETBACK = 7, STOP_HOLD = 1.5;
 /** Lanes each way: one-way carriageways, two-way roads (by class code). */
@@ -159,7 +166,11 @@ type Lane = {
   /** stop lines in order along the lane; the cars on it, in order */
   stops: Stop[]; cars: Car[];
 };
-type RoadTile = { key: string; size: number; lanes: Lane[]; /** middle of its lanes (tile-local) */ mx: number; mz: number };
+type RoadTile = {
+  key: string; size: number; lanes: Lane[]; /** middle of its lanes (tile-local) */ mx: number; mz: number;
+  /** mapped controls (tile-local), once fetched; asked for already */
+  ctl: LocalControl[] | null; asked: boolean;
+};
 
 /** Offset a polyline (x, y, z triples) to the right of its direction by d metres. */
 function offsetRight(p: number[], d: number) {
@@ -178,13 +189,18 @@ function offsetRight(p: number[], d: number) {
 }
 
 type Leg = { road: number; cls: number; hx: number; hz: number };
-type Junction = { legs: Leg[]; /** a main road's axis there (unit) */ ax: number; az: number; signals: boolean; offset: number };
+type Junction = {
+  legs: Leg[]; /** a main road's axis there (unit) */ ax: number; az: number; signals: boolean; offset: number;
+  /** mapped controls known for the tile (else guessed); roads with a stop or give-way sign here; an all-way stop */
+  mapped: boolean; signed: Set<number>; allStop: boolean;
+};
 const vkey = (x: number, z: number) => `${Math.round(x * 10)},${Math.round(z * 10)}`;
 /** Main roads (they get lights where they cross): trunk to tertiary, ramps. */
 const MAIN = (c: number) => (c >= 1 && c <= 4) || c === 6;
 
-/** Where roads meet (OpenStreetMap ways sharing a node: same point): three or more legs out of one point. */
-export function junctionsOf(a: Float32Array) {
+/** Where roads meet (OpenStreetMap ways sharing a node: same point): three or more legs out of one point.
+ *  ctl: the tile's mapped lights and signs (signals.ts), if known. */
+export function junctionsOf(a: Float32Array, ctl: LocalControl[] | null = null) {
   const at = new Map<string, Leg[]>();
   for (let i = 0, road = 0; i < a.length; road++) {
     const n = a[i], code = a[i + 1];
@@ -207,9 +223,25 @@ export function junctionsOf(a: Float32Array) {
     const main = legs.filter((g) => MAIN(g.cls)).sort((p, q) => p.cls - q.cls);
     // Lights where main roads cross (main legs not all along one line); a main road through a side street has priority.
     const lead = main[0] ?? legs[0];
-    const signals = main.some((g) => Math.abs(g.hx * lead.hx + g.hz * lead.hz) < 0.8);
+    let signals = main.some((g) => Math.abs(g.hx * lead.hx + g.hz * lead.hz) < 0.8);
     const [kx, kz] = key.split(',').map(Number);
-    out.set(key, { legs, ax: lead.hx, az: lead.hz, signals, offset: hash(kx * 0.013 + kz * 0.71) * CYCLE });
+    const jx = kx / 10, jz = kz / 10, signed = new Set<number>();
+    let allStop = false;
+    if (ctl) {
+      signals = false;
+      for (const c of ctl) {
+        const dx = c.x - jx, dz = c.z - jz, d = Math.hypot(dx, dz);
+        if (c.kind === 'signal') { if (d < SIGNAL_R) signals = true; continue; }
+        if (d > SIGN_R) continue;
+        if (c.all) allStop = true;
+        // The leg it stands on: along it from the junction, near its line.
+        for (const g of legs) {
+          const along = dx * g.hx + dz * g.hz, side = Math.abs(dx * g.hz - dz * g.hx);
+          if (along > -2 && side < SIGN_SIDE) signed.add(g.road);
+        }
+      }
+    }
+    out.set(key, { legs, ax: lead.hx, az: lead.hz, signals, offset: hash(kx * 0.013 + kz * 0.71) * CYCLE, mapped: !!ctl, signed, allStop });
   }
   return out;
 }
@@ -220,16 +252,19 @@ function control(jn: Junction, cls: number, road: number): Stop['kind'] | null {
   const others = jn.legs.filter((g) => g.road !== road);
   if (others.every((g) => g.cls === 0 || g.cls === 6)) return null; // merging on and off freeways
   if (jn.signals) return 'signal';
+  if (jn.allStop || jn.signed.has(road)) return 'stop';
   const mine = MAIN(cls) ? 1 : 0, best = Math.max(...others.map((g) => (MAIN(g.cls) ? 1 : 0)));
+  // A side street onto a main road: stop or give way, mapped or not (many signs aren't).
   if (mine < best) return 'stop';
+  if (jn.mapped) return null;
   // Side streets meeting: half are all-way stops.
   return !mine && hash(jn.offset * 3.7) < 0.5 ? 'stop' : null;
 }
 
 /** A tile's packed roads (roadsOf) → lanes, keeping to the right (or left). */
-export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
+export function lanesOf(a: Float32Array, leftHand: boolean, ctl: LocalControl[] | null = null): Lane[] {
   const lanes: Lane[] = [];
-  const junctions = junctionsOf(a);
+  const junctions = junctionsOf(a, ctl);
   for (let i = 0, road = 0; i < a.length; road++) {
     const n = a[i], code = a[i + 1], oneway = a[i + 2], w = a[i + 3], bridge = a[i + 4] === 1, seed = a[i + 5];
     i += 6;
@@ -397,6 +432,29 @@ export class Cars {
     return LEFT_HAND.some(([a, b, c, d]) => lon >= a && lon <= c && lat >= b && lat <= d);
   }
 
+  private asking = false;
+
+  /** Fetch a tile's mapped controls, then rebuild its lanes' stop lines (the cars stay where they are). */
+  private ask(r: ReturnType<Detail['roadTiles']>[number]) {
+    const tile = this.tiles.get(r.key)!;
+    tile.asked = true;
+    this.asking = true;
+    const [w, n, e, s] = r.box;
+    controlsIn(s, w, n, e, () => this.tiles.get(r.key) === tile)
+      .then((cs) => {
+        const t = this.tiles.get(r.key);
+        if (!t) return;
+        if (!cs) { setTimeout(() => { t.asked = false; }, 30_000); return; } // try again later
+        t.ctl = toLocal(cs, w, n, r.sx, r.sy);
+        const fresh = lanesOf(r.roads, this.leftHand(), t.ctl);
+        if (fresh.length === t.lanes.length) {
+          fresh.forEach((l, i) => { l.cars = t.lanes[i].cars; l.n = t.lanes[i].n; l.v = t.lanes[i].v; });
+          t.lanes = fresh;
+        }
+      })
+      .finally(() => { this.asking = false; });
+  }
+
   /** Keep a lane set per detail tile (rebuilt tiles with the same roads keep theirs). */
   private sync(list: ReturnType<Detail['roadTiles']>) {
     const seen = new Set<string>();
@@ -404,11 +462,19 @@ export class Cars {
       seen.add(r.key);
       const had = this.tiles.get(r.key);
       if (had && had.size === r.roads.length) continue;
-      const lanes = lanesOf(r.roads, this.leftHand());
+      const ctl = had?.ctl ?? null;
+      const lanes = lanesOf(r.roads, this.leftHand(), ctl);
       let mx = 0, mz = 0;
       for (const l of lanes) { mx += (l.x0 + l.x1) / 2; mz += (l.z0 + l.z1) / 2; }
-      this.tiles.set(r.key, { key: r.key, size: r.roads.length, lanes, mx: mx / Math.max(1, lanes.length), mz: mz / Math.max(1, lanes.length) });
+      this.tiles.set(r.key, { key: r.key, size: r.roads.length, lanes, mx: mx / Math.max(1, lanes.length), mz: mz / Math.max(1, lanes.length), ctl, asked: had?.asked ?? false });
       this.slot = ''; // new lanes need their counts
+    }
+    // Mapped lights and signs, nearest tile first; one tile asked at a time.
+    if (!this.asking) {
+      const want = list.filter((r) => { const t = this.tiles.get(r.key); return t && !t.ctl && !t.asked && t.lanes.length; });
+      const cx = this.scene.camera.target[0], cz = this.scene.camera.target[2];
+      want.sort((p, q) => Math.hypot(p.ox - cx, p.oz - cz) - Math.hypot(q.ox - cx, q.oz - cz));
+      if (want[0]) this.ask(want[0]);
     }
     for (const k of this.tiles.keys()) if (!seen.has(k)) this.tiles.delete(k);
   }
