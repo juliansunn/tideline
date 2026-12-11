@@ -223,6 +223,10 @@ type Sink = {
   pos: number[]; col: number[]; fac: number[]; gnd: number[]; anc: number[]; siz: number[];
 };
 
+/** Deck markings (roads.ts colours, sRGB as the deck's top): width (m), height over the deck (m). */
+const MARK_WHITE = [222 / 255, 222 / 255, 214 / 255], MARK_YELLOW = [214 / 255, 178 / 255, 60 / 255];
+const MARK_W = 0.2, MARK_Y = 0.03;
+
 /** A bridge's deck height (m) at each point of its line (tile units in line,
  *  metres in M): straight between the heights of the ground at its two ends
  *  (one end in the next tile: level with the other), at the real height on
@@ -264,9 +268,20 @@ function addBridges(vt: VectorTile | null, k: Sink, laid: Laid[] = []) {
     if (p.brunnel !== 'bridge') continue;
     const st = roadStyle({ ...p, brunnel: undefined });
     if (!st) continue;
-    // Decks read lighter than the road: weathered asphalt over concrete, seen from the side.
-    const top = st.rgb[0] < 100 ? colour('#8d8c87') : st.rgb.map((v) => lin(v / 255) * 0.9);
+    // The deck's top as the road is painted on the ground (roads.ts): its sRGB
+    // fill taken as is, since under the terrain's light (FAR_LOOK in
+    // detail.ts) a raw sRGB colour lands about where litColor puts it.
+    const top = st.rgb.map((v) => v / 255);
     const half = st.w / 2 + 0.5;
+    // [offset from the centre (m, + left), width, colour] per line; a bit wider than painted, so they hold up farther off
+    const marks: Array<[number, number, readonly number[]]> = [];
+    const hw = st.w / 2;
+    if (st.edges) {
+      const sgn = st.oneway === -1 ? -1 : 1; // one-way: yellow on the left of travel
+      marks.push([sgn * (hw - 0.5), MARK_W, st.oneway ? MARK_YELLOW : MARK_WHITE], [-sgn * (hw - 0.5), MARK_W, MARK_WHITE]);
+    }
+    if (st.centre) marks.push([0.18, MARK_W, MARK_YELLOW], [-0.18, MARK_W, MARK_YELLOW]);
+    for (let j = 1; j < st.lanes; j++) marks.push([-hw + (st.w * j) / st.lanes, MARK_W, MARK_WHITE]);
     for (const line of f.loadGeometry() as Pt[][]) {
       if (line.length < 2) continue;
       const g = (q: Pt) => ground(q.x, q.y, ext);
@@ -283,6 +298,13 @@ function addBridges(vt: VectorTile | null, k: Sink, laid: Laid[] = []) {
         // deck
         add(A.x, 0, A.y, d0, top, mid.x, mid.y, size); add(B.x, 0, B.y, d1, top, mid.x, mid.y, size); add(C.x, 0, C.y, d1, top, mid.x, mid.y, size);
         add(A.x, 0, A.y, d0, top, mid.x, mid.y, size); add(C.x, 0, C.y, d1, top, mid.x, mid.y, size); add(E.x, 0, E.y, d0, top, mid.x, mid.y, size);
+        // markings as on the painted road (roads.ts): white edge lines (yellow
+        // on a one-way's left), a double yellow centre line, lane dividers
+        for (const [d, w, c] of marks) {
+          const P = offsetLine(M, d + w / 2), Q = offsetLine(M, d - w / 2);
+          add(P[j].x, MARK_Y, P[j].y, d0, c, mid.x, mid.y, size); add(P[j + 1].x, MARK_Y, P[j + 1].y, d1, c, mid.x, mid.y, size); add(Q[j + 1].x, MARK_Y, Q[j + 1].y, d1, c, mid.x, mid.y, size);
+          add(P[j].x, MARK_Y, P[j].y, d0, c, mid.x, mid.y, size); add(Q[j + 1].x, MARK_Y, Q[j + 1].y, d1, c, mid.x, mid.y, size); add(Q[j].x, MARK_Y, Q[j].y, d0, c, mid.x, mid.y, size);
+        }
         // edges: the deck's side and a parapet in one
         for (const [S, T] of [[A, B], [E, C]]) {
           add(S.x, -1.4, S.y, d0, CONCRETE, mid.x, mid.y, size); add(T.x, -1.4, T.y, d1, CONCRETE, mid.x, mid.y, size); add(T.x, 0.9, T.y, d1, CONCRETE, mid.x, mid.y, size);
