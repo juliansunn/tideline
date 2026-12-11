@@ -4,12 +4,20 @@ export const USER_AGENT = 'tideline/0.2 (coastal tide simulator; https://github.
 
 export class FetchError extends Error {}
 
+/** In a browser (page or worker) User-Agent can't be set, and asking makes a
+ *  CORS preflight most public APIs refuse; the browser's own UA goes instead. */
+export const IN_BROWSER = typeof window !== 'undefined' || 'WorkerGlobalScope' in globalThis;
+
+/** NDBC buoy files (realtime2): direct on the server; in a browser through
+ *  /api/ndbc, since NDBC doesn't allow cross-origin reads. */
+export const ndbcUrl = (file: string) => (IN_BROWSER ? `/api/ndbc?f=${encodeURIComponent(file)}` : `https://www.ndbc.noaa.gov/data/realtime2/${file}`);
+
 export async function getText(url: string, { timeoutMs = 20000, retries = 2 } = {}): Promise<string> {
-  const host = new URL(url).host;
+  const host = new URL(url, globalThis.location?.href).host; // relative: a same-site proxy (ndbcUrl)
   let last: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(timeoutMs) });
+      const res = await fetch(url, { headers: IN_BROWSER ? {} : { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(timeoutMs) });
       if (res.ok) return await res.text();
       last = new Error(`HTTP ${res.status}`);
       if (res.status >= 400 && res.status < 500 && res.status !== 429) break;

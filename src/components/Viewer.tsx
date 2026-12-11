@@ -28,15 +28,15 @@ import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 import { approxMhhw } from '@/data/coops';
 import { coordLabel } from '@/lib/format';
+import { snap as snapGrid } from '@/data/geo';
 
-async function getJSON<T>(url: string): Promise<T> {
-  const res = await fetch(url);
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.message || body.error || `${url} failed (${res.status})`);
-  return body as T;
+/** Weather and swell over time (Open-Meteo), tide context: fetched by the
+ *  browser itself (src/data/conditions.ts), snapped to a ~5 km grid as before. */
+function conditionsAt<T>(lat: number, lon: number): Promise<T> {
+  return import('@/data/conditions').then((c) => c.conditions(snapGrid(+lat.toFixed(4)), snapGrid(+lon.toFixed(4)))) as Promise<T>;
 }
 
-/** /api/scene: the nearest tide station's datums, buoys and time zone. */
+/** sceneManifest (src/data/scene.ts): the nearest tide station's datums, buoys and time zone. */
 export type SceneManifest = {
   id: string;
   name: string;
@@ -117,14 +117,14 @@ async function loadWorld(lat: number, lon: number, name: string | undefined, pro
  *  buoys, then the latest buoy reading. Inland there is nothing to fetch. */
 async function refinePlace(engine: Engine, world: World, lat: number, lon: number, isCancelled: () => boolean) {
   if (!engine.coastal) return null;
-  const m = await getJSON<SceneManifest>(`/api/scene?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`).catch(() => null);
+  const m = (await import('@/data/scene').then((s) => s.sceneManifest(+lat.toFixed(4), +lon.toFixed(4))).catch(() => null)) as SceneManifest | null;
   if (!m || isCancelled()) return null;
   world.setDatum(m.datums.navd88);
   engine.scene.datum = m.datums.navd88;
   engine.setPlace({ time_zone: m.time_zone, datums: m.datums, datum_source: m.datum_source, buoys: m.buoys });
   if (m.buoys.length) {
     // Live swell and wind; refreshed while the place is open (buoys report every 30–60 min).
-    const pull = () => getJSON<WavesPayload>(`/api/waves?buoys=${m.buoys.join(',')}&lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`)
+    const pull = () => import('@/data/waves').then((w) => w.wavesNear(m.buoys, +lat.toFixed(4), +lon.toFixed(4)) as Promise<WavesPayload>)
       .then((w) => !isCancelled() && engine.setWaves(w))
       .catch(() => {});
     void pull();
@@ -354,7 +354,7 @@ function attachWorld(engine: Engine, world: World, on: {
     }
     if (kmBetween(p, lastFc) > 8) {
       lastFc = p;
-      getJSON<{ marine: { hourly: MarineHourLike[] } | null; weather: { hourly: Parameters<Engine['setWeather']>[0] } | null }>(`/api/conditions?lat=${p.lat.toFixed(4)}&lon=${p.lon.toFixed(4)}`)
+      conditionsAt<{ marine: { hourly: MarineHourLike[] } | null; weather: { hourly: Parameters<Engine['setWeather']>[0] } | null }>(p.lat, p.lon)
         .then((c) => {
           if (c.marine) engine.setForecast(c.marine.hourly);
           if (c.weather) engine.setWeather(c.weather.hourly);
@@ -592,7 +592,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         if (m && !cancelled) setMeta((prev) => (prev ? { ...prev, sources: sources(data.tides.method, m.datum_source) } : prev));
       });
       // Weather and swell partitions over time (Open-Meteo) for the start point.
-      getJSON<{ marine: { hourly: MarineHourLike[] } | null; weather: { tz?: string; hourly: Parameters<Engine['setWeather']>[0] } | null }>(`/api/conditions?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`)
+      conditionsAt<{ marine: { hourly: MarineHourLike[] } | null; weather: { tz?: string; hourly: Parameters<Engine['setWeather']>[0] } | null }>(lat, lon)
         .then((c) => {
           if (cancelled) return;
           if (c.marine) engine.setForecast(c.marine.hourly);

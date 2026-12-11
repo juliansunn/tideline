@@ -4,7 +4,7 @@
 // mornings, which is what decides whether surf is clean or blown out.
 
 import type { WindObs } from '@/sim/types';
-import { getJSON, getText } from './net';
+import { getJSON, getText, ndbcUrl } from './net';
 import { parseNdbcWind } from './ndbc';
 
 const MAX_KM = 30;
@@ -48,7 +48,7 @@ async function fromNws(lat: number, lon: number): Promise<WindObs | null> {
 async function fromBuoys(buoys: Array<{ id: string; distanceKm: number }>): Promise<WindObs | null> {
   const now = Date.now() / 1000;
   for (const b of buoys) {
-    const w = parseNdbcWind(await getText(`https://www.ndbc.noaa.gov/data/realtime2/${b.id}.txt`, { retries: 0 }).catch(() => ''));
+    const w = parseNdbcWind(await getText(ndbcUrl(`${b.id}.txt`), { retries: 0 }).catch(() => ''));
     if (w && now - w.observed < MAX_AGE_S) return { ...w, source: `buoy ${b.id}`, distanceKm: Math.round(b.distanceKm) };
   }
   return null;
