@@ -242,15 +242,36 @@ float glint(vec3 n, vec3 V, vec3 L, float s2) {
   return min(D * F / (4.0 * max(dot(n, V), 0.05)), 200.0); // (half floats top out at 65504)
 }
 uniform float uKeyGlint; // how much the key light glitters: 1 the sun, the moon's real share at night (sky.ts)
-// Water from above: its body colour under the sky's reflection, plus glitter.
+// Planar reflection (reflection.ts): the scene mirrored in one water plane a frame.
+uniform sampler2D uRefl;
+uniform mat4 uReflMat;     // world -> reflection texture (xy / w)
+uniform float uReflOn;
+uniform float uReflLevel;  // the plane's height (m)
+uniform float uReflPass;   // 1 while the reflection itself is drawn
+// What water at height h (m) mirrors at pos: the scene where it's the
+// reflected plane, rippled by n and smeared downward by rough water (s2);
+// the sky elsewhere.
+vec3 reflectionAt(vec3 pos, vec3 n, vec3 V, float s2, float h) {
+  vec3 sky = skyColor(reflect(-V, n));
+  if (uReflOn < 0.5 || abs(h - uReflLevel) > 1.0) return sky;
+  vec4 p = uReflMat * vec4(pos, 1.0);
+  vec2 uv = clamp(p.xy / p.w + n.xz * 0.025, 0.002, 0.998);
+  float spread = sqrt(s2) * 0.06;
+  // (textureLod: this runs under non-uniform branches, where implicit derivatives are undefined)
+  vec3 c = (textureLod(uRefl, uv, 0.0).rgb * 2.0
+    + textureLod(uRefl, uv + vec2(0.0, spread), 0.0).rgb + textureLod(uRefl, uv - vec2(0.0, spread), 0.0).rgb
+    + textureLod(uRefl, uv + vec2(0.0, 2.0 * spread), 0.0).rgb + textureLod(uRefl, uv - vec2(0.0, 2.0 * spread), 0.0).rgb) / 6.0;
+  return c;
+}
+// Water from above: its body colour under what it mirrors, plus glitter.
 // Where the facets are finer than a pixel (foot, m), the glitter breaks into
-// twinkling points instead of a smooth smear.
-vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec2 xz, float foot) {
+// twinkling points instead of a smooth smear. h: the water's height (m).
+vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float h) {
   float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  vec3 col = mix(body, skyColor(reflect(-V, n)), fres);
+  vec3 col = mix(body, reflectionAt(pos, n, V, s2, h), fres);
   float g = glint(n, V, uSun, s2);
   if (g > 0.01) {
-    vec2 q = xz / max(foot * 1.7, 0.05);
+    vec2 q = pos.xz / max(foot * 1.7, 0.05);
     float sp = vnoise(q + vec2(uTime * 2.3, -uTime * 1.7)) * vnoise(q * 1.37 - vec2(uTime * 1.9, uTime * 2.1) + 5.2);
     g *= mix(1.0, sp * sp * 9.0, smoothstep(0.3, 3.0, foot) * (1.0 - smoothstep(20.0, 80.0, foot)));
   }
@@ -318,7 +339,7 @@ void main() {
   if (ang < SUN_R && dir.y > -0.01) {
     float x = ang / SUN_R;
     float limb = 1.0 - 0.5 * (1.0 - sqrt(max(1.0 - x * x, 0.0)));
-    c += sunWarm() * 28.0 * limb * (1.0 - smoothstep(0.8, 1.0, x)) * (1.0 - uCloud) * smoothstep(-0.01, 0.005, dir.y);
+    c += sunWarm() * 28.0 * limb * (1.0 - smoothstep(0.8, 1.0, x)) * (1.0 - uCloud) * smoothstep(-0.01, 0.005, dir.y) * (1.0 - uReflPass); // (the water's glitter is its reflection)
   }
   // Below the horizon: deep haze, so the cut-away block floats in air.
   if (dir.y < 0.0) c = mix(uFogColor, uFogColor * 0.62, smoothstep(0.0, -0.6, dir.y));
@@ -766,7 +787,7 @@ void main() {
   float inland = inlandAt(vUV) * (1.0 - smoothstep(0.2, 0.5, m.r)) * smoothstep(0.3, 0.12, slope);
   if (inland > 0.01) {
     float lf = footAt(vPos);
-    vec3 lake = waterShade(col * 0.8, rippleNormal(vPos.xz, lf), normalize(uEye - vPos), waterSlope2(lf), vPos.xz, lf);
+    vec3 lake = waterShade(col * 0.8, rippleNormal(vPos.xz, lf), normalize(uEye - vPos), waterSlope2(lf), vPos, lf, e);
     col = mix(col, lake, smoothstep(0.3, 0.7, inland));
   }
   // A film of water on soaked sand mirrors the sky and catches the sun.
@@ -948,7 +969,7 @@ void main() {
   body += vec3(0.05, 0.45, 0.38) * (uSunColor + uAmbient * 0.5) * (pow(crest, 3.0) * (0.25 + 0.75 * through) * (0.3 + s.surf) + s.lip * 0.6);
 
   float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  vec3 col = waterShade(body, n, V, waterSlope2(foot), xz, foot);
+  vec3 col = waterShade(body, n, V, waterSlope2(foot), vPos, foot, uLevel);
 
   float nz = fbmAA(xz * 0.045 + vec2(uTime * 0.05, -uTime * 0.03), foot * 0.045);
   float fine = fbmAA(xz * 0.17 - vec2(uTime * 0.11, uTime * 0.07), foot * 0.17);
@@ -1002,7 +1023,7 @@ void main() {
   if (ek < 1.0 && depth > 0.5) {
     vec3 rb = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
     float rfoot = footAt(vPos);
-    vec3 ring = waterShade(rb, rippleNormal(xz, rfoot), V, waterSlope2(rfoot), xz, rfoot);
+    vec3 ring = waterShade(rb, rippleNormal(xz, rfoot), V, waterSlope2(rfoot), vPos, rfoot, uLevel);
     col = mix(ring, col, ek);
     alpha = mix(1.0, alpha, ek);
   }

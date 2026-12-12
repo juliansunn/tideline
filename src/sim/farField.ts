@@ -216,7 +216,7 @@ void main() {
     // Distant sea: sky reflection, the sun's glitter and ripples; no waves.
     float foot = footAt(vPos);
     vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos.xz, foot);
+    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, uLevel);
   } else {
     float dx = (re(vUV + vec2(px.x, 0.0)) - re(vUV - vec2(px.x, 0.0))) * uExag / (2.0 * uRingCell.x);
     float dz = (re(vUV + vec2(0.0, px.y)) - re(vUV - vec2(0.0, px.y))) * uExag / (2.0 * uRingCell.y);
@@ -240,7 +240,7 @@ void main() {
     float lake = uHasLake > 0.5 ? texture(uRingLake, vUV).r : 0.0;
     if (lake > 0.3) {
       float foot = footAt(vPos);
-      col = mix(col, waterShade(col * 0.8, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos.xz, foot), smoothstep(0.3, 0.7, lake));
+      col = mix(col, waterShade(col * 0.8, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, e), smoothstep(0.3, 0.7, lake));
     }
   }
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);

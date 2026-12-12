@@ -903,6 +903,7 @@ export class Engine {
     this.qualityLevel = level;
     this.scene.setQuality(ladderQuality(level, this.baseTerrainStep));
     this.scene.thinD = LADDER[level].thinD;
+    this.scene.reflScale = level <= 1 ? 0.75 : level <= 4 ? 0.5 : level <= 6 ? 0.35 : 0; // water reflections: a second scene pass
   }
 
   /** Frame rate for the panel, and the quality governor (governor.ts). */
