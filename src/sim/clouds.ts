@@ -64,7 +64,7 @@ void main() {
   // Thick cloud bright, thin cloud greyer.
   vec3 albedo = vec3(mix(0.62, 1.0, smoothstep(0.3, 0.9, lo)));
   vec3 col = albedo * (uAmbient * 0.9 + uSunColor * (0.35 + 0.6 * sunUp));
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos) * 0.5), a * 0.88);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos) * 0.5), a * 0.88);
 }`;
 
 function grid(n: number) {

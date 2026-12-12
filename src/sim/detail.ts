@@ -117,7 +117,6 @@ in vec2 aRoofUv;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
-uniform float uPixelAngle;
 uniform vec2 uFadeR;
 uniform float uFade;
 out vec3 vPos;
@@ -234,7 +233,7 @@ void main() {
     }
   }
   vec3 col = mix(farLook(far), litColor(albedo, n), vLook) + glowC;
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
 // Streetlights (detailBuild.ts lampsOf): aLamp = (x, ground, z, code), code
@@ -270,7 +269,6 @@ in vec4 aLamp;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
-uniform float uPixelAngle;
 uniform vec2 uFadeR;
 uniform float uHead;
 out vec2 vQ;
@@ -320,7 +318,6 @@ in vec2 aArm;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
-uniform float uPixelAngle;
 uniform vec2 uFadeR;
 uniform float uFade;
 out vec3 vPos;
@@ -356,7 +353,7 @@ out highp vec4 fragColor;
 ${LIT}
 void main() {
   vec3 col = litColor(vec3(0.22, 0.23, 0.24), normalize(vN));
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
 const LAMP_FS = /* glsl */ `${COMMON}
@@ -392,7 +389,6 @@ in float aRank;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
-uniform float uPixelAngle;
 uniform float uThinD;
 uniform vec2 uFadeR;
 uniform float uLevel;
@@ -449,7 +445,7 @@ out highp vec4 fragColor;
 ${LIT}
 void main() {
   vec3 col = mix(farLook(vFar), litColor(vCol, normalize(vN)), vLook);
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
 /** Trunk (brown) + crown (white, tinted per instance) as one geometry with vertex colours. */

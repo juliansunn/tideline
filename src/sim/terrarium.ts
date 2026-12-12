@@ -44,7 +44,10 @@ export async function terrariumGrid(bbox: [number, number, number, number], w: n
     const r = (lat * Math.PI) / 180;
     return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n * T;
   };
-  const x0 = Math.floor(mx(W) / T), x1 = Math.floor(mx(E) / T), y0 = Math.floor(my(N) / T), y1 = Math.floor(my(S) / T);
+  // A pixel's margin: the edge rows and columns interpolate with the pixel
+  // past them, and a tile that wasn't fetched reads as 0 (Lake Tahoe showed
+  // a trench along every tile's last row).
+  const x0 = Math.floor((mx(W) - 1) / T), x1 = Math.floor((mx(E) + 1) / T), y0 = Math.floor((my(N) - 1) / T), y1 = Math.floor((my(S) + 1) / T);
   const tiles = new Map<string, Float32Array | null>();
   await Promise.all(
     Array.from({ length: (x1 - x0 + 1) * (y1 - y0 + 1) }, (_, k) => {

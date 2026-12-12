@@ -8,7 +8,8 @@ import { shiftGrid } from './shift';
 import { Workers } from './terrain/workers';
 import { terrariumGrid } from './terrarium';
 import { budget } from './budget';
-import { landGrid, type WaterMask } from './terrain/waterMask';
+import { landGrid, levelLakes, type WaterMask } from './terrain/waterMask';
+import { MAP_INLAND } from './flood';
 
 /** Zoom of the water map tiles the window's land grid comes from (~15 m per mask pixel). */
 const LAND_Z = 13;
@@ -81,6 +82,22 @@ export class World {
   /** Fetch NOAA heights and USGS imagery straight from those services (elevationJobs.ts), off the main thread. */
   private workers = new Workers(2);
 
+  /** Heights changed: lakes back to their surface first (levelLakes; the
+   *  global heights carry some lakes' beds), then tell the viewer. */
+  private changed(what: { elev: boolean; image: boolean }) {
+    if (what.elev) this.levelWindowLakes();
+    this.onChange(what);
+  }
+  private lakeMask: Uint8Array | null = null;
+  private levelWindowLakes() {
+    const m = (this.lakeMask ??= new Uint8Array(this.land.length));
+    let any = false;
+    for (let i = 0; i < m.length; i++) { const v = this.land[i] === MAP_INLAND ? 255 : 0; m[i] = v; any ||= v > 0; }
+    // Only lakes well above the sea: sloughs and river mouths are the coast
+    // simulation's, beds and all.
+    if (any) levelLakes(this.elev, m, this.W, this.H, 64, 5);
+  }
+
   constructor(readonly opts: WorldOpts) {
     const r = opts.res;
     this.tw = TILE.w / r;
@@ -133,7 +150,7 @@ export class World {
     if (!Number.isFinite(d) || Math.abs(d) < 0.01) return;
     (this.opts as { navd88: number }).navd88 = navd88;
     for (let i = 0; i < this.elev.length; i++) this.elev[i] += d;
-    this.onChange({ elev: true, image: false });
+    this.changed({ elev: true, image: false });
   }
 
   /** Take heights from a source (the quadtree's tiles) instead of the
@@ -146,7 +163,7 @@ export class World {
     this.sampled.clear();
     this.wantedSince.clear();
     this.rebuild();
-    this.onChange({ elev: true, image: !src });
+    this.changed({ elev: true, image: !src });
     this.schedule();
   }
 
@@ -163,7 +180,7 @@ export class World {
         for (let dj = -1; dj <= 1; dj++)
           for (let di = -1; di <= 1; di++)
             if (!this.imgs.get(key(this.ci + di, this.cj + dj))) { this.place(this.ci + di, this.cj + dj, false, true); any = true; }
-        if (any) this.onChange({ elev: false, image: true });
+        if (any) this.changed({ elev: false, image: true });
       });
     }
     const elev = await this.workers.run({ kind: 'grid', band: this.opts.band, i, j, coarse: true }).then((r) => r.elev ?? null).catch(() => null);
@@ -215,7 +232,7 @@ export class World {
     if (this.disposed) return;
     if (Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1) {
       this.place(i, j, kind === 't', kind === 'i');
-      this.onChange({ elev: kind === 't', image: kind === 'i' });
+      this.changed({ elev: kind === 't', image: kind === 'i' });
     }
   }
 
@@ -263,7 +280,7 @@ export class World {
     if (Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1 && !this.src) {
       const [col, row] = this.slot(i, j);
       for (let y = 0; y < this.th; y++) this.land.set(g.subarray(y * this.tw, y * this.tw + this.tw), (row * this.th + y) * this.W + col * this.tw);
-      this.onChange({ elev: true, image: false });
+      this.changed({ elev: true, image: false });
     }
   }
 
@@ -298,7 +315,7 @@ export class World {
       this.place(i, j, true, false);
       done++;
     }
-    if (done) this.onChange({ elev: true, image: false });
+    if (done) this.changed({ elev: true, image: false });
   }
 
   private pump() {
@@ -334,7 +351,7 @@ export class World {
       for (let dj2 = -1; dj2 <= 1; dj2++)
         for (let di2 = -1; di2 <= 1; di2++)
           if (!(this.src ? this.sampled : this.full).has(key(this.ci + di2, this.cj + dj2))) { this.place(this.ci + di2, this.cj + dj2, true, true); any = true; }
-      if (any) this.onChange({ elev: true, image: true });
+      if (any) this.changed({ elev: true, image: true });
     });
     this.schedule();
     return true;

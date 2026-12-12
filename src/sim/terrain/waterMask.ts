@@ -82,6 +82,70 @@ export function isSea(e: number, ocean: number, lake: number, sea: number, rise:
   // deep basins (Death Valley).
   return e <= sea + rise && e > (rise > LEVEE_HOLD_M ? LAND_FLOOR_M : sea);
 }
+/** Draw each lake at its surface. Terrarium carries the bed for some lakes
+ *  (Lake Tahoe's Nevada half sits ~480 m below its California half), which
+ *  drew a cliff across the water. A lake's surface is flat, so it's the most
+ *  common height among the lake's cells; a bed's heights spread. A region of
+ *  lake cells (lake >= 128, 4-connected) where that height holds for at least
+ *  a quarter of the cells is set to it; rivers (which fall) and small ponds
+ *  are left alone, and so are lakes with their surface at or below `above`. Big grids find the regions on every 4th cell (a ring's
+ *  mosaic is millions of cells, and this runs on the main thread). Edits elev. */
+export function levelLakes(elev: Float32Array, lake: Uint8Array, w: number, h: number, minCells = 64, above = -Infinity) {
+  const k = w * h > 1 << 20 ? 4 : 1;
+  const cw = Math.ceil(w / k), ch = Math.ceil(h / k), N = cw * ch;
+  const wet = new Uint8Array(N), e = new Float32Array(N);
+  for (let cy = 0; cy < ch; cy++) for (let cx = 0; cx < cw; cx++) {
+    const i = cy * k * w + cx * k;
+    wet[cy * cw + cx] = lake[i] >= 128 ? 1 : 0;
+    e[cy * cw + cx] = elev[i];
+  }
+  const label = new Int32Array(N).fill(-1), stack = new Int32Array(N), order = new Int32Array(N);
+  const surface: number[] = [];
+  const hist = new Map<number, number>();
+  const minC = Math.max(4, Math.round(minCells / (k * k)));
+  let on = 0;
+  for (let s = 0; s < N; s++) {
+    if (label[s] !== -1 || !wet[s]) continue;
+    const id = surface.length, start = on;
+    let top = 0, best = 0, bestN = 0;
+    stack[top++] = s;
+    label[s] = id;
+    hist.clear();
+    while (top) {
+      const c = stack[--top];
+      order[on++] = c;
+      const bin = Math.round(e[c] * 2); // 0.5 m bins
+      const v = (hist.get(bin) ?? 0) + 1;
+      hist.set(bin, v);
+      if (v > bestN) { bestN = v; best = bin; }
+      const x = c % cw;
+      if (x > 0 && label[c - 1] === -1 && wet[c - 1]) { label[c - 1] = id; stack[top++] = c - 1; }
+      if (x < cw - 1 && label[c + 1] === -1 && wet[c + 1]) { label[c + 1] = id; stack[top++] = c + 1; }
+      if (c >= cw && label[c - cw] === -1 && wet[c - cw]) { label[c - cw] = id; stack[top++] = c - cw; }
+      if (c < N - cw && label[c + cw] === -1 && wet[c + cw]) { label[c + cw] = id; stack[top++] = c + cw; }
+    }
+    const n = on - start;
+    // (the bins either side count too: a surface right on a bin edge)
+    const share = (bestN + (hist.get(best - 1) ?? 0) + (hist.get(best + 1) ?? 0)) / n;
+    if (n < minC || share < 0.25) { surface.push(NaN); continue; }
+    // The surface: the mean of the cells near that bin, so a flat lake keeps its exact height.
+    let sum = 0, m = 0;
+    for (let j = start; j < on; j++) { const v = e[order[j]]; if (Math.abs(v * 2 - best) <= 1.5) { sum += v; m++; } }
+    surface.push(sum / m > above ? sum / m : NaN);
+  }
+  for (let cy = 0; cy < ch; cy++) {
+    const y1 = Math.min(h, cy * k + k);
+    for (let cx = 0; cx < cw; cx++) {
+      const id = label[cy * cw + cx];
+      if (id < 0) continue;
+      const sv = surface[id];
+      if (Number.isNaN(sv)) continue;
+      const x1 = Math.min(w, cx * k + k);
+      for (let y = cy * k; y < y1; y++) for (let x = cx * k, i = y * w + x; x < x1; x++, i++) if (lake[i] >= 128) elev[i] = sv;
+    }
+  }
+}
+
 /** MAP_* code for mask values (0..1) at a point. */
 export const mapCode = (ocean: number, lake: number) => (ocean >= 0.5 ? MAP_OCEAN : lake >= 0.5 ? MAP_INLAND : MAP_LAND);
 export const OCEAN_SHORE_M = 8;

@@ -9,6 +9,7 @@ import {
 } from './shaders';
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { GroundMap } from './groundMap';
+import { Post } from './post';
 import { loads } from './loadQueue';
 import type { LightMap } from './lighting';
 import { shiftGrid } from './shift';
@@ -160,6 +161,9 @@ export class Scene {
   private soft: { rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
   private maskTex: THREE.DataTexture;
   private lightTex: THREE.DataTexture;
+  /** The water map's codes per grid cell (flood.ts MAP_*), for lakes and rivers (setLand). */
+  private landTex: THREE.DataTexture;
+  private post: Post | null = null;
   private imageTex: THREE.Texture;
   private waveTex: THREE.DataTexture[] = [];
   private prevTex: THREE.DataTexture[] = [];
@@ -413,8 +417,13 @@ export class Scene {
     stats.busy.rings = () => (this.quadOn ? 0 : this.far?.busy(this.viewRange) ?? 0);
     stats.busy.quad = () => (this.quadOn && this.quad ? this.quad.pending : 0);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    // Antialiasing comes from the HDR target's multisampling (post.ts) where
+    // there is one; the canvas's own would be drawn once, by a full-screen quad.
+    const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: true, stencil: false });
+    const hdrOk = !!gl && (!!gl.getExtension('EXT_color_buffer_float') || !!gl.getExtension('EXT_color_buffer_half_float'));
+    this.renderer = new THREE.WebGLRenderer({ canvas, context: gl ?? undefined, antialias: false });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    if (hdrOk) this.post = new Post(this.renderer, this.renderer.getPixelRatio() >= 2 ? 2 : 4);
     this.renderer.setClearColor(this.fog, 1);
 
     this.elevTex = new THREE.DataTexture(elev, width, height, THREE.RedFormat, THREE.FloatType);
@@ -431,6 +440,11 @@ export class Scene {
     this.lightTex.minFilter = this.lightTex.magFilter = THREE.LinearFilter;
     this.lightTex.unpackAlignment = 1;
     this.lightTex.needsUpdate = true;
+
+    this.landTex = new THREE.DataTexture(new Uint8Array(4), 2, 2, THREE.RedFormat, THREE.UnsignedByteType);
+    this.landTex.minFilter = this.landTex.magFilter = THREE.NearestFilter;
+    this.landTex.unpackAlignment = 1;
+    this.landTex.needsUpdate = true;
 
     this.imageTex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
     this.imageTex.needsUpdate = true;
@@ -500,6 +514,10 @@ export class Scene {
       uZenith: { value: new THREE.Vector3() },
       uHorizon: { value: new THREE.Vector3() },
       uAmbient: { value: new THREE.Vector3(0.5, 0.55, 0.6) },
+      uGlow: { value: new THREE.Vector3() },
+      uKeyGlint: { value: 1 },
+      uLand: { value: this.landTex },
+      uHasLand: { value: 0 },
       uNight: { value: 0 },
       /** share of windows lit at night (sky.ts litShare) */
       uLit: { value: 0.2 },
@@ -824,6 +842,7 @@ export class Scene {
     this.maxElev = mxe;
     this.minElev = mn;
     this.elevTex.needsUpdate = true;
+    if (this.uniforms.uHasLand.value) this.landTex.needsUpdate = true;
   }
 
   imageryChanged() {
@@ -906,6 +925,22 @@ export class Scene {
       l.el.style.display = visible ? '' : 'none';
       if (visible) l.el.style.transform = `translate(${((this.tmpV.x + 1) / 2) * w}px, ${((1 - this.tmpV.y) / 2) * h}px)`;
     }
+  }
+
+  /** The water map over the grid (MAP_* per cell, edited in place as tiles
+   *  land: elevChanged re-uploads it); null: heights alone. */
+  setLand(land: Uint8Array | null) {
+    const { x: w, y: h } = this.uniforms.uSize.value as THREE.Vector2;
+    const ok = !!land && land.length === w * h;
+    if (ok) {
+      this.landTex.dispose();
+      this.landTex = new THREE.DataTexture(land, w, h, THREE.RedFormat, THREE.UnsignedByteType);
+      this.landTex.minFilter = this.landTex.magFilter = THREE.NearestFilter;
+      this.landTex.unpackAlignment = 1;
+      this.landTex.needsUpdate = true;
+      this.uniforms.uLand.value = this.landTex;
+    }
+    this.uniforms.uHasLand.value = ok ? 1 : 0;
   }
 
   setMask(mask: Uint8Array) {
@@ -1042,6 +1077,8 @@ export class Scene {
     (u.uZenith.value as THREE.Vector3).set(...sk.zenith);
     (u.uHorizon.value as THREE.Vector3).set(...sk.horizon);
     (u.uAmbient.value as THREE.Vector3).set(...sk.ambient);
+    (u.uGlow.value as THREE.Vector3).set(...sk.glow);
+    u.uKeyGlint.value = sk.keyGlint;
     (u.uFogColor.value as THREE.Vector3).set(...sk.horizon);
     this.renderer.setClearColor(this.fog.setRGB(...sk.horizon), 1); // (scratch colour: nothing allocated per frame)
     u.uNight.value = sk.night;
@@ -1169,12 +1206,14 @@ export class Scene {
       this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
     }
     this.updateSoftElev();
+    this.post?.begin();
     this.renderer.render(this.scene, this.view);
     if (sk.rain > 0.01) {
       this.renderer.autoClear = false;
       this.renderer.render(this.rainScene, this.rainCam);
       this.renderer.autoClear = true;
     }
+    this.post?.end();
   }
 
   elevationAtWorld(x: number, z: number): number | null {
@@ -1259,6 +1298,7 @@ export class Scene {
     for (const d of this.disposables) d.dispose();
     this.far?.dispose();
     this.quad?.dispose();
+    this.post?.dispose();
     this.renderer.dispose();
   }
 }

@@ -39,6 +39,8 @@ uniform float uFogNear;
 uniform float uFogFar;
 uniform float uTime;
 uniform vec3 uFogColor;
+uniform vec3 uGlow;      // twilight glow low in the sky toward the sun (sky.ts)
+uniform float uPixelAngle; // radians per screen pixel, vertically
 uniform float uEdgeFade; // explore mode: haze over the last metres of the loaded world
 uniform float uTileFade[9]; // explore mode: per window tile (row-major from the north-west), dissolves in once loaded
 float elevAt(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
@@ -162,14 +164,21 @@ vec4 moonDisc(vec3 r) {
   return vec4(col, edge);
 }
 
+// Light scattered around the sun (its aureole), and after sunset the
+// twilight glow low in the sky on the sun's side. Shared by the sky and the
+// haze, so distant ground fades into the same glow as the sky behind it.
+vec3 sunWarm() { return uSunColor + vec3(0.12, 0.06, 0.0) * smoothstep(-0.05, 0.02, uSunDisc.y); }
+vec3 sunGlow(vec3 r) {
+  float s = max(dot(r, uSunDisc), 0.0);
+  vec3 c = sunWarm() * (pow(s, 6.0) * 0.3 + pow(s, 64.0) * 0.45) * (1.0 - 0.7 * uCloud);
+  vec2 h = uSunDisc.xz / max(length(uSunDisc.xz), 1e-4);
+  float az = max(dot(r.xz / max(length(r.xz), 1e-4), h), 0.0);
+  float y = max(r.y, 0.0);
+  return c + uGlow * (az * az * exp(-y * 6.0) + 0.15 * exp(-y * 3.0));
+}
 vec3 skyColor(vec3 r) {
   float y = max(r.y, 0.0);
-  vec3 c = mix(uHorizon, uZenith, pow(y, 0.5));
-  float s = max(dot(r, uSunDisc), 0.0);
-  float sunUp = smoothstep(-0.05, 0.02, uSunDisc.y);
-  vec3 warm = uSunColor + vec3(0.12, 0.06, 0.0) * sunUp;
-  c += warm * (pow(s, 6.0) * 0.3 + pow(s, 64.0) * 0.45) * (1.0 - 0.7 * uCloud);
-  c += warm * smoothstep(0.9993, 0.9997, s) * 6.0 * (1.0 - uCloud) * sunUp; // the disc
+  vec3 c = mix(uHorizon, uZenith, pow(y, 0.5)) + sunGlow(r);
   // Stars and the moon at night.
   if (uNight > 0.01 && r.y > 0.0) {
     vec2 sp = vec2(atan(r.z, r.x), asin(r.y)) * 180.0;
@@ -211,13 +220,75 @@ float hazeAt(vec3 pos) {
   float de = dn * w;
   return (1.0 - exp(-(1.1 * min(de, 12000.0) + 0.3 * max(de - 12000.0, 0.0)) / uFogFar)) * 0.9;
 }
+// The haze's colour along the view to pos: the horizon's, brighter toward the sun.
+vec3 hazeColor(vec3 pos) { return uFogColor + sunGlow(normalize(pos - uEye)); }
+// Mean square slope of wind-roughened water (Cox & Munk), wind in m/s.
+float windSlope2() { return 0.003 + 0.00512 * min(length(uWind), 15.0); }
+// The water's slope variance a pixel doesn't resolve: little up close (the
+// normals there carry the ripples), all of it once a pixel spans metres.
+// foot: the pixel's footprint on the water (m).
+float waterSlope2(float foot) { return mix(0.001, windSlope2(), smoothstep(0.3, 6.0, foot)); }
+// The key light's glitter on water: a Beckmann lobe over the slopes s2 the
+// normal n doesn't carry, so the far sea shows a path of light toward the
+// sun that widens with the wind. Per unit key light, unclamped: the post pass
+// rolls the highlights off and blooms them.
+float glint(vec3 n, vec3 V, vec3 L, float s2) {
+  if (dot(n, L) <= 0.0) return 0.0;
+  vec3 H = normalize(L + V);
+  float nh2 = max(dot(n, H), 1e-3);
+  nh2 *= nh2;
+  float D = exp((nh2 - 1.0) / (nh2 * s2)) / (3.14159 * s2 * nh2 * nh2);
+  float F = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+  return min(D * F / (4.0 * max(dot(n, V), 0.05)), 200.0); // (half floats top out at 65504)
+}
+uniform float uKeyGlint; // how much the key light glitters: 1 the sun, the moon's real share at night (sky.ts)
+// Water from above: its body colour under the sky's reflection, plus glitter.
+// Where the facets are finer than a pixel (foot, m), the glitter breaks into
+// twinkling points instead of a smooth smear.
+vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec2 xz, float foot) {
+  float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
+  vec3 col = mix(body, skyColor(reflect(-V, n)), fres);
+  float g = glint(n, V, uSun, s2);
+  if (g > 0.01) {
+    vec2 q = xz / max(foot * 1.7, 0.05);
+    float sp = vnoise(q + vec2(uTime * 2.3, -uTime * 1.7)) * vnoise(q * 1.37 - vec2(uTime * 1.9, uTime * 2.1) + 5.2);
+    g *= mix(1.0, sp * sp * 9.0, smoothstep(0.3, 3.0, foot) * (1.0 - smoothstep(20.0, 80.0, foot)));
+  }
+  if (isnan(g) || isinf(g)) g = 0.0;
+  return col + uSunColor * g * uKeyGlint * (1.0 - 0.85 * uCloud);
+}
+// Wind ripples on open water: slow broad swells, and finer chop that fades
+// before it aliases (foot as above).
+vec3 rippleNormal(vec2 xz, float foot) {
+  float w = min(length(uWind), 15.0);
+  vec2 q = xz * 0.004 + uTime * vec2(0.01, 0.006);
+  float b = 0.02 + 0.004 * w;
+  vec2 g = (vec2(vnoise(q), vnoise(q + 9.1)) - 0.5) * b;
+  float a = (0.02 + 0.01 * w) * (1.0 - smoothstep(0.6, 2.5, foot));
+  if (a > 0.0) {
+    vec2 drift = uWind * 0.03 + vec2(0.12, 0.08);
+    vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
+    vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
+    const float ep = 0.35;
+    vec2 g1 = vec2(vnoise(p1 + vec2(ep, 0)) - vnoise(p1 - vec2(ep, 0)), vnoise(p1 + vec2(0, ep)) - vnoise(p1 - vec2(0, ep)));
+    vec2 g2 = vec2(vnoise(p2 + vec2(ep, 0)) - vnoise(p2 - vec2(ep, 0)), vnoise(p2 + vec2(0, ep)) - vnoise(p2 - vec2(0, ep)));
+    g += (g1 + 0.5 * g2) * a;
+  }
+  return normalize(vec3(g.x, 1.0, g.y));
+}
+// A pixel's footprint (m) on level ground at pos.
+float footAt(vec3 pos) {
+  vec3 v = uEye - pos;
+  float d = length(v);
+  return d * uPixelAngle / max(abs(v.y) / d, 0.04);
+}
 vec3 applyFog(vec3 col, vec3 pos) {
   float f = hazeAt(pos);
   if (uEdgeFade > 0.0) {
     float e = min(min(pos.x, uExtent.x - pos.x), min(pos.z, uExtent.y - pos.z));
     f = max(f, 1.0 - smoothstep(0.0, uEdgeFade, e));
   }
-  return mix(col, uFogColor, f);
+  return mix(col, hazeColor(pos), f);
 }
 `;
 
@@ -240,6 +311,15 @@ void main() {
   vec4 b = uInvViewProj * vec4(vNdc, 1.0, 1.0);
   vec3 dir = normalize(b.xyz / b.w - a.xyz / a.w);
   vec3 c = skyColor(dir);
+  // The sun's disc (~0.3° across, a little over true size), limb-darkened,
+  // far brighter than anything else: the post pass blooms it.
+  const float SUN_R = 0.0052;
+  float ang = length(dir - uSunDisc);
+  if (ang < SUN_R && dir.y > -0.01) {
+    float x = ang / SUN_R;
+    float limb = 1.0 - 0.5 * (1.0 - sqrt(max(1.0 - x * x, 0.0)));
+    c += sunWarm() * 28.0 * limb * (1.0 - smoothstep(0.8, 1.0, x)) * (1.0 - uCloud) * smoothstep(-0.01, 0.005, dir.y);
+  }
   // Below the horizon: deep haze, so the cut-away block floats in air.
   if (dir.y < 0.0) c = mix(uFogColor, uFogColor * 0.62, smoothstep(0.0, -0.6, dir.y));
   // Zoomed far out: the sky above the Earth's limb turns to space, with a
@@ -596,7 +676,19 @@ uniform bool uUseImagery;
 uniform bool uShowSwash;
 uniform float uRunup;
 uniform float uMhhw;
+uniform sampler2D uLand; // the water map's code per grid cell (flood.ts MAP_*): 3 inland water
+uniform float uHasLand;
 out highp vec4 fragColor;
+
+float inlandCell(ivec2 p) { return abs(texelFetch(uLand, clamp(p, ivec2(0), uSize - 1), 0).r * 255.0 - 3.0) < 0.5 ? 1.0 : 0.0; }
+// 0..1: how much of the ground here the map has as a lake or river.
+float inlandAt(vec2 uv) {
+  if (uHasLand < 0.5) return 0.0;
+  vec2 f = clamp(uv, 0.0, 1.0) * vec2(uSize - 1);
+  ivec2 i = ivec2(floor(f));
+  vec2 t = fract(f);
+  return mix(mix(inlandCell(i), inlandCell(i + ivec2(1, 0)), t.x), mix(inlandCell(i + ivec2(0, 1)), inlandCell(i + ivec2(1, 1)), t.x), t.y);
+}
 
 vec3 ramp(float e) {
   if (e < 0.0) return mix(vec3(0.42, 0.40, 0.33), vec3(0.18, 0.22, 0.24), clamp(-e / 15.0, 0.0, 1.0));
@@ -669,6 +761,14 @@ void main() {
 
   // m.r: 1 sea now, ~0.38 intertidal (dry now, reached by the sea at MHHW), 0 never reached.
   if (m.r < 0.2 && e < uLevel) col = mix(col, vec3(0.36, 0.42, 0.52), 0.45);
+  // Lakes and rivers: the photo of the water as the body, under the sky's
+  // reflection and the sun's glitter. (The sea is the water mesh's.)
+  float inland = inlandAt(vUV) * (1.0 - smoothstep(0.2, 0.5, m.r)) * smoothstep(0.3, 0.12, slope);
+  if (inland > 0.01) {
+    float lf = footAt(vPos);
+    vec3 lake = waterShade(col * 0.8, rippleNormal(vPos.xz, lf), normalize(uEye - vPos), waterSlope2(lf), vPos.xz, lf);
+    col = mix(col, lake, smoothstep(0.3, 0.7, inland));
+  }
   // A film of water on soaked sand mirrors the sky and catches the sun.
   if (soaked > 0.01 && rel > -0.05) {
     vec3 Vw = normalize(uEye - vPos);
@@ -780,7 +880,6 @@ in vec2 vUV;
 in vec3 vPos;
 uniform sampler2D uMask;
 uniform float uChop;
-uniform float uPixelAngle;
 out highp vec4 fragColor;
 
 void main() {
@@ -849,10 +948,7 @@ void main() {
   body += vec3(0.05, 0.45, 0.38) * (uSunColor + uAmbient * 0.5) * (pow(crest, 3.0) * (0.25 + 0.75 * through) * (0.3 + s.surf) + s.lip * 0.6);
 
   float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  vec3 R = reflect(-V, n);
-  vec3 col = mix(body, skyColor(R), fres * 0.65);
-  float rs = max(dot(R, uSun), 0.0);
-  col += uSunColor * (pow(rs, 700.0) * 6.0 + pow(rs, 90.0) * 0.25) * (1.0 - 0.85 * uCloud);
+  vec3 col = waterShade(body, n, V, waterSlope2(foot), xz, foot);
 
   float nz = fbmAA(xz * 0.045 + vec2(uTime * 0.05, -uTime * 0.03), foot * 0.045);
   float fine = fbmAA(xz * 0.17 - vec2(uTime * 0.11, uTime * 0.07), foot * 0.17);
@@ -905,11 +1001,8 @@ void main() {
   float ek = windowEdgeK(xz);
   if (ek < 1.0 && depth > 0.5) {
     vec3 rb = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    float rf = 0.02 + 0.98 * pow(1.0 - max(V.y, 0.0), 5.0);
-    vec3 rR = reflect(-V, vec3(0.0, 1.0, 0.0));
-    vec3 ring = mix(rb, skyColor(rR), rf * 0.7);
-    float rrs = max(dot(rR, uSun), 0.0);
-    ring += uSunColor * (pow(rrs, 400.0) * 3.0 + pow(rrs, 60.0) * 0.15) * (1.0 - 0.85 * uCloud);
+    float rfoot = footAt(vPos);
+    vec3 ring = waterShade(rb, rippleNormal(xz, rfoot), V, waterSlope2(rfoot), xz, rfoot);
     col = mix(ring, col, ek);
     alpha = mix(1.0, alpha, ek);
   }
@@ -1074,7 +1167,6 @@ in float aH;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 uniform float uLevel;
-uniform float uPixelAngle;
 out float vH;
 out vec3 vPos;
 void main() {
