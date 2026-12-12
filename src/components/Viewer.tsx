@@ -28,7 +28,10 @@ import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 import { approxMhhw } from '@/data/coops';
 import { coordLabel } from '@/lib/format';
-import { areaAt, controlled, deleteArea, keepStorage, listAreas, mb, putArea, record, setPending, startAreaWorker, stopRecording, storageUse, takePending, type Area } from '@/lib/areas';
+import {
+  areaAt, buildSeconds, buildingJob, controlled, deleteArea, enqueue, getRun, keepStorage, listAreas, listQueue, mb, nextJob, putArea, record, recordingNow,
+  removeJob, retryFailed, setRun, startAreaWorker, stopRecording, storageUse, supported, updateJob, type Area, type Job,
+} from '@/lib/areas';
 import { runTour, tourStops, type TourProgress } from '@/sim/areaBuild';
 import { snap as snapGrid } from '@/data/geo';
 
@@ -662,68 +665,99 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
     document.cookie = lastSpotCookie(lat, lon, metaName.current);
   };
 
-  // Built areas (docs/area-build-plan.md): saved in the browser, served by public/sw.js.
+  // Built areas (docs/area-build-plan.md): saved in the browser, served by
+  // public/sw.js. Builds queue up and run one at a time, each from a fresh
+  // page load (what a page already holds in memory is never asked for again).
   const [areas, setAreas] = useState<Area[]>([]);
+  const [queue, setQueue] = useState<Job[]>([]);
   const [areaSize, setAreaSize] = useState(8);
   const [areasOpen, setAreasOpen] = useState(false);
   const [build, setBuild] = useState<(TourProgress & { name: string }) | null>(null);
   const [buildMsg, setBuildMsg] = useState('');
   const [storage, setStorage] = useState<{ used: number; quota: number } | null>(null);
   const buildCancel = useRef(false);
-  const refreshAreas = () => { setAreas(listAreas()); void storageUse().then(setStorage); };
+  const refreshAreas = () => { setAreas(listAreas()); setQueue(listQueue()); void storageUse().then(setStorage); };
   useEffect(() => { void startAreaWorker(); refreshAreas(); setInArea(areaAt(lat, lon)); }, [lat, lon]);
-  const buildArea = async (spec?: { name: string; lat: number; lon: number; sizeKm: number; id: string }) => {
-    const sess = sessionRef.current;
-    if (!sess || build) return;
-    const [la, lo] = posRef.current;
-    const name = metaName.current ?? 'This area';
-    const job = spec ?? { name, lat: la, lon: lo, sizeKm: areaSize, id: `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 30)}-${Date.now().toString(36)}` };
-    if (!spec) {
-      // Record from a fresh page load: what this page already holds in memory
-      // would never be asked for again (and the worker may not be in control yet).
-      setBuildMsg('Starting… (the page reloads once)');
-      try {
-        await navigator.serviceWorker.ready;
-        await record(job.id);
-      } catch (e) { setBuildMsg(`Couldn't build: ${(e as Error).message}`); return; }
-      setPending(job);
-      location.href = exploreHref(job.lat, job.lon, job.name);
+  const addArea = (p: { name: string; lat: number; lon: number }, sizeKm = areaSize, replaces?: string) => {
+    if (listQueue().some((j) => j.status !== 'failed' && Math.abs(j.lat - p.lat) < 1e-4 && Math.abs(j.lon - p.lon) < 1e-4 && j.sizeKm === sizeKm)) return;
+    enqueue({ name: p.name, lat: p.lat, lon: p.lon, sizeKm, replaces });
+    setBuildMsg('');
+    refreshAreas();
+  };
+  /** Start the next waiting build: record, then load the page there. Done: back to where the queue started. */
+  const nextBuild = async () => {
+    const job = nextJob();
+    if (!job) {
+      const back = getRun();
+      setRun(null);
+      refreshAreas();
+      if (back && Math.hypot(back.lat - posRef.current[0], back.lon - posRef.current[1]) > 1e-3) location.href = exploreHref(back.lat, back.lon, back.name);
       return;
     }
-    void keepStorage();
+    if (!getRun()) setRun({ lat: posRef.current[0], lon: posRef.current[1], name: metaName.current });
+    setBuildMsg(`Starting ${job.name}… (the page reloads)`);
+    try {
+      await navigator.serviceWorker.ready;
+      await record(job.id);
+    } catch (e) {
+      updateJob(job.id, { status: 'failed', error: (e as Error).message });
+      setRun(null);
+      setBuildMsg(`Couldn't start: ${(e as Error).message}`);
+      refreshAreas();
+      return;
+    }
+    updateJob(job.id, { status: 'building' });
+    location.href = exploreHref(job.lat, job.lon, job.name);
+  };
+  const startQueue = () => { if (!build && nextJob()) { void keepStorage(); void nextBuild(); } };
+  /** This page was loaded for a build: tour it while the worker records. */
+  const runBuild = async (job: Job) => {
+    const sess = sessionRef.current;
+    if (!sess) return;
     buildCancel.current = false;
+    setAreasOpen(true);
+    setDrawerOpen(true);
     setBuildMsg('');
     setBuild({ name: job.name, stop: 0, stops: 1 });
-    setAreasOpen(true);
+    let ok = false;
     try {
-      if (!controlled()) throw new Error('the area cache is not running in this browser');
-      const ok = await runTour(tourStops(job.lat, job.lon, job.sizeKm), (st) => sess.goTo(st.lat, st.lon, st.distance), () => sess.moving(),
+      if (!controlled() || (await recordingNow()) !== job.id) throw new Error('recording stopped before the build began');
+      ok = await runTour(tourStops(job.lat, job.lon, job.sizeKm), (st) => sess.goTo(st.lat, st.lon, st.distance), () => sess.moving(),
         (p) => setBuild((b) => (b ? { ...b, ...p } : b)), () => buildCancel.current);
       const r = await stopRecording(job.id);
       if (ok) {
         putArea({ id: job.id, name: job.name, lat: job.lat, lon: job.lon, sizeKm: job.sizeKm, builtAt: Date.now(), files: r.files ?? 0, bytes: r.bytes ?? 0 });
+        if (job.replaces) await deleteArea(job.replaces);
+        removeJob(job.id);
         setBuildMsg(`Built ${job.name}: ${r.files ?? 0} files, ${mb(r.bytes ?? 0)}.`);
       } else {
         await deleteArea(job.id);
-        setBuildMsg('Build cancelled.');
+        removeJob(job.id);
+        setRun(null);
+        setBuildMsg('Build cancelled. The rest of the queue is waiting.');
       }
     } catch (e) {
       await stopRecording().catch(() => {});
-      await deleteArea(job.id);
-      setBuildMsg(`Couldn't build: ${(e as Error).message}`);
+      if (supported()) await caches.delete('tl-area-' + job.id);
+      updateJob(job.id, { status: 'failed', error: (e as Error).message });
+      setBuildMsg(`Couldn't build ${job.name}: ${(e as Error).message}`);
     }
     setBuild(null);
     refreshAreas();
     setInArea(areaAt(...posRef.current));
-    sess.goTo(job.lat, job.lon, 3500);
+    if (ok || !buildCancel.current) {
+      if (nextJob()) setTimeout(() => void nextBuild(), 1500);
+      else if (getRun()) setTimeout(() => void nextBuild(), 2500); // back to where you started
+      else sess.goTo(job.lat, job.lon, 3500);
+    }
   };
-  const buildRef = useRef(buildArea);
-  buildRef.current = buildArea;
-  // A build that reloaded the page first picks up once the view is in.
+  const runBuildRef = useRef(runBuild);
+  runBuildRef.current = runBuild;
+  // A build page: pick it up once the view is in.
   useEffect(() => {
     if (!viewReady) return;
-    const p = takePending();
-    if (p) { setDrawerOpen(true); setTimeout(() => void buildRef.current(p), 1500); }
+    const job = buildingJob();
+    if (job) setTimeout(() => void runBuildRef.current(job), 1500);
   }, [viewReady]);
 
   useEffect(() => {
@@ -893,36 +927,66 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         <details className="section" open={areasOpen} onToggle={(e) => setAreasOpen(e.currentTarget.open)}>
           <summary>Your areas</summary>
           <div className="section-body areas">
-            <p className="fine">Build the area around here once and it loads instantly next time, even offline. Everything outside it still streams. Saved in this browser only.</p>
-            {build ? (
+            <p className="fine">Build places you care about once and they load instantly, even offline. Everything else still streams. Saved in this browser only.</p>
+            <div className="row">
+              <select aria-label="Area size" value={areaSize} onChange={(e) => setAreaSize(Number(e.target.value))}>
+                <option value={4}>4 × 4 km</option>
+                <option value={8}>8 × 8 km</option>
+                <option value={12}>12 × 12 km</option>
+              </select>
+              <button type="button" disabled={!viewReady} onClick={() => addArea({ name: metaName.current ?? 'This area', lat: posRef.current[0], lon: posRef.current[1] })}>Add this view</button>
+            </div>
+            <SearchBox className="area-search" placeholder="Add a place: town, beach or lat,lon" label="Add a place to build"
+              onPick={(p) => addArea({ name: p.detail === 'Coordinates' ? coordLabel(p.lat, p.lon) : p.name, lat: p.lat, lon: p.lon })} />
+            {build && (
               <div className="area-build" role="status">
                 <p>Building {build.name}… stop {build.stop} of {build.stops}</p>
                 <progress max={build.stops} value={Math.max(0, build.stop - 1)} />
                 <button type="button" onClick={() => { buildCancel.current = true; }}>Cancel</button>
               </div>
-            ) : (
-              <div className="row">
-                <select aria-label="Area size" value={areaSize} onChange={(e) => setAreaSize(Number(e.target.value))}>
-                  <option value={4}>4 × 4 km</option>
-                  <option value={8}>8 × 8 km</option>
-                  <option value={12}>12 × 12 km</option>
-                </select>
-                <button type="button" disabled={!viewReady} onClick={() => void buildArea()}>Build this area</button>
-              </div>
+            )}
+            {queue.length > 0 && (
+              <>
+                <h3 className="area-head">Queue</h3>
+                <ul className="area-list">
+                  {queue.map((j) => (
+                    <li key={j.id} data-status={j.status}>
+                      <span className="area-name">{j.name}
+                        <small>{j.sizeKm} km · {j.status === 'building' ? 'building' : j.status === 'failed' ? `failed: ${j.error ?? ''}` : `waiting · about ${Math.ceil(buildSeconds(j.sizeKm) / 60)} min`}{j.replaces ? ' · rebuild' : ''}</small>
+                      </span>
+                      {j.status !== 'building' && <button type="button" aria-label={`Remove ${j.name} from the queue`} onClick={() => { removeJob(j.id); refreshAreas(); }}>Remove</button>}
+                    </li>
+                  ))}
+                </ul>
+                {!build && queue.some((j) => j.status === 'failed') && <button type="button" className="link" onClick={() => { retryFailed(); refreshAreas(); }}>Retry failed</button>}
+                {!build && queue.some((j) => j.status === 'waiting') && (() => {
+                  const w = queue.filter((j) => j.status === 'waiting');
+                  return (
+                    <button type="button" className="primary" disabled={!viewReady} onClick={startQueue}>
+                      Build {w.length === 1 ? w[0].name : `${w.length} areas`} · about {Math.ceil(w.reduce((s, j) => s + buildSeconds(j.sizeKm), 0) / 60)} min
+                    </button>
+                  );
+                })()}
+                <p className="fine">The camera flies over each area while it builds; the page reloads between areas.</p>
+              </>
             )}
             {buildMsg && <p className="fine" role="status">{buildMsg}</p>}
             {areas.length > 0 && (
-              <ul className="area-list">
-                {areas.map((a) => (
-                  <li key={a.id}>
-                    <span className="area-name">{a.name}<small>{a.sizeKm} km · {a.files} files · {mb(a.bytes)}</small></span>
-                    <button type="button" onClick={() => sessionRef.current?.goTo(a.lat, a.lon, 3500)}>Go</button>
-                    <button type="button" aria-label={`Delete ${a.name}`} onClick={() => void deleteArea(a.id).then(() => { refreshAreas(); setInArea(areaAt(...posRef.current)); })}>Delete</button>
-                  </li>
-                ))}
-              </ul>
+              <>
+                <h3 className="area-head">Built</h3>
+                <ul className="area-list">
+                  {areas.map((a) => (
+                    <li key={a.id}>
+                      <span className="area-name">{a.name}<small>{a.sizeKm} km · {mb(a.bytes)} · {new Date(a.builtAt).toLocaleDateString()}</small></span>
+                      <button type="button" onClick={() => sessionRef.current?.goTo(a.lat, a.lon, 3500)}>Go</button>
+                      <button type="button" title="Build it again with the newest map data" onClick={() => addArea(a, a.sizeKm, a.id)}>Rebuild</button>
+                      <button type="button" aria-label={`Delete ${a.name}`} onClick={() => void deleteArea(a.id).then(() => { refreshAreas(); setInArea(areaAt(...posRef.current)); })}>Delete</button>
+                    </li>
+                  ))}
+                </ul>
+              </>
             )}
-            {storage && storage.used > 0 && <p className="fine">This site uses {mb(storage.used)} of {mb(storage.quota)} available.</p>}
+            {storage && storage.used > 1e6 && <p className="fine">This site uses {mb(storage.used)} of {mb(storage.quota)} available.</p>}
           </div>
         </details>
         <details className="section">

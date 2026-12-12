@@ -7,7 +7,9 @@ import { exploreHref } from '@/lib/lastSpot';
 import { loadCatalog, parseCoords, searchLocal, type Place } from '@/lib/places';
 
 /** onPick: handle the chosen place yourself (e.g. fly the camera there) instead of opening it in a new view. */
-export default function SearchBox({ autoFocus = false, onPick }: { autoFocus?: boolean; onPick?: (p: Place) => void }) {
+export default function SearchBox({ autoFocus = false, onPick, placeholder = 'Search a beach, town, harbor or lat,lon', label = 'Search places', className = '' }: {
+  autoFocus?: boolean; onPick?: (p: Place) => void; placeholder?: string; label?: string; className?: string;
+}) {
   const router = useRouter();
   const listId = useId();
   const [q, setQ] = useState('');
@@ -68,11 +70,11 @@ export default function SearchBox({ autoFocus = false, onPick }: { autoFocus?: b
   };
 
   return (
-    <div className="search" ref={box}>
+    <div className={`search ${className}`.trim()} ref={box}>
       <input
         type="search"
-        placeholder="Search a beach, town, harbor or lat,lon"
-        aria-label="Search places"
+        placeholder={placeholder}
+        aria-label={label}
         role="combobox"
         aria-expanded={open && results.length > 0}
         aria-controls={listId}

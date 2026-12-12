@@ -64,9 +64,13 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (!wanted(url)) return;
   e.respondWith((async () => {
-    const hit = await caches.match(keyOf(req), { ignoreVary: true });
-    if (hit) return revive(hit);
     const id = await recording();
+    const hit = await caches.match(keyOf(req), { ignoreVary: true });
+    if (hit) {
+      // Saved by another area: this one keeps its own copy (deleting either leaves no holes).
+      if (id) e.waitUntil(caches.open(AREA + id).then(async (c) => { if (!(await c.match(keyOf(req)))) await c.put(keyOf(req), hit.clone()); }).catch(() => {}));
+      return revive(hit);
+    }
     const res = await fetch(req);
     if (id && (res.status === 200 || res.status === 206) && (res.type === 'basic' || res.type === 'cors')) {
       e.waitUntil(save(id, req, res.clone()).catch(() => {}));
