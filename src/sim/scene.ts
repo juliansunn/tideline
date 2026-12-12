@@ -10,6 +10,8 @@ import {
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { GroundMap } from './groundMap';
 import { Post } from './post';
+import { Reflection } from './reflection';
+import { MAP_INLAND, MAP_OCEAN } from './flood';
 import { loads } from './loadQueue';
 import type { LightMap } from './lighting';
 import { shiftGrid } from './shift';
@@ -164,6 +166,18 @@ export class Scene {
   /** The water map's codes per grid cell (flood.ts MAP_*), for lakes and rivers (setLand). */
   private landTex: THREE.DataTexture;
   private post: Post | null = null;
+  private reflection: Reflection | null = null;
+  private static blank: THREE.DataTexture | null = null;
+  /** A 1×1 placeholder for samplers with nothing to read. */
+  private static blankTex() {
+    if (!Scene.blank) { Scene.blank = new THREE.DataTexture(new Uint8Array(4), 1, 1); Scene.blank.needsUpdate = true; }
+    return Scene.blank;
+  }
+  /** Reflection target size as a fraction of the screen's; 0 turns reflections off (quality ladder). */
+  reflScale = 0.5;
+  private landArr: Uint8Array | null = null;
+  private reflEye = new THREE.Vector3();
+  private reflIvp = new THREE.Matrix4();
   private imageTex: THREE.Texture;
   private waveTex: THREE.DataTexture[] = [];
   private prevTex: THREE.DataTexture[] = [];
@@ -423,7 +437,10 @@ export class Scene {
     const hdrOk = !!gl && (!!gl.getExtension('EXT_color_buffer_float') || !!gl.getExtension('EXT_color_buffer_half_float'));
     this.renderer = new THREE.WebGLRenderer({ canvas, context: gl ?? undefined, antialias: false });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    if (hdrOk) this.post = new Post(this.renderer, this.renderer.getPixelRatio() >= 2 ? 2 : 4);
+    if (hdrOk) {
+      this.post = new Post(this.renderer, this.renderer.getPixelRatio() >= 2 ? 2 : 4);
+      this.reflection = new Reflection();
+    }
     this.renderer.setClearColor(this.fog, 1);
 
     this.elevTex = new THREE.DataTexture(elev, width, height, THREE.RedFormat, THREE.FloatType);
@@ -516,6 +533,11 @@ export class Scene {
       uAmbient: { value: new THREE.Vector3(0.5, 0.55, 0.6) },
       uGlow: { value: new THREE.Vector3() },
       uKeyGlint: { value: 1 },
+      uRefl: { value: Scene.blankTex() },
+      uReflMat: { value: new THREE.Matrix4() },
+      uReflOn: { value: 0 },
+      uReflLevel: { value: 0 },
+      uReflPass: { value: 0 },
       uLand: { value: this.landTex },
       uHasLand: { value: 0 },
       uNight: { value: 0 },
@@ -927,6 +949,59 @@ export class Scene {
     }
   }
 
+  /** The water the camera looks at: the height (m) of the lake or sea
+   *  first met going out from the view's target along the view, or null
+   *  (land, or outside the window). Lakes are level (levelLakes in world.ts). */
+  private waterPlane(): number | null {
+    const { x: W, y: H } = this.uniforms.uSize.value as THREE.Vector2;
+    const [ex, ez] = this.extent;
+    const t = this.camera.target, f = this.forwardXZ;
+    for (const d of [0, 250, 600, 1200, 2500, 4500, 8000]) {
+      const x = t[0] + f[0] * d, z = t[2] + f[1] * d;
+      if (x < 0 || z < 0 || x > ex || z > ez) continue;
+      const i = Math.round((z / ez) * (H - 1)) * W + Math.round((x / ex) * (W - 1));
+      const code = this.landArr?.[i] ?? 0;
+      if (code === MAP_INLAND && this.elev[i] > this.level + 1) return this.elev[i];
+      if (code === MAP_OCEAN || this.elev[i] <= this.level) return this.level;
+    }
+    return null;
+  }
+
+  /** Draw the scene mirrored in the water plane in view (reflection.ts), for
+   *  the water shaders to sample; off when there's none, from high up, or on
+   *  the lower quality levels. */
+  private renderReflection(eye: [number, number, number]) {
+    const u = this.uniforms, r = this.reflection;
+    u.uReflOn.value = 0;
+    if (!r || this.reflScale <= 0) return;
+    const m = this.waterPlane();
+    if (m === null) return;
+    const y = m * this.exag;
+    if ((eye[1] - y) / this.exag > 6000) return;
+    if (!r.setup(this.view, y, 0.6 * this.exag)) return;
+    r.resize(this.renderer, this.reflScale);
+    const water = this.meshes.water, wv = water.visible;
+    water.visible = false;
+    const eyeU = u.uEye.value as THREE.Vector3;
+    this.reflEye.copy(eyeU);
+    eyeU.setFromMatrixPosition(r.cam.matrixWorld);
+    this.reflIvp.copy(this.invViewProj);
+    this.invViewProj.multiplyMatrices(r.cam.matrixWorld, r.cam.projectionMatrixInverse);
+    u.uRefl.value = Scene.blankTex(); // never sample the target being drawn
+    u.uReflPass.value = 1;
+    this.renderer.setRenderTarget(r.rt);
+    this.renderer.render(this.scene, r.cam);
+    this.renderer.setRenderTarget(null);
+    u.uReflPass.value = 0;
+    this.invViewProj.copy(this.reflIvp);
+    eyeU.copy(this.reflEye);
+    water.visible = wv;
+    u.uRefl.value = r.rt.texture;
+    (u.uReflMat.value as THREE.Matrix4).copy(r.texMatrix);
+    u.uReflLevel.value = m;
+    u.uReflOn.value = 1;
+  }
+
   /** The water map over the grid (MAP_* per cell, edited in place as tiles
    *  land: elevChanged re-uploads it); null: heights alone. */
   setLand(land: Uint8Array | null) {
@@ -940,6 +1015,7 @@ export class Scene {
       this.landTex.needsUpdate = true;
       this.uniforms.uLand.value = this.landTex;
     }
+    this.landArr = ok ? land : null;
     this.uniforms.uHasLand.value = ok ? 1 : 0;
   }
 
@@ -1206,6 +1282,7 @@ export class Scene {
       this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
     }
     this.updateSoftElev();
+    this.renderReflection(eye);
     this.post?.begin();
     this.renderer.render(this.scene, this.view);
     if (sk.rain > 0.01) {
@@ -1299,6 +1376,7 @@ export class Scene {
     this.far?.dispose();
     this.quad?.dispose();
     this.post?.dispose();
+    this.reflection?.dispose();
     this.renderer.dispose();
   }
 }

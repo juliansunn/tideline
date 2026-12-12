@@ -218,7 +218,7 @@ void main() {
     // sky reflection, glint, slow ripples.
     float foot = footAt(vPos);
     vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos.xz, foot);
+    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, isSea(e, w) ? uLevel : e);
   } else {
     float s = 1.0 / ${TILE_PX.toFixed(1)};
     float dx = (texE(uElevT, euv + vec2(s, 0.0)) - texE(uElevT, euv - vec2(s, 0.0))) * uExag / (2.0 * uCell.x);
