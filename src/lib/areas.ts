@@ -15,7 +15,6 @@ export type Area = {
 };
 
 const KEY = 'tl-areas';
-const PENDING = 'tl-area-pending';
 
 export function listAreas(): Area[] {
   try { return JSON.parse(localStorage.getItem(KEY) ?? '[]') as Area[]; } catch { return []; }
@@ -76,12 +75,51 @@ export async function storageUse(): Promise<{ used: number; quota: number } | nu
   try { const e = await navigator.storage.estimate(); return { used: e.usage ?? 0, quota: e.quota ?? 0 }; } catch { return null; }
 }
 
-/** A build that has to reload the page first (the worker wasn't in control yet). */
-export function setPending(p: { name: string; lat: number; lon: number; sizeKm: number; id: string } | null) {
-  try { if (p) sessionStorage.setItem(PENDING, JSON.stringify(p)); else sessionStorage.removeItem(PENDING); } catch {}
+// --- The build queue: areas waiting to build, one at a time (each from a fresh page load). ---
+
+export type Job = {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+  sizeKm: number;
+  status: 'waiting' | 'building' | 'failed';
+  error?: string;
+  /** Rebuild: the area this one replaces once it's done. */
+  replaces?: string;
+};
+/** Where to come back to when the queue is done. */
+export type Run = { lat: number; lon: number; name?: string };
+
+const QUEUE = 'tl-area-queue';
+const RUN = 'tl-area-run';
+const read = <T,>(k: string, d: T): T => { try { const v = localStorage.getItem(k); return v ? (JSON.parse(v) as T) : d; } catch { return d; } };
+const write = (k: string, v: unknown) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+
+export const listQueue = () => read<Job[]>(QUEUE, []);
+const saveQueue = (q: Job[]) => write(QUEUE, q);
+export function newAreaId(name: string) {
+  return `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'area'}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 }
-export function takePending(): { name: string; lat: number; lon: number; sizeKm: number; id: string } | null {
-  try { const v = sessionStorage.getItem(PENDING); sessionStorage.removeItem(PENDING); return v ? JSON.parse(v) : null; } catch { return null; }
+export function enqueue(j: Omit<Job, 'status' | 'id'> & { id?: string }) {
+  const job: Job = { ...j, id: j.id ?? newAreaId(j.name), status: 'waiting' };
+  saveQueue([...listQueue(), job]);
+  return job;
 }
+export const updateJob = (id: string, patch: Partial<Job>) => saveQueue(listQueue().map((j) => (j.id === id ? { ...j, ...patch } : j)));
+export const removeJob = (id: string) => saveQueue(listQueue().filter((j) => j.id !== id));
+/** Failed jobs back to waiting. */
+export const retryFailed = () => saveQueue(listQueue().map((j) => (j.status === 'failed' ? { ...j, status: 'waiting', error: undefined } : j)));
+export const nextJob = () => listQueue().find((j) => j.status === 'waiting') ?? null;
+export const buildingJob = () => listQueue().find((j) => j.status === 'building') ?? null;
+
+export const getRun = () => read<Run | null>(RUN, null);
+export const setRun = (r: Run | null) => write(RUN, r);
+
+/** Tour stops for a size, and a rough build time (s): ~6 s a stop plus the load. */
+export const buildSeconds = (sizeKm: number) => 20 + 6 * (2 + Math.max(1, Math.round(sizeKm / 2)) ** 2);
+
+/** The area the worker is recording now, if any. */
+export const recordingNow = async () => (await ask<{ rec?: string | null }>({ type: 'ping' })).rec ?? null;
 
 export const mb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
