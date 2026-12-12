@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { exploreHref, lastSpotCookie, parseLastSpot } from '../src/lib/lastSpot';
+import { exploreHref, lastSpotCookie, parseLastSpot, cleanName } from '../src/lib/lastSpot';
 
 describe('last spot', () => {
   it('round-trips through the cookie', () => {
@@ -15,5 +15,14 @@ describe('last spot', () => {
   it('builds explore links', () => {
     expect(exploreHref(1, 2)).toBe('/explore/1.0000,2.0000');
     expect(exploreHref(1, 2, 'A B')).toBe('/explore/1.0000,2.0000?name=A%20B');
+  });
+});
+
+describe('cleanName', () => {
+  it('drops junk an old link left on the name', () => {
+    expect(cleanName('36.977°N 122.041°W,tiles=google')).toBe('36.977°N 122.041°W');
+    expect(cleanName('Santa Cruz')).toBe('Santa Cruz');
+    expect(cleanName('Avila Beach, CA')).toBe('Avila Beach, CA');
+    expect(cleanName(',tiles=google')).toBeUndefined();
   });
 });

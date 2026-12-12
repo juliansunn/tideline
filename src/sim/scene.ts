@@ -1196,6 +1196,20 @@ export class Scene {
     return top * (1 - ty) + bottom * ty;
   }
 
+  /** Where a screen point's ray meets the level plane at height y (world units), or null above the horizon. */
+  rayToPlane(clientX: number, clientY: number, y: number): [number, number] | null {
+    this.syncCamera();
+    const rect = this.canvas.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, 1 - ((clientY - rect.top) / rect.height) * 2);
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(ndc, this.view);
+    const { origin: o, direction: d } = ray.ray;
+    if (d.y > -1e-3) return null;
+    const s = (y - o.y) / d.y;
+    if (s < 0) return null;
+    return [o.x + d.x * s, o.z + d.z * s];
+  }
+
   /** Ray-march from a screen point to the terrain or water surface. */
   pick(clientX: number, clientY: number): Pick | null {
     this.syncCamera();

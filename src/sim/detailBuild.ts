@@ -481,11 +481,24 @@ export function lampsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
 /** Road classes the traffic layer drives on (index = code in roadsOf's output). */
 export const ROAD_CLASSES = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'ramp'] as const;
 
+/** Fields before each road's points in roadsOf's output. */
+export const ROAD_HEAD = 8;
+
+/** How built up a tile is (0 open country .. 1 town), from its buildings per km²:
+ *  traffic on the same class of road is far lighter out in the country. */
+export function builtUp(buildings: number, km2: number) {
+  return Math.min(1, Math.sqrt(buildings / Math.max(0.05, km2) / 600));
+}
+
 /** Drivable roads in the tile for the traffic layer (cars.ts), as runs of
  *  points inside the tile: [n, class code, oneway (1, 0, -1), width (m),
- *  bridge (0/1), seed (0..1), then n × (x, ground or NaN, z)] after another.
- *  No tunnels, service roads, tracks or unpaved lanes. */
-export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground'], laid: Laid[] = []): Float32Array | null {
+ *  bridge (0/1), seed (0..1), lanes each way (0: the class's usual), busy
+ *  (demand multiplier, 0..1), then n × (x, ground or NaN, z)] after another.
+ *  No tunnels, service roads, tracks or unpaved lanes.
+ *  urban: builtUp() of the tile. A trunk or primary road mapped as one two-way
+ *  line is undivided: one lane each way out of town (Highway 1 up the coast),
+ *  unless it is tagged an expressway. */
+export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground'], laid: Laid[] = [], urban = 1): Float32Array | null {
   const tl = vt?.layers.transportation;
   if (!tl) return null;
   const ext = tl.extent, tw = mx(ext, ext), th = mz(ext, ext);
@@ -505,6 +518,11 @@ export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
     const oneway = ramp ? (st.oneway || 1) : st.oneway;
     const bridge = p.brunnel === 'bridge' ? 1 : 0;
     const seed = hash(i * 7.31 + tl.length * 0.17);
+    const undivided = oneway === 0 && (code === 1 || code === 2);
+    const lanes = undivided && Number(p.expressway ?? 0) !== 1 && urban < 0.5 ? 1 : 0;
+    // Busy: town traffic at 1, open country about a quarter (a two-lane highway's
+    // few hundred cars an hour each way at peak against a city arterial's thousands).
+    const busy = 0.25 + 0.75 * urban;
     for (const line of f.loadGeometry() as Pt[][]) {
       const M = line.map((q) => ({ x: mx(q.x, ext), y: mz(q.y, ext) }));
       // On a bridge: the drawn deck's heights (addBridges), not the ground or water under it.
@@ -513,7 +531,7 @@ export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
       let run: number[] = [];
       const flush = () => {
         if (run.length >= 2) {
-          out.push(run.length, code, oneway, st.w, bridge, seed);
+          out.push(run.length, code, oneway, st.w, bridge, seed, lanes, busy);
           for (const j of run) {
             const q = M[j];
             const g = deck ? deck[j] : ground((q.x / tw) * ext, (q.y / th) * ext, ext);
@@ -741,7 +759,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const lamps = lampsOf(vt, mx, mz, ground);
   out.lamps = lamps?.lamps ?? null;
   out.lampArm = lamps?.arm ?? null;
-  out.roads = roadsOf(vt, mx, mz, ground, laid);
+  out.roads = roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6));
   if (pos.length) {
     const position = new Float32Array(pos);
     const roofUv = new Float32Array((pos.length / 3) * 2).fill(-1);

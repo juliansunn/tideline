@@ -5,6 +5,11 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       {
+        // The area cache worker (public/sw.js): always fetch the current one.
+        source: '/sw.js',
+        headers: [{ key: 'Cache-Control', value: 'no-cache, no-store, must-revalidate' }],
+      },
+      {
         source: '/regions/:path*',
         headers: [{ key: 'Cache-Control', value: 'public, max-age=3600, s-maxage=604800' }],
       },

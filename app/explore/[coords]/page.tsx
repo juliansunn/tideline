@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import Viewer from '@/components/Viewer';
+import { cleanName } from '@/lib/lastSpot';
 
 function parse(coords: string) {
   const [a, b] = decodeURIComponent(coords).split(',').map(Number);
@@ -10,7 +11,8 @@ function parse(coords: string) {
 
 export async function generateMetadata({ searchParams }: { searchParams: Promise<{ name?: string }> }): Promise<Metadata> {
   const { name } = await searchParams;
-  return { title: name ? `Tideline · ${name.slice(0, 80)}` : 'Tideline' };
+  const n = cleanName(name);
+  return { title: n ? `Tideline · ${n}` : 'Tideline' };
 }
 
 // The 3D world, opened at a point.
@@ -19,5 +21,5 @@ export default async function Explore({ params, searchParams }: { params: Promis
   const { name } = await searchParams;
   const p = parse(coords);
   if (!p) notFound();
-  return <Viewer lat={p.lat} lon={p.lon} name={name?.slice(0, 80)} />;
+  return <Viewer lat={p.lat} lon={p.lon} name={cleanName(name)} />;
 }
