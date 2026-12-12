@@ -87,7 +87,7 @@ void main() {
   vec3 light = uAmbient * (0.75 + 0.35 * n.y) + uSunColor * lambert;
   // At night: a warm glow (cabin and deck lights) so traffic still reads.
   vec3 col = vCol * light + uSunColor * spec + vCol * vec3(1.0, 0.85, 0.6) * uNight * 0.35;
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos) * 0.7), 1.0);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos) * 0.7), 1.0);
 }`;
 
 // Navigation lights, beacons, strobes and the highlight ring, as points.

@@ -283,6 +283,7 @@ export class Engine {
     });
     this.baseTerrainStep = scene.quality.terrainStep;
     this.scene = scene;
+    scene.setLand(this.land);
     this.applyQuality(this.qualityLevel);
     scene.mhhw = region.datums.mhhw;
     const [tx, tz_] = Scene.lonLatToWorld(region.bbox, extent, ...region.camera.target);

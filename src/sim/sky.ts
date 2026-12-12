@@ -95,6 +95,10 @@ export type SkyState = {
   zenith: RGB;
   horizon: RGB;
   ambient: RGB;
+  /** twilight glow low in the sky toward the sun, after sunset and before sunrise */
+  glow: RGB;
+  /** how much the key light glitters on water: 1 for the sun; the moon's lit share at night (its readable-night floor doesn't) */
+  keyGlint: number;
   night: number; // 0 day .. 1 full night (stars)
   cloud: number;
   rain: number; // 0..1 intensity
@@ -119,14 +123,20 @@ export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather)
   const moonColor = scale([0.55, 0.64, 0.85], (0.16 + 0.34 * moonLit * moonUp) * (1 - 0.6 * overcast));
   const useSun = el > -3;
 
-  const clearZen = mix([0.035, 0.055, 0.11], mix([0.17, 0.37, 0.66], [0.12, 0.2, 0.4], golden), day);
-  const clearHor = mix([0.09, 0.12, 0.19], mix([0.62, 0.72, 0.8], [0.95, 0.6, 0.38], golden), day);
-  const grey = scale([0.56, 0.6, 0.64], 0.15 + 0.85 * day);
+  // Twilight: with the sun just down the sky stays blue for a while (the
+  // blue hour), darkening through nautical twilight.
+  const tw = smooth(-10, -0.5, el);
+  const clearZen = mix(mix([0.035, 0.055, 0.11], [0.08, 0.13, 0.3], tw), mix([0.17, 0.37, 0.66], [0.12, 0.2, 0.4], golden), day);
+  const clearHor = mix(mix([0.09, 0.12, 0.19], [0.3, 0.31, 0.44], tw), mix([0.62, 0.72, 0.8], [0.95, 0.6, 0.38], golden), day);
+  const grey = scale([0.56, 0.6, 0.64], 0.15 + 0.85 * Math.max(day, 0.45 * tw));
+  // The afterglow on the sun's side: strongest a couple of degrees down.
+  const glowK = Math.exp(-(((el + 2.5) / 3.5) ** 2)) * (1 - smooth(-1, 4, el)) * (1 - 0.85 * overcast);
+  const glow = scale([1.0, 0.42, 0.18], 0.6 * glowK);
   const zenith = mix(clearZen, scale(grey, 0.85), overcast * 0.9);
   const horizon = mix(clearHor, grey, overcast * 0.85);
   const ambient = mix(scale(mix(zenith, horizon, 0.5), 0.9 + 0.35 * golden * day), scale(grey, 0.9), overcast * 0.5);
 
-  const nightLift = 1 - day; // ambient floor at dusk and night
+  const nightLift = (1 - day) * (1 - 0.5 * tw); // ambient floor at dusk and night
   const rain = smooth(0, 6, w.rainMm);
   const visM = Math.min(40000, Math.max(600, w.visKm * 1000)) * (1 - 0.25 * rain);
   const to = (w.windFrom + 180) * RAD; // wind blows toward
@@ -139,7 +149,9 @@ export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather)
     zenith,
     horizon,
     ambient: [0, 1, 2].map((i) => ambient[i] + moonColor[i] * 0.3 + [0.13, 0.16, 0.24][i] * nightLift) as RGB,
-    night: 1 - smooth(-12, -2, el),
+    glow,
+    keyGlint: useSun ? 1 : moonLit * moonUp * (1 - 0.6 * overcast),
+    night: 1 - smooth(-13, -5, el),
     cloud,
     rain,
     wind: [Math.sin(to) * w.windMs, -Math.cos(to) * w.windMs],

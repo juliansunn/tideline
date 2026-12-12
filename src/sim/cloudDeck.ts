@@ -78,7 +78,7 @@ void main() {
     float shade = mix(0.92, 0.5, dens * cover) * (1.0 - 0.35 * rain);
     col = vec3(shade) * (uAmbient * 1.15 + uSunColor * 0.22);
   }
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos) * 0.75), a * 0.94);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos) * 0.75), a * 0.94);
 }`;
 
 function grid(n: number) {

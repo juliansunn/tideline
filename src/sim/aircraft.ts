@@ -56,7 +56,7 @@ void main() {
   float spec = pow(max(dot(reflect(-uSun, n), V), 0.0), 40.0) * 0.5;
   vec3 light = uAmbient * (0.7 + 0.4 * (0.5 + 0.5 * n.y)) * 0.85 + uSunColor * lambert;
   vec3 col = vCol * light + uSunColor * spec;
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
 /** The plane: nose toward -z, up +y, right +x, about 8 m long. */

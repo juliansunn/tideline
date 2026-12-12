@@ -17,7 +17,7 @@ import { budget } from './budget';
 import { gpuOnly } from './gpuOnly';
 import { tilesUrl } from './labels';
 import { Workers } from './terrain/workers';
-import { OCEAN_SHORE_M, type WaterMask } from './terrain/waterMask';
+import { OCEAN_SHORE_M, levelLakes, type WaterMask } from './terrain/waterMask';
 import { LEVEE_HOLD_M } from './flood';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
@@ -187,6 +187,8 @@ uniform vec4 uHole;      // lon/lat box drawn by the ring inside: w, s, e, n
 uniform float uHoleIsWin; // the hole is the detailed window: only cut where its tile is in
 uniform float uLevel;
 uniform float uHasImg;
+uniform sampler2D uRingLake; // lake / river share per elevation texel
+uniform float uHasLake;
 out highp vec4 fragColor;
 ${SAMPLE}
 float re(vec2 uv) { return ringElev(uv); }
@@ -211,15 +213,10 @@ void main() {
   float eFrom = k < 1.0 ? fromElev(vMerc, eOwn) : eOwn;
   float e = mix(eFrom, eOwn, k);
   if (e <= SEA + uRise) {
-    // Distant sea: sky reflection, a sun glint and slow ripples; no waves.
-    vec2 q = vPos.xz * 0.004 + uTime * vec2(0.01, 0.006);
-    vec3 n = normalize(vec3((vnoise(q) - 0.5) * 0.04, 1.0, (vnoise(q + 9.1) - 0.5) * 0.04));
+    // Distant sea: sky reflection, the sun's glitter and ripples; no waves.
+    float foot = footAt(vPos);
     vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-    vec3 R = reflect(-V, n);
-    col = mix(body, skyColor(R), fres * 0.7);
-    float rs = max(dot(R, uSun), 0.0);
-    col += uSunColor * (pow(rs, 400.0) * 3.0 + pow(rs, 60.0) * 0.15) * (1.0 - 0.85 * uCloud);
+    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos.xz, foot);
   } else {
     float dx = (re(vUV + vec2(px.x, 0.0)) - re(vUV - vec2(px.x, 0.0))) * uExag / (2.0 * uRingCell.x);
     float dz = (re(vUV + vec2(0.0, px.y)) - re(vUV - vec2(0.0, px.y))) * uExag / (2.0 * uRingCell.y);
@@ -239,8 +236,14 @@ void main() {
     float lambert = max(dot(n, uSun), 0.0);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1;
+    // Lakes (the water map, levelled: levelLakes): the photo as the body.
+    float lake = uHasLake > 0.5 ? texture(uRingLake, vUV).r : 0.0;
+    if (lake > 0.3) {
+      float foot = footAt(vPos);
+      col = mix(col, waterShade(col * 0.8, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos.xz, foot), smoothstep(0.3, 0.7, lake));
+    }
   }
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
 function gridGeometry(n: number) {
@@ -318,6 +321,8 @@ type Ring = {
   mat: THREE.RawShaderMaterial;
   elevTex: THREE.DataTexture;
   imgTex: THREE.CanvasTexture;
+  /** lake / river cells of the water map, as the elevation texture's */
+  lakeTex: THREE.DataTexture | null;
   box: [number, number, number, number]; // lon/lat box covered: w, s, e, n
   loaded: boolean;
   elev: Float32Array | null; // CPU copy, for heightAt
@@ -340,7 +345,7 @@ type Ring = {
   hMat: THREE.RawShaderMaterial;
 };
 
-type CachedTile = { elev: Float32Array | null; img: ImageBitmap | null };
+type CachedTile = { elev: Float32Array | null; img: ImageBitmap | null; lake: Uint8Array | null };
 const MAX_CACHE = budget.farTiles;
 /** Seconds a ring takes to blend in (or out). */
 const MORPH_S = 0.8;
@@ -406,6 +411,8 @@ export class FarField {
           uHole: { value: new THREE.Vector4(0, 0, 0, 0) },
           uHoleIsWin: { value: 0 },
           uHasImg: { value: 0 },
+          uRingLake: { value: this.blankElev },
+          uHasLake: { value: 0 },
           uPrevElev: { value: this.blankElev },
           uPrevImg: { value: this.blankImg },
           uPrevSize: { value: new THREE.Vector2(2, 2) },
@@ -449,7 +456,7 @@ export class FarField {
       const hMesh = new THREE.Mesh(mesh.geometry, hMat);
       hMesh.frustumCulled = false;
       hMesh.visible = false;
-      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', loadedKey: '', mesh, mat, elevTex, imgTex, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1], shown: false, morph: 0, prev: null, par: null, hMesh, hMat, chunks, maxE: 1000 });
+      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', loadedKey: '', mesh, mat, elevTex, imgTex, lakeTex: null, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1], shown: false, morph: 0, prev: null, par: null, hMesh, hMat, chunks, maxE: 1000 });
     }
     // Coarse first, so finer rings overwrite them in the ground map.
     [...this.rings].reverse().forEach((r, i) => { r.hMesh.renderOrder = i; this.heightGroup.add(r.hMesh); });
@@ -601,7 +608,7 @@ export class FarField {
         if (wm) bakeWater(elev, wm);
       }
       wm?.image.close();
-      return { elev, img };
+      return { elev, img, lake: wm && wm.lake.some((v) => v >= 128) ? wm.lake : null };
     });
     this.cache.set(k, p);
     p.catch(() => this.cache.get(k) === p && this.cache.delete(k)); // dropped from the queue: fetch again if wanted later
@@ -638,12 +645,15 @@ export class FarField {
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, size, size);
     let imgs = 0;
+    const lake = got.some((t) => t.lake) ? new Uint8Array(size * size) : null;
     got.forEach((t, i) => {
       const tx = i % r.n, ty = Math.floor(i / r.n);
       if (t.elev) for (let y = 0; y < T; y++) elev.set(t.elev.subarray(y * T, y * T + T), (ty * T + y) * size + tx * T);
+      if (t.lake && lake) for (let y = 0; y < T; y++) lake.set(t.lake.subarray(y * T, y * T + T), (ty * T + y) * size + tx * T);
       // (width 0: evicted from the cache and closed while this waited)
       if (t.img?.width) { ctx.drawImage(t.img, tx * T, ty * T, T, T); imgs++; }
     });
+    if (lake) levelLakes(elev, lake, size, size, 64, SEA_M + 5); // (coastal lagoons are the sea's)
     const Z = 2 ** r.z;
     const merc = [x0 / Z, y0 / Z, (x0 + r.n) / Z, (y0 + r.n) / Z] as const;
     const lonOf = (mx: number) => mx * 360 - 180;
@@ -681,6 +691,16 @@ export class FarField {
     (u.uRingCell.value as THREE.Vector2).set(((r.box[2] - r.box[0]) * M_PER_DEG * Math.cos((midLat * Math.PI) / 180)) / size, ((r.box[3] - r.box[1]) * M_PER_DEG) / size);
     (u.uMerc.value as THREE.Vector4).set(...merc);
     u.uHasImg.value = imgs > 0 ? 1 : 0;
+    r.lakeTex?.dispose();
+    r.lakeTex = null;
+    if (lake) {
+      r.lakeTex = new THREE.DataTexture(lake, size, size, THREE.RedFormat, THREE.UnsignedByteType);
+      r.lakeTex.minFilter = r.lakeTex.magFilter = THREE.LinearFilter;
+      r.lakeTex.unpackAlignment = 1;
+      r.lakeTex.needsUpdate = true;
+    }
+    u.uRingLake.value = r.lakeTex ?? this.blankElev;
+    u.uHasLake.value = lake ? 1 : 0;
     r.elev = elev;
     r.merc = merc;
     let mxE = 0;
@@ -744,6 +764,7 @@ export class FarField {
     this.blankImg.dispose();
     for (const r of this.rings) {
       this.dropPrev(r);
+      r.lakeTex?.dispose();
       r.hMat.dispose();
       for (const c of r.chunks) c.mesh.geometry.dispose();
       r.abort?.abort();

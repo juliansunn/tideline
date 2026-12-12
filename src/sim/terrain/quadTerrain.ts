@@ -216,14 +216,9 @@ void main() {
   if (isSea(e, w) || w.g > 0.5) {
     // Open sea away from the coast simulation, or a lake at its own height:
     // sky reflection, glint, slow ripples.
-    vec2 q = vPos.xz * 0.004 + uTime * vec2(0.01, 0.006);
-    vec3 n = normalize(vec3((vnoise(q) - 0.5) * 0.04, 1.0, (vnoise(q + 9.1) - 0.5) * 0.04));
+    float foot = footAt(vPos);
     vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-    vec3 R = reflect(-V, n);
-    col = mix(body, skyColor(R), fres * 0.7);
-    float rs = max(dot(R, uSun), 0.0);
-    col += uSunColor * (pow(rs, 400.0) * 3.0 + pow(rs, 60.0) * 0.15) * (1.0 - 0.85 * uCloud);
+    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos.xz, foot);
   } else {
     float s = 1.0 / ${TILE_PX.toFixed(1)};
     float dx = (texE(uElevT, euv + vec2(s, 0.0)) - texE(uElevT, euv - vec2(s, 0.0))) * uExag / (2.0 * uCell.x);
@@ -246,7 +241,7 @@ void main() {
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1;
   }
-  fragColor = vec4(mix(col, uFogColor, hazeAt(vPos)), 1.0);
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
 // Height pass for the ground map (what buildings and trees stand on).
