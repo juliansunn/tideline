@@ -28,6 +28,8 @@ import { blendedWindow, loadTideCatalog } from '@/lib/tidePredict';
 import { GRID_DLAT, gridDLon, gridIndex } from '@/data/grid';
 import { approxMhhw } from '@/data/coops';
 import { coordLabel } from '@/lib/format';
+import { areaAt, controlled, deleteArea, keepStorage, listAreas, mb, putArea, record, setPending, startAreaWorker, stopRecording, storageUse, takePending, type Area } from '@/lib/areas';
+import { runTour, tourStops, type TourProgress } from '@/sim/areaBuild';
 import { snap as snapGrid } from '@/data/geo';
 
 /** Weather and swell over time (Open-Meteo), tide context: fetched by the
@@ -210,6 +212,9 @@ type Session = {
   plane: Aircraft;
   /** Glide the camera to a place (cancels any flight in progress). */
   flyTo(lat: number, lon: number, kind: string): void;
+  /** Glide the camera to a point at an eye distance (m); moving() while it's under way. */
+  goTo(lat: number, lon: number, distance: number): void;
+  moving(): boolean;
   stopFlight(): void;
   detach(): void;
 };
@@ -430,7 +435,7 @@ function attachWorld(engine: Engine, world: World, on: {
     roads.dispose();
     world.dispose();
   };
-  return { layers, plane, flyTo: flyCam, stopFlight, detach };
+  return { layers, plane, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };
 }
 
 /** Instruments, controls help and a touch stick while flying. */
@@ -645,13 +650,81 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const metaName = useRef<string | undefined>(undefined);
   metaName.current = meta?.name;
   const lastHref = useRef('');
+  const posRef = useRef<[number, number]>([lat, lon]);
+  const [inArea, setInArea] = useState<Area | null>(null);
   const moved = (lat: number, lon: number) => {
+    posRef.current = [lat, lon];
+    setInArea((a) => { const n = areaAt(lat, lon); return n?.id === a?.id ? a : n; });
     const href = exploreHref(lat, lon, metaName.current);
     if (href === lastHref.current) return;
     lastHref.current = href;
     window.history.replaceState(window.history.state, '', href);
     document.cookie = lastSpotCookie(lat, lon, metaName.current);
   };
+
+  // Built areas (docs/area-build-plan.md): saved in the browser, served by public/sw.js.
+  const [areas, setAreas] = useState<Area[]>([]);
+  const [areaSize, setAreaSize] = useState(8);
+  const [areasOpen, setAreasOpen] = useState(false);
+  const [build, setBuild] = useState<(TourProgress & { name: string }) | null>(null);
+  const [buildMsg, setBuildMsg] = useState('');
+  const [storage, setStorage] = useState<{ used: number; quota: number } | null>(null);
+  const buildCancel = useRef(false);
+  const refreshAreas = () => { setAreas(listAreas()); void storageUse().then(setStorage); };
+  useEffect(() => { void startAreaWorker(); refreshAreas(); setInArea(areaAt(lat, lon)); }, [lat, lon]);
+  const buildArea = async (spec?: { name: string; lat: number; lon: number; sizeKm: number; id: string }) => {
+    const sess = sessionRef.current;
+    if (!sess || build) return;
+    const [la, lo] = posRef.current;
+    const name = metaName.current ?? 'This area';
+    const job = spec ?? { name, lat: la, lon: lo, sizeKm: areaSize, id: `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 30)}-${Date.now().toString(36)}` };
+    if (!spec) {
+      // Record from a fresh page load: what this page already holds in memory
+      // would never be asked for again (and the worker may not be in control yet).
+      setBuildMsg('Starting… (the page reloads once)');
+      try {
+        await navigator.serviceWorker.ready;
+        await record(job.id);
+      } catch (e) { setBuildMsg(`Couldn't build: ${(e as Error).message}`); return; }
+      setPending(job);
+      location.href = exploreHref(job.lat, job.lon, job.name);
+      return;
+    }
+    void keepStorage();
+    buildCancel.current = false;
+    setBuildMsg('');
+    setBuild({ name: job.name, stop: 0, stops: 1 });
+    setAreasOpen(true);
+    try {
+      if (!controlled()) throw new Error('the area cache is not running in this browser');
+      const ok = await runTour(tourStops(job.lat, job.lon, job.sizeKm), (st) => sess.goTo(st.lat, st.lon, st.distance), () => sess.moving(),
+        (p) => setBuild((b) => (b ? { ...b, ...p } : b)), () => buildCancel.current);
+      const r = await stopRecording(job.id);
+      if (ok) {
+        putArea({ id: job.id, name: job.name, lat: job.lat, lon: job.lon, sizeKm: job.sizeKm, builtAt: Date.now(), files: r.files ?? 0, bytes: r.bytes ?? 0 });
+        setBuildMsg(`Built ${job.name}: ${r.files ?? 0} files, ${mb(r.bytes ?? 0)}.`);
+      } else {
+        await deleteArea(job.id);
+        setBuildMsg('Build cancelled.');
+      }
+    } catch (e) {
+      await stopRecording().catch(() => {});
+      await deleteArea(job.id);
+      setBuildMsg(`Couldn't build: ${(e as Error).message}`);
+    }
+    setBuild(null);
+    refreshAreas();
+    setInArea(areaAt(...posRef.current));
+    sess.goTo(job.lat, job.lon, 3500);
+  };
+  const buildRef = useRef(buildArea);
+  buildRef.current = buildArea;
+  // A build that reloaded the page first picks up once the view is in.
+  useEffect(() => {
+    if (!viewReady) return;
+    const p = takePending();
+    if (p) { setDrawerOpen(true); setTimeout(() => void buildRef.current(p), 1500); }
+  }, [viewReady]);
 
   useEffect(() => {
     let cancelled = false;
@@ -772,6 +845,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
             <span className="place">{meta?.name ?? 'Loading…'}</span>
             <span className="sub">
               <span ref={headingRef} className="compass-deg" />
+              {inArea && <span className="built" title={`Built area: ${inArea.name}`}>Built</span>}
               {s?.simulated && <span className="badge sim">WHAT-IF</span>}
               {loading && <span className="loading" title="Loading map detail">{tiles}</span>}
             </span>
@@ -816,6 +890,41 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
           </div>
         </details>
 
+        <details className="section" open={areasOpen} onToggle={(e) => setAreasOpen(e.currentTarget.open)}>
+          <summary>Your areas</summary>
+          <div className="section-body areas">
+            <p className="fine">Build the area around here once and it loads instantly next time, even offline. Everything outside it still streams. Saved in this browser only.</p>
+            {build ? (
+              <div className="area-build" role="status">
+                <p>Building {build.name}… stop {build.stop} of {build.stops}</p>
+                <progress max={build.stops} value={Math.max(0, build.stop - 1)} />
+                <button type="button" onClick={() => { buildCancel.current = true; }}>Cancel</button>
+              </div>
+            ) : (
+              <div className="row">
+                <select aria-label="Area size" value={areaSize} onChange={(e) => setAreaSize(Number(e.target.value))}>
+                  <option value={4}>4 × 4 km</option>
+                  <option value={8}>8 × 8 km</option>
+                  <option value={12}>12 × 12 km</option>
+                </select>
+                <button type="button" disabled={!viewReady} onClick={() => void buildArea()}>Build this area</button>
+              </div>
+            )}
+            {buildMsg && <p className="fine" role="status">{buildMsg}</p>}
+            {areas.length > 0 && (
+              <ul className="area-list">
+                {areas.map((a) => (
+                  <li key={a.id}>
+                    <span className="area-name">{a.name}<small>{a.sizeKm} km · {a.files} files · {mb(a.bytes)}</small></span>
+                    <button type="button" onClick={() => sessionRef.current?.goTo(a.lat, a.lon, 3500)}>Go</button>
+                    <button type="button" aria-label={`Delete ${a.name}`} onClick={() => void deleteArea(a.id).then(() => { refreshAreas(); setInArea(areaAt(...posRef.current)); })}>Delete</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {storage && storage.used > 0 && <p className="fine">This site uses {mb(storage.used)} of {mb(storage.quota)} available.</p>}
+          </div>
+        </details>
         <details className="section">
           <summary>Sea</summary>
           <div className="section-body">
