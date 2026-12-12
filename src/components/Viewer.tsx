@@ -136,9 +136,8 @@ async function refinePlace(engine: Engine, world: World, lat: number, lon: numbe
 /** Which way the view faces: a compass card that turns with the camera (its
  *  N points to true north on screen) under a fixed mark, and the bearing.
  *  Click to face north (exploring; while flying it follows the plane). */
-function Compass({ engineRef, flying }: { engineRef: { current: Engine | null }; flying: boolean }) {
+function Compass({ engineRef, flying, label }: { engineRef: { current: Engine | null }; flying: boolean; label: { current: HTMLSpanElement | null } }) {
   const card = useRef<SVGGElement>(null);
-  const label = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     let raf = 0, last = NaN;
     const tick = () => {
@@ -156,7 +155,7 @@ function Compass({ engineRef, flying }: { engineRef: { current: Engine | null };
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [engineRef]);
+  }, [engineRef, label]);
   const faceNorth = () => {
     const e = engineRef.current;
     if (!e || flying) return;
@@ -181,7 +180,6 @@ function Compass({ engineRef, flying }: { engineRef: { current: Engine | null };
         </g>
         <path d="M0 -29 L3.5 -22 L-3.5 -22 Z" className="compass-mark" />
       </svg>
-      <span ref={label} className="compass-deg" />
     </button>
   );
 }
@@ -368,23 +366,42 @@ function attachWorld(engine: Engine, world: World, on: {
     const [lon, lat] = far.lonLat(scene.camera.target[0], scene.camera.target[2]);
     if (Number.isFinite(lat) && Number.isFinite(lon)) on.moved(lat, lon);
   }));
-  // W A S D: glide the camera target along the view (in the frame loop).
+  // Keys, in the frame loop with a short ease in and out (not on/off):
+  // W A S D or the arrows move along the view, Q E turn, R F tilt, + − zoom, Shift faster.
   const keys = new Set<string>();
+  const MOVE_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'Equal', 'Minus', 'NumpadAdd', 'NumpadSubtract', 'ShiftLeft', 'ShiftRight'];
+  const kv = { f: 0, r: 0, turn: 0, tilt: 0, zoom: 0 };
   offs.push(engine.addFrameHook((dt) => {
-    if (!keys.size) return;
     if (scene.flying) { keys.clear(); return; } // the aircraft has the keys
-    const cam = scene.camera;
-    const f = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
-    const r = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
-    if (!f && !r) return;
-    const v = cam.distance * 0.45 * Math.min(0.05, dt) * (keys.has('ShiftLeft') ? 3 : 1);
-    cam.target[0] += (Math.cos(cam.yaw) * r - Math.sin(cam.yaw) * f) * v;
-    cam.target[2] += (-Math.sin(cam.yaw) * r - Math.cos(cam.yaw) * f) * v;
+    const has = (...k: string[]) => k.some((c) => keys.has(c));
+    const want = {
+      f: (has('KeyW', 'ArrowUp') ? 1 : 0) - (has('KeyS', 'ArrowDown') ? 1 : 0),
+      r: (has('KeyD', 'ArrowRight') ? 1 : 0) - (has('KeyA', 'ArrowLeft') ? 1 : 0),
+      turn: (has('KeyE') ? 1 : 0) - (has('KeyQ') ? 1 : 0),
+      tilt: (has('KeyR') ? 1 : 0) - (has('KeyF') ? 1 : 0),
+      zoom: (has('Minus', 'NumpadSubtract') ? 1 : 0) - (has('Equal', 'NumpadAdd') ? 1 : 0),
+    };
+    const ease = 1 - Math.exp(-Math.min(0.05, dt) / 0.12);
+    let any = false;
+    for (const k of Object.keys(kv) as (keyof typeof kv)[]) {
+      kv[k] += (want[k] - kv[k]) * ease;
+      if (Math.abs(kv[k]) < 0.002) kv[k] = 0;
+      any ||= kv[k] !== 0;
+    }
+    if (!any) return;
+    const cam = scene.camera, s = Math.min(0.05, dt), fast = has('ShiftLeft', 'ShiftRight') ? 3 : 1;
+    const v = cam.distance * 0.6 * s * fast;
+    cam.target[0] += (Math.cos(cam.yaw) * kv.r - Math.sin(cam.yaw) * kv.f) * v;
+    cam.target[2] += (-Math.sin(cam.yaw) * kv.r - Math.cos(cam.yaw) * kv.f) * v;
+    cam.yaw -= kv.turn * 1.4 * s;
+    cam.pitch = Math.min(1.45, Math.max(0.08, cam.pitch + kv.tilt * 0.6 * s));
+    cam.distance = Math.min(scene.maxDistance, Math.max(120, cam.distance * Math.exp(kv.zoom * 1.6 * s)));
   }));
   const down = (e: KeyboardEvent) => {
-    if ((e.target as HTMLElement).closest('input, select, textarea')) return;
-    if (scene.flying) return;
-    if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft'].includes(e.code)) return;
+    if ((e.target as HTMLElement).closest('input, select, textarea, [role="slider"]')) return;
+    if (scene.flying || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (!MOVE_KEYS.includes(e.code)) return;
+    if (e.code.startsWith('Arrow')) e.preventDefault();
     rig.cancelMove();
     keys.add(e.code);
   };
@@ -420,6 +437,9 @@ function attachWorld(engine: Engine, world: World, on: {
 function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
   const stick = useRef<HTMLDivElement>(null);
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
+  // The keys list starts open; folding it is remembered.
+  const [keysOpen, setKeysOpen] = useState(true);
+  useEffect(() => { try { if (localStorage.getItem('tl-fly-keys') === '0') setKeysOpen(false); } catch {} }, []);
   const move = (e: React.PointerEvent) => {
     const r = stick.current!.getBoundingClientRect();
     const x = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width) * 2 - 1));
@@ -446,9 +466,14 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
         </div>
       </div>
       {status && <div className={`flight-status${f.crashed ? ' bad' : ''}`}>{status}</div>}
-      <p className="flight-keys">
+      <details className="flight-keys" open={keysOpen} onToggle={(e) => {
+        const open = e.currentTarget.open;
+        setKeysOpen(open);
+        try { localStorage.setItem('tl-fly-keys', open ? '1' : '0'); } catch {}
+      }}>
+        <summary>Keys</summary>
         <kbd>W</kbd>/<kbd>S</kbd> nose down/up · <kbd>A</kbd>/<kbd>D</kbd> roll · <kbd>Q</kbd>/<kbd>E</kbd> rudder · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> throttle · <kbd>[</kbd>/<kbd>]</kbd> power · <kbd>Space</kbd> boost · <kbd>C</kbd> cockpit · scroll to zoom · <kbd>Esc</kbd> land here
-      </p>
+      </details>
       <div className="flight-touch">
         <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>
           <b style={{ transform: `translate(${knob[0] * 34}px, ${knob[1] * 34}px)` }} />
@@ -459,11 +484,59 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
   );
 }
 
+/** Sim seconds per real second; down to real time. */
 const SPEEDS = [
+  { value: 1, label: 'Real time' },
+  { value: 10, label: '10 s/s' },
+  { value: 60, label: '1 min/s' },
+  { value: 300, label: '5 min/s' },
+  { value: 900, label: '15 min/s' },
   { value: 1800, label: '30 min/s' },
   { value: 3600, label: '1 h/s' },
   { value: 10800, label: '3 h/s' },
+  { value: 21600, label: '6 h/s' },
 ];
+
+/** What the timeline draws besides time: a small menu of checkboxes. */
+function ShowMenu({ overlays, coastal, toggle }: {
+  overlays: { tide: boolean; sun: boolean; weather: boolean }; coastal: boolean; toggle: (k: 'tide' | 'sun' | 'weather') => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('pointerdown', away);
+    document.addEventListener('keydown', esc);
+    return () => { document.removeEventListener('pointerdown', away); document.removeEventListener('keydown', esc); };
+  }, [open]);
+  const items = [
+    ...(coastal ? [{ k: 'tide' as const, label: 'Tide', hint: 'curve, highs and lows' }] : []),
+    { k: 'sun' as const, label: 'Sun', hint: 'night, sunrise and sunset' },
+    { k: 'weather' as const, label: 'Weather', hint: 'cloud and rain' },
+  ];
+  const on = items.filter((i) => overlays[i.k]).length;
+  return (
+    <div className="show-menu" ref={box}>
+      <button type="button" className="show" aria-expanded={open} aria-haspopup="true" aria-controls="show-list"
+        title="What the timeline shows" onClick={() => setOpen((o) => !o)}>
+        Show{on ? <span className="count">{on}</span> : null}<span className="caret" aria-hidden="true">▾</span>
+      </button>
+      {open && (
+        <fieldset id="show-list" className="show-list">
+          <legend>On the timeline</legend>
+          {items.map((i) => (
+            <label key={i.k}>
+              <input type="checkbox" checked={overlays[i.k]} onChange={() => toggle(i.k)} />
+              <span>{i.label}<small>{i.hint}</small></span>
+            </label>
+          ))}
+        </fieldset>
+      )}
+    </div>
+  );
+}
 
 const ftLabel = (m: number) => `${(m / FT).toFixed(1)} ft`;
 
@@ -509,10 +582,28 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   useEffect(() => setQuadTerrain(Scene.quadWanted()), []);
   const [tiles, setTiles] = useState<string | null>(null);
   const [touch, setTouch] = useState(false);
-  // Phones: details, the tide chart and the panels start folded so the scene
-  // stays visible; the eye button hides all of it.
-  const [hudOpen, setHudOpen] = useState(true);
-  const [chartOpen, setChartOpen] = useState(false);
+  // The eye button hides all of it.
+  /** World settings' "Here now" section (the tide chart is drawn only while it is open). */
+  const [hereOpen, setHereOpen] = useState(true);
+  const tideRef = useRef<HTMLCanvasElement>(null);
+  /** What the timeline shows besides time (remembered). */
+  const [overlays, setOverlays] = useState({ tide: false, sun: true, weather: true });
+  useEffect(() => {
+    try { const o = JSON.parse(localStorage.getItem('tl-timeline') ?? 'null'); if (o) setOverlays((p) => ({ ...p, ...o })); } catch {}
+  }, []);
+  useEffect(() => { engineRef.current?.setTimeline(overlays); }, [overlays, viewReady]);
+  const toggleOverlay = (k: keyof typeof overlays) => setOverlays((o) => {
+    const next = { ...o, [k]: !o[k] };
+    try { localStorage.setItem('tl-timeline', JSON.stringify(next)); } catch {}
+    return next;
+  });
+  const [speed, setSpeed] = useState(3600);
+  useEffect(() => {
+    const v = Number(localStorage.getItem('tl-speed'));
+    if (SPEEDS.some((o) => o.value === v)) setSpeed(v);
+  }, []);
+  useEffect(() => { engineRef.current?.setSpeed(speed); }, [speed, viewReady]);
+  const headingRef = useRef<HTMLSpanElement>(null);
   const [chromeHidden, setChromeHidden] = useState(false);
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
   const layerOnRef = useRef(layerOn);
@@ -605,8 +696,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       console.error(err);
       if (!cancelled) setError(`Couldn't build this place: ${err.message}`);
     });
-    // Phones start with the details folded; the tide chart opens on request.
-    setHudOpen(window.innerWidth > 720);
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest('input, select, textarea')) return;
       if (e.code === 'Space') {
@@ -628,6 +717,13 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
 
   const engine = () => engineRef.current;
   const s = snap;
+  const seaShown = drawerOpen && hereOpen && !!s?.coastal && !chromeHidden;
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!e) return;
+    e.attachTideChart(seaShown ? tideRef.current : null);
+    return () => e.attachTideChart(null);
+  }, [seaShown, viewReady]);
   const playing = s?.mode === 'playing';
   const wave = s?.wave;
   const coastal = !!s?.coastal;
@@ -667,44 +763,28 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
         onClick={() => setChromeHidden((h) => !h)}>{chromeHidden ? '◱' : '◰'}</button>
 
-      <header className={`hud${hudOpen ? '' : ' folded'}${chrome ? '' : ' hidden'}`} aria-live="polite">
-        <div className="brand">
-          <h1>Tideline</h1>
-          <span className="place">{meta?.name ?? 'Loading…'}</span>
-          {s?.simulated && <span className="badge sim">WHAT-IF</span>}
-          <button type="button" className="fold" aria-expanded={hudOpen} aria-label={hudOpen ? 'Fewer details' : 'More details'}
-            onClick={() => setHudOpen((o) => !o)}>{hudOpen ? '−' : '+'}</button>
+      {/* While you move: only where you are (and what's still loading). Everything else is in World settings. */}
+      {!chromeHidden && (
+        <div className={`place-chip${flying ? ' flying' : ''}`}>
+          <Compass engineRef={engineRef} flying={flying} label={headingRef} />
+          <div className="place-text" aria-live="polite">
+            <h1 className="sr-only">Tideline</h1>
+            <span className="place">{meta?.name ?? 'Loading…'}</span>
+            <span className="sub">
+              <span ref={headingRef} className="compass-deg" />
+              {s?.simulated && <span className="badge sim">WHAT-IF</span>}
+              {loading && <span className="loading" title="Loading map detail">{tiles}</span>}
+            </span>
+          </div>
         </div>
-        <p className="sky-line">{s ? `${s.weather} · ${s.sunText}` : ''}</p>
-        {/* The sea readouts only where there is a tide to read. */}
-        {coastal && s && (
-          <dl className="readouts">
-            <div><dt>Tide</dt><dd>{s.tide}</dd><dd className="sub">{s.trend}</dd></div>
-            <div><dt>Waves</dt><dd>{s.waves}</dd><dd className="sub">{s.swells}</dd><dd className="sub">{s.buoy}</dd></div>
-            <div><dt>Runup</dt><dd>{s.runup}</dd><dd className="sub">{s.reach}</dd></div>
-          </dl>
-        )}
-        {s?.status.text && <p className="status" data-tone={s.status.tone}>{s.status.text}</p>}
-        {coastal && (
-          <ul className="legend" aria-label="Map key">
-            <li><i className="sw water" />Sea at this tide</li>
-            <li><i className="sw swash" />Wave runup</li>
-            <li><i className="sw cut" />Low but cut off from the sea</li>
-          </ul>
-        )}
-        <p className="explore-line">
-          {loading && <>Loading detail · {tiles} · </>}
-          {touch ? 'Drag to move · two fingers to turn and tilt' : <>Drag or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to move · right-drag to turn</>}
-        </p>
-      </header>
-
-      {!chromeHidden && <Compass engineRef={engineRef} flying={flying} />}
-      {chrome && (
+      )}
+      {/* World settings stay reachable while flying (folded when you take off). */}
+      {!chromeHidden && (
         <button type="button" className="drawer-toggle" aria-expanded={drawerOpen} aria-controls="world-settings"
           onClick={() => setDrawerOpen((o) => !o)}>{drawerOpen ? 'Close' : 'World settings'}</button>
       )}
 
-      <aside id="world-settings" className={`drawer${drawerOpen && chrome ? ' open' : ''}`} aria-label="World settings" hidden={!drawerOpen || !chrome}>
+      <aside id="world-settings" className={`drawer${drawerOpen && !chromeHidden ? ' open' : ''}`} aria-label="World settings" hidden={!drawerOpen || chromeHidden}>
         {s?.simulated && (
           <div className="whatif">
             <span>You&apos;ve changed this world.</span>
@@ -712,7 +792,31 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
           </div>
         )}
 
-        <details className="section" open={coastal}>
+        <details className="section" open={hereOpen} onToggle={(e) => setHereOpen(e.currentTarget.open)}>
+          <summary>Here now</summary>
+          <div className="section-body here">
+            <p className="sky-line">{s ? `${s.weather.replace(/\s*\([^)]*\)/g, '')} · ${s.sunText}` : ''}</p>
+            {coastal && s && (
+              <>
+                <canvas id="tide-chart" ref={tideRef} tabIndex={0} role="slider" aria-label="Tide curve: drag or use arrow keys to move through time"
+                  aria-valuemin={s.start} aria-valuemax={s.end} aria-valuenow={s.t} aria-valuetext={s.when} />
+                <dl className="readouts">
+                  <div><dt>Tide</dt><dd>{s.tide}</dd><dd className="sub">{s.trend}</dd></div>
+                  <div><dt>Waves</dt><dd>{s.waves}</dd><dd className="sub">{s.swells}</dd><dd className="sub">{s.buoy}</dd></div>
+                  <div><dt>Runup</dt><dd>{s.runup}</dd><dd className="sub">{s.reach}</dd></div>
+                </dl>
+                {s.status.text && <p className="status" data-tone={s.status.tone}>{s.status.text}</p>}
+                <ul className="legend" aria-label="Map key">
+                  <li><i className="sw water" />Sea at this tide</li>
+                  <li><i className="sw swash" />Wave runup</li>
+                  <li><i className="sw cut" />Low but cut off from the sea</li>
+                </ul>
+              </>
+            )}
+          </div>
+        </details>
+
+        <details className="section">
           <summary>Sea</summary>
           <div className="section-body">
             <div className="presets">
@@ -746,7 +850,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
           </div>
         </details>
 
-        <details className="section" open={!coastal}>
+        <details className="section">
           <summary>Weather</summary>
           <div className="section-body">
             <div className="presets">
@@ -838,28 +942,61 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
             <p className="fine">{meta?.sources} Weather: Open-Meteo (CC BY 4.0). Sun and moon computed for this place and time.</p>
           </div>
         </details>
-      </aside>
 
-      <section className={`timeline${chartOpen && coastal ? '' : ' folded'}${chrome ? '' : ' hidden'}`} aria-label="Time">
-        <div className="timebar">
-          <div className="when"><span id="when">{s?.when ?? '—'}</span><span className="rel">{s?.rel}</span></div>
-          <input type="range" className="time-slider" aria-label="Time" min={s?.start ?? 0} max={s?.end ?? 1} step={600}
-            value={s?.t ?? 0} onChange={(e) => engine()?.setTime(Number(e.target.value))} />
-          <div className="buttons">
-            <button type="button" disabled={!s || s.mode === 'live'} onClick={() => engine()?.goLive()}>Now</button>
-            <button type="button" aria-pressed={playing} onClick={() => engine()?.togglePlay()}>{playing ? 'Pause' : 'Play'}</button>
-            <select aria-label="Playback speed" defaultValue={3600} onChange={(e) => engine()?.setSpeed(Number(e.target.value))}>
-              {SPEEDS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </select>
-            {coastal && (
-              <button type="button" className="chart-toggle" aria-expanded={chartOpen}
-                onClick={() => { setChartOpen((o) => !o); requestAnimationFrame(() => window.dispatchEvent(new Event('resize'))); }}>
-                {chartOpen ? 'Hide tides' : 'Tides'}
-              </button>
+        <details className="section">
+          <summary>Controls</summary>
+          <div className="section-body controls-help">
+            {touch ? (
+              <p>One finger moves. Two fingers: pinch to zoom, twist to turn, slide up or down to tilt. Double-tap zooms in.</p>
+            ) : (
+              <dl>
+                <div><dt>Drag</dt><dd>move (the ground follows the pointer)</dd></div>
+                <div><dt>Right-drag or Shift-drag</dt><dd>turn and tilt</dd></div>
+                <div><dt>Scroll or pinch</dt><dd>zoom toward the pointer</dd></div>
+                <div><dt>Double-click</dt><dd>zoom in on a spot</dd></div>
+                <div><dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or arrows</dt><dd>move (<kbd>Shift</kbd> faster)</dd></div>
+                <div><dt><kbd>Q</kbd> <kbd>E</kbd></dt><dd>turn</dd></div>
+                <div><dt><kbd>R</kbd> <kbd>F</kbd></dt><dd>tilt</dd></div>
+                <div><dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>zoom</dd></div>
+                <div><dt><kbd>Space</kbd></dt><dd>play or pause time</dd></div>
+              </dl>
             )}
           </div>
+        </details>
+      </aside>
+
+      <section className={`timeline${chrome ? '' : ' hidden'}`} aria-label="Time">
+        <div className="when">
+          <span id="when">{s?.when ?? '—'}</span>
+          {s && (
+            <span className="at-time">
+              {overlays.tide && coastal && <span>Tide {s.tide} {s.trend.split(' · ')[0].toLowerCase()}</span>}
+              {overlays.sun && <span>{s.sunText.split(' · ')[0]}</span>}
+              {overlays.weather && <span>{s.weather.replace(/\s*\([^)]*\)/g, '').split(' · ').slice(0, 2).join(', ')}</span>}
+            </span>
+          )}
+          {s && s.mode !== 'live'
+            ? <button type="button" className="now" onClick={() => engine()?.goLive()} title="Back to the present">{s.rel === 'Now' ? 'Back to live' : `${s.rel} · Back to now`}</button>
+            : <span className="rel">{s?.rel}</span>}
         </div>
-        <canvas id="chart" ref={chartRef} tabIndex={0} aria-label="Tide curve; drag or use arrow keys to move through time" />
+        <canvas id="chart" ref={chartRef} tabIndex={0} role="slider" aria-label="Time"
+          aria-valuemin={s?.start} aria-valuemax={s?.end} aria-valuenow={s?.t} aria-valuetext={s?.when}
+          title="Drag through time: daylight, night, cloud and rain from the forecast" />
+        <div className="buttons">
+          <ShowMenu overlays={overlays} coastal={coastal} toggle={toggleOverlay} />
+          <button type="button" className="icon" aria-label={playing ? 'Pause' : 'Play'} title={playing ? 'Pause (Space)' : 'Play (Space)'}
+            aria-pressed={playing} onClick={() => engine()?.togglePlay()}>{playing ? '❚❚' : '▶'}</button>
+          <select className="speed" aria-label="Playback speed" title="Playback speed (sim time per second)" value={speed}
+            onChange={(e) => {
+              const next = Number(e.target.value);
+              setSpeed(next);
+              try { localStorage.setItem('tl-speed', String(next)); } catch {}
+              const en = engine();
+              if (en) { en.setSpeed(next); if (en.mode !== 'playing') en.togglePlay(); }
+            }}>
+            {SPEEDS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+        </div>
       </section>
 
       {s?.probe && (

@@ -11,7 +11,7 @@ import * as THREE from 'three';
 import { COMMON } from './shaders';
 import type { Scene } from './scene';
 import type { Detail } from './detail';
-import { ROAD_CLASSES } from './detailBuild';
+import { ROAD_CLASSES, ROAD_HEAD } from './detailBuild';
 import { demand, localTime, type RoadClass } from '../data/roadDemand';
 
 const MAX_CARS = 5000, MAX_TRUCKS = 1200;
@@ -152,6 +152,8 @@ type Lane = {
   /** points (tile-local metres; y: ground in metres) and distance along at each */
   pts: Float32Array; cum: Float32Array; L: number;
   bridge: boolean; seed: number;
+  /** demand multiplier: 1 in town, down to a quarter in open country (roadsOf) */
+  busy: number;
   /** on a bridge: the deck's heights as built (pts' y is lifted from these, as the deck's drawing is: BUILDING_VS) */
   deck: Float32Array | null;
   /** bounds (tile-local) */
@@ -190,8 +192,8 @@ export function junctionsOf(a: Float32Array) {
   const at = new Map<string, Leg[]>();
   for (let i = 0, road = 0; i < a.length; road++) {
     const n = a[i], code = a[i + 1];
-    const p = a.subarray(i + 6, i + 6 + n * 3);
-    i += 6 + n * 3;
+    const p = a.subarray(i + ROAD_HEAD, i + ROAD_HEAD + n * 3);
+    i += ROAD_HEAD + n * 3;
     for (let k = 0; k < n; k++) {
       const key = vkey(p[k * 3], p[k * 3 + 2]);
       let legs = at.get(key);
@@ -233,8 +235,8 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
   const lanes: Lane[] = [];
   const junctions = junctionsOf(a);
   for (let i = 0, road = 0; i < a.length; road++) {
-    const n = a[i], code = a[i + 1], oneway = a[i + 2], w = a[i + 3], bridge = a[i + 4] === 1, seed = a[i + 5];
-    i += 6;
+    const n = a[i], code = a[i + 1], oneway = a[i + 2], w = a[i + 3], bridge = a[i + 4] === 1, seed = a[i + 5], mapped = a[i + 6], busy = a[i + 7];
+    i += ROAD_HEAD;
     const raw = Array.from(a.subarray(i, i + n * 3));
     i += n * 3;
     const keys = [...Array(n).keys()].map((k) => vkey(raw[k * 3], raw[k * 3 + 2]));
@@ -248,7 +250,7 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
       } else raw[k * 3 + 1] = ok.length ? raw[ok.reduce((b, j) => (Math.abs(j - k) < Math.abs(b - k) ? j : b), ok[0]) * 3 + 1] : 0;
     }
     const dirs = oneway === 0 ? [1, -1] : [oneway];
-    const per = oneway === 0 ? LANES_TWOWAY[code] : LANES_ONEWAY[code];
+    const per = mapped || (oneway === 0 ? LANES_TWOWAY[code] : LANES_ONEWAY[code]);
     for (const dir of dirs) {
       const line: number[] = [];
       for (let k = 0; k < n; k++) { const j = dir > 0 ? k : n - 1 - k; line.push(raw[j * 3], raw[j * 3 + 1], raw[j * 3 + 2]); }
@@ -274,7 +276,7 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
           const s = cum[k] - SETBACK;
           if (s > 4 && (!stops.length || s > stops[stops.length - 1].s + 8)) stops.push({ s, kind, phase: ax > 0.707 ? 0 : 1, offset: jn.offset });
         }
-        lanes.push({ cls: code, pts, cum, L: cum[n - 1], bridge, deck: bridge ? pts.filter((_, q) => q % 3 === 1) : null, seed: hash(seed * 97 + j * 13 + dir), x0, z0, x1, z1, n: 0, v: 0, stops, cars: [] });
+        lanes.push({ cls: code, pts, cum, L: cum[n - 1], bridge, deck: bridge ? pts.filter((_, q) => q % 3 === 1) : null, seed: hash(seed * 97 + j * 13 + dir), busy, x0, z0, x1, z1, n: 0, v: 0, stops, cars: [] });
       }
     }
   }
@@ -424,7 +426,7 @@ export class Cars {
     this.slot = slot;
     for (const tile of this.tiles.values())
       for (const l of tile.lanes) {
-        const mult = 0.7 + 0.6 * l.seed;
+        const mult = (0.7 + 0.6 * l.seed) * l.busy;
         const d = demand(ROAD_CLASSES[l.cls] as RoadClass, hour, day, mult);
         l.v = d.speed * (0.92 + 0.16 * hash(l.seed * 31));
         l.n = Math.floor((l.L / d.gap) * DENSITY[l.cls] + hash(l.seed * 17));

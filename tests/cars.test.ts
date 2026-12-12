@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { junctionsOf, lanesOf, step } from '../src/sim/cars';
 
-// One straight road east 100 m along z = 50: [n, class, oneway, width, bridge, seed, then x, ground, z per point].
-const road = (oneway: number, cls = 3, w = 12) => new Float32Array([2, cls, oneway, w, 0, 0.5, 0, 5, 50, 100, 5, 50]);
+// One straight road east 100 m along z = 50: [n, class, oneway, width, bridge, seed, lanes, busy, then x, ground, z per point].
+const road = (oneway: number, cls = 3, w = 12, lanes = 0) => new Float32Array([2, cls, oneway, w, 0, 0.5, lanes, 1, 0, 5, 50, 100, 5, 50]);
 
 describe('lanesOf', () => {
   it('drives on the right of a two-way road, one lane each way', () => {
@@ -28,8 +28,12 @@ describe('lanesOf', () => {
     expect(zs[2]).toBeLessThan(50 + 11.5 / 2);
     expect(zs[1]).toBeCloseTo(50);
   });
+  it('drives an undivided highway out of town one lane each way', () => {
+    expect(lanesOf(road(0, 1, 17), false)).toHaveLength(4); // the class's usual: 2 each way
+    expect(lanesOf(road(0, 1, 17, 1), false)).toHaveLength(2);
+  });
   it('fills heights the worker could not sample', () => {
-    const a = new Float32Array([3, 4, 1, 6, 0, 0.1, 0, 2, 0, 50, NaN, 0, 100, 4, 0]);
+    const a = new Float32Array([3, 4, 1, 6, 0, 0.1, 0, 1, 0, 2, 0, 50, NaN, 0, 100, 4, 0]);
     const [l] = lanesOf(a, false);
     expect(Number.isFinite(l.pts[4])).toBe(true);
   });
@@ -37,7 +41,7 @@ describe('lanesOf', () => {
 
 // Two roads crossing at (100, 100): one east-west, one north-south, each through the shared point.
 const cross = (a: number, b: number) =>
-  new Float32Array([3, a, 0, 12, 0, 0.2, 0, 0, 100, 100, 0, 100, 200, 0, 100, 3, b, 0, 12, 0, 0.7, 100, 0, 0, 100, 0, 100, 100, 0, 200]);
+  new Float32Array([3, a, 0, 12, 0, 0.2, 0, 1, 0, 0, 100, 100, 0, 100, 200, 0, 100, 3, b, 0, 12, 0, 0.7, 0, 1, 100, 0, 0, 100, 0, 100, 100, 0, 200]);
 
 describe('junctions', () => {
   it('finds where roads cross', () => {

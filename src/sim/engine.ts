@@ -141,9 +141,21 @@ export function stillWater(start: number, end: number, why = 'No tide station ne
   return { station: '', datum: 'MLLW', units: 'm', method: why, start, end, turns: [], curve };
 }
 
+/** A time span for people: 25 min, 5 h, 4 d 15 h. */
+function spanText(h: number) {
+  if (h < 1) return `${Math.round(h * 60)} min`;
+  if (h < 24) return `${Math.round(h)} h`;
+  const d = Math.floor(h / 24), r = Math.round(h - d * 24);
+  return r ? `${d} d ${r} h` : `${d} d`;
+}
+
 export class Engine {
   readonly scene: Scene;
   private chart: TideChart;
+  /** The tide chart opened from the panel (attachTideChart), drawn beside the timeline. */
+  private tideChart: TideChart | null = null;
+  /** The tide line on the timeline (off: the timeline is time and sky). */
+  private timelineTide = false;
   private tides: TideWindow;
   private waves: WavesPayload | null;
   private info: RegionInfo;
@@ -296,6 +308,8 @@ export class Engine {
       onScrub: (t) => this.setTime(t),
     });
     this.chart.setData(tides, region.datums);
+    this.chart.lat = this.lat;
+    this.chart.lon = this.lon;
 
     this.cleanups.push(attachOrbit(scene));
     const onTap = (e: Event) => {
@@ -345,6 +359,7 @@ export class Engine {
     this.tides = w;
     if (stationName !== undefined) this.info.region.tide_station_name = stationName;
     this.chart.setData(w, this.info.region.datums);
+    this.tideChart?.setData(w, this.info.region.datums);
     this.emit(true);
   }
 
@@ -356,9 +371,11 @@ export class Engine {
     if (p.time_zone) {
       this.fmt = formats(p.time_zone);
       this.chart.setTimeZone(p.time_zone);
+      this.tideChart?.setTimeZone(p.time_zone);
     }
     if (p.datums) {
       this.chart.setData(this.tides, region.datums);
+      this.tideChart?.setData(this.tides, region.datums);
       this.riseChanged(); // the high-tide line moved: new reach and flood
       this.updateFlood(true);
     }
@@ -515,8 +532,26 @@ export class Engine {
   setSimWeather(w: Partial<Weather>) {
     this.setSim({ weather: { ...(this.sim.weather ?? {}), ...w } });
   }
+  /** Open the tide chart on a canvas (null closes it): the full curve, scales and highs and lows. */
+  attachTideChart(canvas: HTMLCanvasElement | null) {
+    this.tideChart?.dispose();
+    this.tideChart = null;
+    if (!canvas) return;
+    const c = new TideChart(canvas, { timeZone: this.info.region.time_zone, onScrub: (t) => this.setTime(t) });
+    c.setData(this.tides, this.info.region.datums);
+    c.lat = this.lat;
+    c.lon = this.lon;
+    this.tideChart = c;
+  }
+  /** What the timeline draws besides time: the tide curve, day and night, the forecast sky. */
+  setTimeline(o: { tide?: boolean; sun?: boolean; weather?: boolean }) {
+    if (o.tide !== undefined) this.timelineTide = o.tide;
+    if (o.sun !== undefined) this.chart.sun = o.sun;
+    if (o.weather !== undefined) this.chart.weather = o.weather;
+  }
   setWeather(rows: WeatherRow[]) {
     this.weatherRows = rows;
+    this.chart.setSky(rows);
     this.emit(true);
   }
   setQualityMode(mode: QualityMode) {
@@ -555,6 +590,7 @@ export class Engine {
     this.worker?.terminate();
     for (const c of this.cleanups) c();
     this.chart.dispose();
+    this.tideChart?.dispose();
     this.scene.dispose();
   }
 
@@ -1028,7 +1064,7 @@ export class Engine {
     const diffH = (t - Date.now() / 1000) / 3600;
     const rel = this.mode === 'live' ? 'Live'
       : Math.abs(diffH) < 0.1 ? 'Now'
-      : `${diffH > 0 ? 'in' : ''} ${Math.abs(diffH).toFixed(1)} h${diffH < 0 ? ' ago' : ''}`.trim();
+      : `${diffH > 0 ? 'in ' : ''}${spanText(Math.abs(diffH))}${diffH < 0 ? ' ago' : ''}`;
     const trend = tideTrend(this.tides.turns, t);
     const coastal = this.coastal;
     const live = this.slots.filter((s): s is Swell => !!s);
@@ -1195,7 +1231,15 @@ export class Engine {
     this.chart.t = this.t;
     this.chart.now = Date.now() / 1000;
     this.chart.runup = scene.showSwash ? this.runup : 0;
+    this.chart.tide = this.coastal && this.timelineTide;
     this.chart.draw();
+    const tc = this.tideChart;
+    if (tc) {
+      tc.t = this.t;
+      tc.now = this.chart.now;
+      tc.runup = this.chart.runup;
+      tc.draw();
+    }
     if (this.probeAt && nowMs - this.lastProbe > 400) {
       this.lastProbe = nowMs;
       this.renderProbe();

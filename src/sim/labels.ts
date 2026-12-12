@@ -74,6 +74,11 @@ export class Labels {
     // Right after the canvas, so the panels (later in the page) stay on top.
     if (scene.canvas.parentElement === parent) scene.canvas.after(this.host);
     else parent.appendChild(this.host);
+    // Scrolling over a label zooms the view, as anywhere else on it.
+    this.host.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      scene.canvas.dispatchEvent(new WheelEvent('wheel', e));
+    }, { passive: false });
   }
 
   /** Which tiles to show: a 3×3 block at a zoom that suits the camera's
