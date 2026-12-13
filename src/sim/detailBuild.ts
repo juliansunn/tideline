@@ -761,6 +761,11 @@ export function buildTile(inp: BuildInput): BuildOutput {
   out.lampArm = lamps?.arm ?? null;
   out.roads = roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6));
   if (pos.length) {
+    // Absolute-height pieces (bridges, decks, cables) are anchored per vertex, and
+    // BUILDING_VS culls by the anchor: one triangle's corners must go together, or a
+    // half-culled one stretches to the culled corner (dark streaks towards the eye).
+    for (let v = 0; v + 2 < siz.length; v += 3)
+      if (siz[v] < 0) for (const k of [1, 2]) { anc[(v + k) * 2] = anc[v * 2]; anc[(v + k) * 2 + 1] = anc[v * 2 + 1]; }
     const position = new Float32Array(pos);
     const roofUv = new Float32Array((pos.length / 3) * 2).fill(-1);
     if (aImg && atlas) {

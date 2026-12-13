@@ -14,7 +14,8 @@ import { Clouds } from '@/sim/clouds';
 import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
-import { Aircraft, POWERS, type FlightState } from '@/sim/aircraft';
+import { Aircraft, type FlightMode, type FlightState } from '@/sim/aircraft';
+import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
 import { Cars } from '@/sim/cars';
 import { demand, localTime } from '@/data/roadDemand';
@@ -244,6 +245,12 @@ function attachWorld(engine: Engine, world: World, on: {
   const roads = new Cars(scene, detail, () => ({ t: engine.t, tz: engine.timeZone }));
   const layers: Session['layers'] = { labels, clouds, detail, traffic, roads };
   const plane = new Aircraft(scene);
+  // The last ride and way of flying.
+  try {
+    const c = localStorage.getItem('tl-craft');
+    if (c && CRAFTS.some((k) => k.id === c)) plane.setCraft(c as CraftId);
+    if (localStorage.getItem('tl-fly-mode') === 'real') plane.setMode('real');
+  } catch {}
   const offs: Array<() => void> = [];
   // The water map for the window's land grid (keeps sunken land behind levees dry; see flood.ts).
   const waterWorkers = new Workers(2), vectorTiles = tilesUrl();
@@ -441,37 +448,71 @@ function attachWorld(engine: Engine, world: World, on: {
   return { layers, plane, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };
 }
 
-/** Instruments, controls help and a touch stick while flying. */
+/** Instruments, the ride picker, controls help and a touch stick while flying. */
 function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
   const stick = useRef<HTMLDivElement>(null);
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
   // The keys list starts open; folding it is remembered.
   const [keysOpen, setKeysOpen] = useState(true);
-  useEffect(() => { try { if (localStorage.getItem('tl-fly-keys') === '0') setKeysOpen(false); } catch {} }, []);
+  // The picker opens by itself the first time (nothing picked yet).
+  const [picking, setPicking] = useState(false);
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('tl-fly-keys') === '0') setKeysOpen(false);
+      if (!localStorage.getItem('tl-craft')) setPicking(true);
+    } catch {}
+  }, []);
   const move = (e: React.PointerEvent) => {
     const r = stick.current!.getBoundingClientRect();
     const x = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width) * 2 - 1));
     const y = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height) * 2 - 1));
     setKnob([x, y]);
-    plane.stick = { pitch: y, roll: x, yaw: 0 }; // pull back (down) = nose up
+    plane.stick = { pitch: y, roll: x, yaw: 0 }; // pulled down: nose up (Real), descend (Easy)
   };
   const release = () => { setKnob([0, 0]); plane.stick = { pitch: 0, roll: 0, yaw: 0 }; };
-  const thr = (d: number) => { plane.throttle = Math.max(0, Math.min(1, plane.throttle + d)); };
-  const status = f.crashed ? 'CRASHED' : f.stalled ? 'STALL' : f.onGround ? 'ON GROUND' : null;
+  const pick = (id: CraftId) => {
+    plane.setCraft(id);
+    setPicking(false);
+    try { localStorage.setItem('tl-craft', id); } catch {}
+  };
+  const setMode = (m: FlightMode) => {
+    plane.setMode(m);
+    try { localStorage.setItem('tl-fly-mode', m); } catch {}
+  };
+  const spec = craftSpec(f.craft);
+  const easy = f.mode === 'easy';
+  const status = f.crashed ? 'CRASHED' : f.stalled ? 'TOO SLOW: nose down or more power' : f.onGround ? 'ON GROUND' : null;
   return (
     <div className="flight-hud" role="region" aria-label="Flight">
+      {picking && (
+        <div className="craft-picker" role="dialog" aria-label="Pick a ride">
+          <div className="craft-grid">
+            {CRAFTS.map((c) => (
+              <button type="button" key={c.id} aria-pressed={c.id === f.craft} onClick={() => pick(c.id)}>
+                <img src={`/models/player/thumbs/${c.id}.png`} alt="" width={120} height={90} />
+                <b>{c.name}</b>
+                <small>{c.blurb}</small>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="flight-inst">
+        <button type="button" className="ride" aria-expanded={picking} title="Pick a ride" onClick={() => setPicking((p) => !p)}>
+          <img src={`/models/player/thumbs/${spec.id}.png`} alt="" width={48} height={36} />
+          <small>{spec.name}</small>
+        </button>
         <div><span>{Math.round(f.knots)}</span><small>kt</small></div>
         <div><span>{Math.round(f.altFt).toLocaleString()}</span><small>ft alt</small></div>
         <div><span>{Math.round(f.aglFt).toLocaleString()}</span><small>ft above ground</small></div>
         <div><span>{f.climbFpm > 0 ? '+' : ''}{Math.round(f.climbFpm / 50) * 50}</span><small>ft/min</small></div>
-        <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>thr</small></div>
-        <div className="power" role="group" aria-label="Engine power">
-          <button type="button" aria-label="Less power" onClick={() => plane.setPower(f.power - 1)}>−</button>
-          <span>{POWERS[f.power]}×</span>
-          <button type="button" aria-label="More power" onClick={() => plane.setPower(f.power + 1)}>+</button>
-          <small>power</small>
-        </div>
+        <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>{easy ? 'speed' : 'thr'}</small></div>
+        {!spec.arcade && (
+          <div className="fly-mode" role="group" aria-label="How it flies">
+            <button type="button" aria-pressed={easy} title="Steer: up climbs, turns level out by themselves, no crashes" onClick={() => setMode('easy')}>Easy</button>
+            <button type="button" aria-pressed={!easy} title="Fly it: set a bank and a climb and it holds them; watch your speed and the ground" onClick={() => setMode('real')}>Real</button>
+          </div>
+        )}
       </div>
       {status && <div className={`flight-status${f.crashed ? ' bad' : ''}`}>{status}</div>}
       <details className="flight-keys" open={keysOpen} onToggle={(e) => {
@@ -480,13 +521,15 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
         try { localStorage.setItem('tl-fly-keys', open ? '1' : '0'); } catch {}
       }}>
         <summary>Keys</summary>
-        <kbd>W</kbd>/<kbd>S</kbd> nose down/up · <kbd>A</kbd>/<kbd>D</kbd> roll · <kbd>Q</kbd>/<kbd>E</kbd> rudder · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> throttle · <kbd>[</kbd>/<kbd>]</kbd> power · <kbd>Space</kbd> boost · <kbd>C</kbd> cockpit · scroll to zoom · <kbd>Esc</kbd> land here
+        {easy
+          ? <><kbd>W</kbd>/<kbd>S</kbd> up/down · <kbd>A</kbd>/<kbd>D</kbd> turn · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> speed · <kbd>Space</kbd> zoom · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> land here</>
+          : <><kbd>W</kbd>/<kbd>S</kbd> nose down/up · <kbd>A</kbd>/<kbd>D</kbd> bank (it holds) · <kbd>Q</kbd>/<kbd>E</kbd> rudder · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> throttle · <kbd>Space</kbd> boost · <kbd>C</kbd> cockpit · <kbd>Esc</kbd> land here</>}
       </details>
       <div className="flight-touch">
         <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>
           <b style={{ transform: `translate(${knob[0] * 34}px, ${knob[1] * 34}px)` }} />
         </div>
-        <div className="thr-btns"><button type="button" onClick={() => thr(0.15)}>Thr +</button><button type="button" onClick={() => thr(-0.15)}>Thr −</button></div>
+        <div className="thr-btns"><button type="button" onClick={() => plane.nudgeSpeed(0.15)}>Faster</button><button type="button" onClick={() => plane.nudgeSpeed(-0.15)}>Slower</button></div>
       </div>
     </div>
   );

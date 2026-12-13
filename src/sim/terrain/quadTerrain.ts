@@ -237,7 +237,7 @@ void main() {
     if (has > 0.5) albedo = mix(albedo, img, smoothstep(0.015, 0.05, lum(img)));
     float slope = 1.0 - n.y;
     albedo = mix(albedo, vec3(0.50, 0.46, 0.40), smoothstep(0.45, 0.8, slope) * 0.4);
-    float lambert = max(dot(n, uSun), 0.0);
+    float lambert = max(dot(n, uSun), 0.0) * sunShadow(vPos, n);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1;
   }

@@ -904,6 +904,7 @@ export class Engine {
     this.scene.setQuality(ladderQuality(level, this.baseTerrainStep));
     this.scene.thinD = LADDER[level].thinD;
     this.scene.reflScale = level <= 1 ? 0.75 : level <= 4 ? 0.5 : level <= 6 ? 0.35 : 0; // water reflections: a second scene pass
+    this.scene.shadowSize = level <= 1 ? 2048 : level <= 4 ? 1024 : 0; // sun shadows from buildings, bridges, trees: a depth pass
   }
 
   /** Frame rate for the panel, and the quality governor (governor.ts). */
@@ -1160,6 +1161,11 @@ export class Engine {
   }
   private camGround: number | null = null;
   private camFloor: number | null = null;
+  /** Moving at a fixed altitude (see followGround); off: the view rides the ground. */
+  fixedAltitude = true;
+  private lastXZ: [number, number] | null = null;
+  private stillFor = 0;
+  private anchored = false;
 
   /** Keep the orbit target on the ground and the eye above it, smoothly:
    *  the target height follows the ground averaged over a patch that grows
@@ -1175,16 +1181,64 @@ export class Engine {
     const [tx, , tz] = cam.target;
     const r = Math.min(cam.distance * 0.15, 4000);
     const g = (at(tx, tz) * 2 + at(tx + r, tz) + at(tx - r, tz) + at(tx, tz + r) + at(tx, tz - r)) / 6;
+    const first = this.camGround === null;
     this.camGround = ease(this.camGround, g * exag, 0.3);
+    // Moving (drag, keys, glide) holds the eye's altitude: the target's height
+    // stays put instead of following the ground, so hills passing below don't
+    // bob the view. Stopped, the target settles back onto the ground under
+    // the middle of the view without the eye moving (anchor). Scripted moves
+    // (fly-to a place) and hand-over glides still ride the ground.
+    const moved = this.lastXZ !== null && Math.hypot(tx - this.lastXZ[0], tz - this.lastXZ[1]) > 1e-3;
+    this.lastXZ = [tx, tz];
+    this.stillFor = moved ? 0 : this.stillFor + dt;
+    if (moved) this.anchored = false;
+    const hold = this.fixedAltitude && !first && !scene.rig.moving && !scene.rig.easing;
     if (scene.followY !== null) cam.target[1] = scene.followY;
-    else if (!scene.flying) cam.target[1] = this.camGround;
+    else if (!scene.flying) {
+      if (!hold) { cam.target[1] = this.camGround; this.anchored = true; }
+      else if (this.stillFor > 0.25 && !this.anchored) this.anchored = this.anchor();
+    }
     // The eye: the highest ground near it, plus a margin.
     const [ex, ey, ez] = Scene.eyeOf(cam);
     const m = 80;
     const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + (scene.flying ? 4 : 60);
     this.camFloor = ease(this.camFloor, under, this.camFloor !== null && under > this.camFloor ? 0.12 : 0.8);
+    if (hold && !scene.flying && scene.followY === null) {
+      // Holding altitude: a ridge ahead raises it (quickly) instead of tilting the view.
+      scene.rig.lift = 0;
+      if (ey < this.camFloor) cam.target[1] += (this.camFloor - ey) * (1 - Math.exp(-dt / 0.12));
+      return;
+    }
     const need = ey < this.camFloor ? Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)) : -Infinity;
     scene.rig.lift = Math.max(0, need - cam.pitch);
+  }
+
+  /** Put the orbit target on the ground where the view's centre meets it,
+   *  keeping the eye and the direction of view exactly where they are (only
+   *  the target and distance change, so nothing on screen moves). False if
+   *  the view's centre doesn't reach the ground (sky, horizon). */
+  private anchor(): boolean {
+    const scene = this.scene, cam = scene.camera, exag = scene.exag;
+    const [ex, ey, ez] = Scene.eyeOf(cam);
+    const dx = cam.target[0] - ex, dy = cam.target[1] - ey, dz = cam.target[2] - ez, L = Math.hypot(dx, dy, dz) || 1;
+    const ux = dx / L, uy = dy / L, uz = dz / L;
+    if (uy > -0.01) return true; // looking level or up: nothing to land on
+    const above = (t: number) => ey + uy * t - Math.max(scene.groundAt(ex + ux * t, ez + uz * t) ?? 0, this.level) * exag;
+    const far = Math.min(scene.maxDistance, (ey - (this.level - 50) * exag) / -uy);
+    let t0 = 0, t1 = -1;
+    for (let t = Math.max(20, L * 0.02); t <= far; t *= 1.06) {
+      if (above(t) <= 0) { t1 = t; break; }
+      t0 = t;
+    }
+    if (t1 < 0) return true;
+    for (let i = 0; i < 24; i++) { const m = (t0 + t1) / 2; if (above(m) > 0) t0 = m; else t1 = m; }
+    const d = Math.max(120, Math.min(scene.maxDistance, t1));
+    cam.target[0] = ex + ux * d;
+    cam.target[1] = ey + uy * d;
+    cam.target[2] = ez + uz * d;
+    cam.distance = d;
+    this.lastXZ = [cam.target[0], cam.target[2]];
+    return true;
   }
 
   private frame = (nowMs: number) => {
