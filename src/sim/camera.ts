@@ -49,6 +49,11 @@ export class CameraRig {
     return this.move !== null;
   }
 
+  /** A hand-over glide is under way. */
+  get easing() {
+    return this.ease !== null;
+  }
+
   /** Glide the drawn view from where it is now to wherever the controllers
    *  put the camera from here on, over ms. */
   easeFromHere(ms: number) {

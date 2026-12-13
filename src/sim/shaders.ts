@@ -43,6 +43,28 @@ uniform vec3 uGlow;      // twilight glow low in the sky toward the sun (sky.ts)
 uniform float uPixelAngle; // radians per screen pixel, vertically
 uniform float uEdgeFade; // explore mode: haze over the last metres of the loaded world
 uniform float uTileFade[9]; // explore mode: per window tile (row-major from the north-west), dissolves in once loaded
+// Sun shadows from buildings, bridges and trees (shadows.ts): 1 lit .. 0 shadowed.
+uniform highp sampler2DShadow uShadowMap;
+uniform mat4 uShadowMat;    // world → (uv, depth)
+uniform float uShadowOn;    // strength: 0 off (night, cloud, high up, low quality)
+uniform float uShadowTexel; // one texel in uv
+uniform float uShadowOff;   // one texel in metres
+float sunShadow(vec3 pos, vec3 n) {
+  if (uShadowOn < 0.005) return 1.0;
+  // Pushed off the surface by a texel or two (more where the sun grazes it): no acne.
+  float ndl = clamp(dot(n, uSun), 0.0, 1.0);
+  vec4 s = uShadowMat * vec4(pos + n * uShadowOff * (1.0 + 2.0 * (1.0 - ndl)), 1.0);
+  vec3 p = s.xyz / s.w;
+  vec2 e = min(p.xy, 1.0 - p.xy);
+  float edge = smoothstep(0.0, 0.08, min(e.x, e.y));
+  if (edge <= 0.0 || p.z >= 1.0) return 1.0;
+  float z = p.z - 0.00004;
+  float t = uShadowTexel * 0.9;
+  float v = texture(uShadowMap, vec3(p.xy, z)) * 0.36
+    + (texture(uShadowMap, vec3(p.xy + vec2(t, t), z)) + texture(uShadowMap, vec3(p.xy + vec2(-t, t), z))
+     + texture(uShadowMap, vec3(p.xy + vec2(t, -t), z)) + texture(uShadowMap, vec3(p.xy - vec2(t, t), z))) * 0.16;
+  return mix(1.0, v, uShadowOn * edge);
+}
 float elevAt(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
 float elevSmooth(vec2 uv) {
   vec2 f = clamp(uv, 0.0, 1.0) * vec2(uSize - 1);
@@ -271,8 +293,10 @@ vec3 reflectionAt(vec3 pos, vec3 n, vec3 V, float s2, float h) {
 // twinkling points instead of a smooth smear. h: the water's height (m).
 vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float h) {
   float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  vec3 col = mix(body, reflectionAt(pos, n, V, s2, h), fres);
-  float g = glint(n, V, uSun, s2);
+  // In a shadow the water's body loses the sun it scatters, and the sun's glitter.
+  float sh = sunShadow(pos, vec3(0.0, 1.0, 0.0));
+  vec3 col = mix(body * mix(0.65, 1.0, sh), reflectionAt(pos, n, V, s2, h), fres);
+  float g = glint(n, V, uSun, s2) * sh;
   if (g > 0.01) {
     vec2 q = pos.xz / max(foot * 1.7, 0.05);
     float sp = vnoise(q + vec2(uTime * 0.9, -uTime * 0.7)) * vnoise(q * 1.37 - vec2(uTime * 0.8, uTime * 0.85) + 5.2);
@@ -734,7 +758,7 @@ void main() {
   float dz = (ez1 - ez0) * uExag / (2.0 * cell.y);
   vec3 n = normalize(vec3(-dx, 1.0, -dz));
   vec2 lt = texture(uLight, vUV).rg;
-  float sunVis = lt.r;
+  float sunVis = lt.r * sunShadow(vPos, n);
   float ao = lt.g;
   float lambert = max(dot(n, uSun), 0.0) * sunVis;
   float sky = 0.5 + 0.5 * n.y;

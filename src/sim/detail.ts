@@ -171,8 +171,8 @@ vec3 farLook(vec3 linearAlbedo) {
   vec3 light = uAmbient * 1.1 + uSunColor * max(uSun.y, 0.0) * 0.95;
   return pow(max(linearAlbedo, vec3(0.0)), vec3(1.0 / 2.2)) * light * 1.1;
 }
-vec3 litColor(vec3 albedo, vec3 n) {
-  float lambert = max(dot(n, uSun), 0.0);
+vec3 litColor(vec3 albedo, vec3 n, float sh) {
+  float lambert = max(dot(n, uSun), 0.0) * sh;
   vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
   return albedo * light * 1.1;
 }
@@ -232,7 +232,7 @@ void main() {
       glowC = mix(farGlow, nearGlow, aa) * uNight * 0.9;
     }
   }
-  vec3 col = mix(farLook(far), litColor(albedo, n), vLook) + glowC;
+  vec3 col = mix(farLook(far), litColor(albedo, n, sunShadow(vPos, n)), vLook) + glowC;
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
@@ -352,7 +352,7 @@ in vec3 vN;
 out highp vec4 fragColor;
 ${LIT}
 void main() {
-  vec3 col = litColor(vec3(0.22, 0.23, 0.24), normalize(vN));
+  vec3 col = litColor(vec3(0.22, 0.23, 0.24), normalize(vN), 1.0);
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
@@ -444,7 +444,8 @@ in float vLook;
 out highp vec4 fragColor;
 ${LIT}
 void main() {
-  vec3 col = mix(farLook(vFar), litColor(vCol, normalize(vN)), vLook);
+  vec3 nt = normalize(vN);
+  vec3 col = mix(farLook(vFar), litColor(vCol, nt, sunShadow(vPos, nt)), vLook);
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
@@ -768,6 +769,7 @@ export class Detail {
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
+      mesh.userData.caster = true; // sun shadows (shadows.ts)
       group.add(mesh);
     }
     if (out.lamps && out.lampArm) {
@@ -825,6 +827,7 @@ export class Detail {
       treeMats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
+      mesh.userData.caster = true;
       group.add(mesh);
     });
     return tile;

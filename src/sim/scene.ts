@@ -11,6 +11,7 @@ import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, typ
 import { GroundMap } from './groundMap';
 import { Post } from './post';
 import { Reflection } from './reflection';
+import { SunShadow } from './shadows';
 import { MAP_INLAND, MAP_OCEAN } from './flood';
 import { loads } from './loadQueue';
 import type { LightMap } from './lighting';
@@ -173,6 +174,11 @@ export class Scene {
     if (!Scene.blank) { Scene.blank = new THREE.DataTexture(new Uint8Array(4), 1, 1); Scene.blank.needsUpdate = true; }
     return Scene.blank;
   }
+  private shadow: SunShadow | null = null;
+  /** Sun shadow map size (texels a side); 0 turns detail shadows off (quality ladder). */
+  shadowSize = 2048;
+  private shadowC = new THREE.Vector3();
+  private shadowSun = new THREE.Vector3();
   /** Reflection target size as a fraction of the screen's; 0 turns reflections off (quality ladder). */
   reflScale = 0.5;
   private landArr: Uint8Array | null = null;
@@ -538,6 +544,12 @@ export class Scene {
       uReflOn: { value: 0 },
       uReflLevel: { value: 0 },
       uReflPass: { value: 0 },
+      // Sun shadows from the detail layer (shadows.ts).
+      uShadowMap: { value: null },
+      uShadowMat: { value: new THREE.Matrix4() },
+      uShadowOn: { value: 0 },
+      uShadowTexel: { value: 1 / 2048 },
+      uShadowOff: { value: 1 },
       uLand: { value: this.landTex },
       uHasLand: { value: 0 },
       uNight: { value: 0 },
@@ -967,6 +979,40 @@ export class Scene {
     return null;
   }
 
+  /** The detail layer's sun shadows (shadows.ts): a depth map along the sun
+   *  over the ground ahead of the eye, sized to what's in view nearby. Off by
+   *  night, faint under cloud, gone from high up (the detail's gone by then). */
+  private renderShadows(eye: [number, number, number]) {
+    const u = this.uniforms, sk = this.sky;
+    u.uShadowOn.value = 0;
+    if (this.shadowSize <= 0 || !this.layers.children.length) return;
+    const sun = this.shadowSun.copy(u.uSun.value as THREE.Vector3);
+    const below = this.groundAt(eye[0], eye[2]) ?? this.level;
+    const agl = (eye[1] - Math.max(below, this.level) * this.exag) / this.exag;
+    const S = THREE.MathUtils.smoothstep;
+    const on = S(sun.y, 0.03, 0.12) * (1 - sk.night) * (1 - 0.7 * sk.cloud) * (1 - S(agl, 2500, 4000));
+    if (on < 0.01) return;
+    const t = this.camera.target, f = this.forwardXZ;
+    const d = Math.hypot(t[0] - eye[0], t[2] - eye[2]);
+    // Covers the near ground in view: a bit past the target, or the eye's height, whichever's more.
+    const want = Math.min(1800, Math.max(350, Math.max(d, agl) * 0.9 + 250));
+    // In quarter-octave steps: a radius changing every frame would resize the texels (shimmer).
+    const R = 350 * 2 ** (Math.ceil(Math.log2(want / 350) * 4) / 4);
+    const ahead = Math.min(d, R * 0.75);
+    const cx = eye[0] + f[0] * ahead, cz = eye[2] + f[1] * ahead;
+    const c = this.shadowC.set(cx, Math.max(this.groundAt(cx, cz) ?? this.level, this.level) * this.exag, cz);
+    if (!this.shadow) this.shadow = new SunShadow(this.shadowSize);
+    const s = this.shadow;
+    s.resize(this.shadowSize);
+    s.place(c, sun, R);
+    s.render(this.renderer, this.layers);
+    u.uShadowMap.value = s.texture;
+    (u.uShadowMat.value as THREE.Matrix4).copy(s.matrix);
+    u.uShadowTexel.value = 1 / s.size;
+    u.uShadowOff.value = s.texel;
+    u.uShadowOn.value = on;
+  }
+
   /** Draw the scene mirrored in the water plane in view (reflection.ts), for
    *  the water shaders to sample; off when there's none, from high up, or on
    *  the lower quality levels. */
@@ -1282,6 +1328,7 @@ export class Scene {
       this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
     }
     this.updateSoftElev();
+    this.renderShadows(eye);
     this.renderReflection(eye);
     this.post?.begin();
     this.renderer.render(this.scene, this.view);
@@ -1377,6 +1424,7 @@ export class Scene {
     this.quad?.dispose();
     this.post?.dispose();
     this.reflection?.dispose();
+    this.shadow?.dispose();
     this.renderer.dispose();
   }
 }
