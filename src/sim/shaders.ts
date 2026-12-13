@@ -255,12 +255,15 @@ vec3 reflectionAt(vec3 pos, vec3 n, vec3 V, float s2, float h) {
   vec3 sky = skyColor(reflect(-V, n));
   if (uReflOn < 0.5 || abs(h - uReflLevel) > 1.0) return sky;
   vec4 p = uReflMat * vec4(pos, 1.0);
-  vec2 uv = clamp(p.xy / p.w + n.xz * 0.025, 0.002, 0.998);
-  float spread = sqrt(s2) * 0.06;
+  // Ripples bend the image, but only where they're resolved: past a few
+  // pixels' footprint they're noise, and the image would crawl.
+  float calm = smoothstep(0.15, 1.5, length(uEye - pos) * uPixelAngle);
+  vec2 bend = n.xz * 0.012 * (1.0 - calm);
+  vec2 uv = clamp(p.xy / p.w + bend, 0.002, 0.998);
+  // Rough water blurs the image: a coarser mip, a little stretched downward.
   // (textureLod: this runs under non-uniform branches, where implicit derivatives are undefined)
-  vec3 c = (textureLod(uRefl, uv, 0.0).rgb * 2.0
-    + textureLod(uRefl, uv + vec2(0.0, spread), 0.0).rgb + textureLod(uRefl, uv - vec2(0.0, spread), 0.0).rgb
-    + textureLod(uRefl, uv + vec2(0.0, 2.0 * spread), 0.0).rgb + textureLod(uRefl, uv - vec2(0.0, 2.0 * spread), 0.0).rgb) / 6.0;
+  float lod = clamp(log2(1.0 + sqrt(s2) * 45.0), 0.0, 4.0);
+  vec3 c = mix(textureLod(uRefl, uv, lod).rgb, textureLod(uRefl, uv - vec2(0.0, 0.004 * lod), lod).rgb, 0.5);
   return c;
 }
 // Water from above: its body colour under what it mirrors, plus glitter.
@@ -272,8 +275,8 @@ vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float
   float g = glint(n, V, uSun, s2);
   if (g > 0.01) {
     vec2 q = pos.xz / max(foot * 1.7, 0.05);
-    float sp = vnoise(q + vec2(uTime * 2.3, -uTime * 1.7)) * vnoise(q * 1.37 - vec2(uTime * 1.9, uTime * 2.1) + 5.2);
-    g *= mix(1.0, sp * sp * 9.0, smoothstep(0.3, 3.0, foot) * (1.0 - smoothstep(20.0, 80.0, foot)));
+    float sp = vnoise(q + vec2(uTime * 0.9, -uTime * 0.7)) * vnoise(q * 1.37 - vec2(uTime * 0.8, uTime * 0.85) + 5.2);
+    g *= mix(1.0, sp * sp * 5.0 + 0.3, 0.6 * smoothstep(0.3, 3.0, foot) * (1.0 - smoothstep(20.0, 80.0, foot)));
   }
   if (isnan(g) || isinf(g)) g = 0.0;
   return col + uSunColor * g * uKeyGlint * (1.0 - 0.85 * uCloud);

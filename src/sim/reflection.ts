@@ -25,7 +25,7 @@ export class Reflection {
   private t = new THREE.Vector3();
 
   constructor() {
-    this.rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false, depthBuffer: true });
+    this.rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: true, depthBuffer: true });
   }
 
   /** Set the mirrored camera for the plane y = planeY (the plane cut a
