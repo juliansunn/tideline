@@ -2,7 +2,7 @@
 // dev server, reporting frame times, time until everything wanted is loaded,
 // and every visible swap ("pop"): ground that jumps under a fixed point,
 // detail tiles rebuilt in view, horizon rings swapped, window tiles arriving.
-//   node scripts/lod-bench.mjs [--base URL] [--cpu 4] [--only name] [--out file.json] [--profile] [--terrain quad|window] [--soft]
+//   node scripts/lod-bench.mjs [--base URL] [--cpu 4] [--level n] [--only name] [--out file.json] [--profile] [--terrain quad|window] [--soft]
 // --terrain: which terrain engine (quad is the quadtree preview); default: the window.
 // --soft: no GPU (bundled Chromium, software GL): for request and loading checks, not frame times.
 // --profile: CPU-profile each run and print the main thread's top functions by self time.
@@ -17,6 +17,8 @@ const ONLY = opt('--only', '');
 const OUT = opt('--out', '');
 const PROFILE = argv.includes('--profile');
 const TERRAIN = opt('--terrain', 'window');
+// --level n: hold quality level n (no governor), to compare builds at equal quality.
+const LEVEL = opt('--level', '');
 
 // From a CDP CPU profile: busy stretches (no idle sample for > 50 ms) are the
 // stalls; within them, time per function, inclusive (once per sample) and self.
@@ -54,6 +56,7 @@ function stalls(profile, n = 25) {
   return { stalls: runs.length, stallMs: runs.reduce((a, b) => a + b, 0), worst: runs.slice(0, 8), incl: top(incl), self: top(self) };
 }
 const SC = '36.9547,-122.0251'; // Santa Cruz: town, cliffs, hills behind
+const SF = '37.7946,-122.3999'; // San Francisco downtown: dense buildings, cars, planes
 
 // Each run: where to start, then a camera path (t in 0..1 → camera), then a hold.
 const RUNS = [
@@ -61,6 +64,9 @@ const RUNS = [
   { name: 'zoom-in', at: SC, secs: 10, hold: 10, path: 'zoom' },
   { name: 'low-pass', at: SC, secs: 40, hold: 8, path: 'low' },
   { name: 'cruise', at: SC, secs: 40, hold: 8, path: 'cruise' },
+  // Steady state in a dense city (after loading), slow orbit; and flying over it.
+  { name: 'sf-steady', at: SF, secs: 20, hold: 0, path: 'orbit', warm: 25 },
+  { name: 'flight-sf', at: SF, secs: 20, hold: 0, fly: true, warm: 25 },
 ];
 
 async function run(browser, r) {
@@ -89,6 +95,13 @@ async function run(browser, r) {
   // The first view: when the loading screen lifts (the quadtree waits for its coarse levels).
   await page.waitForFunction(() => window.__tideline?.scene?.farField && window.__tlStats && window.__tideline.scene.firstViewReady, null, { timeout: 120000 });
   const firstView = (Date.now() - t0) / 1000;
+  if (LEVEL !== '') await page.evaluate((l) => { const e = window.__tideline; e.qualityMode = 'fixed'; e.applyQuality(l); }, Number(LEVEL));
+  // Warm runs: let the place load first (up to warm s), camera at a city view.
+  if (r.warm) {
+    await page.evaluate(() => { const c = window.__tideline.scene.camera; c.distance = 900; c.pitch = 0.45; });
+    await page.waitForFunction(() => window.__tlStats.settled(), null, { timeout: r.warm * 1000 }).catch(() => {});
+  }
+  if (r.fly) { await page.getByRole('button', { name: /Fly/ }).click().catch((e) => errors.push('fly ' + e.message)); await page.waitForTimeout(2000); }
   const res = await page.evaluate(async ({ secs, hold, path }) => {
     const eng = window.__tideline, s = eng.scene, st = window.__tlStats, far = s.farField;
     const ev0 = st.events.length;
@@ -101,6 +114,7 @@ async function run(browser, r) {
     const at = (u) => {
       if (path === 'zoom') return { lon: lon0, lat: lat0, distance: 60000 * Math.pow(300 / 60000, ease(u)), pitch: 0.9 - 0.45 * ease(u), yaw: 0.6 };
       if (path === 'low') return { lon: lon0 - (u * 6000) / (M * cosl) * 0.6, lat: lat0 + (u * 6000) / M * 0.8, distance: 450, pitch: 0.28, yaw: 0.6 + Math.PI };
+      if (path === 'orbit') return { lon: lon0, lat: lat0, distance: start.distance, pitch: start.pitch, yaw: start.yaw + u * 1.2 };
       if (path === 'cruise') return { lon: lon0 + (u * 9000) / (M * cosl), lat: lat0 + (u * 4000) / M, distance: 3000, pitch: 0.35, yaw: 1.2 };
       return null;
     };
@@ -170,6 +184,7 @@ async function run(browser, r) {
       gpu: { geometries: info.memory.geometries, textures: info.memory.textures, tris: info.render.triangles },
       busyAtEnd: Object.fromEntries(Object.entries(st.busy).map(([k, f]) => [k, f()]).filter(([, v]) => v)),
       pendingZ: s.quadTerrain?.pendingLevels?.(),
+      level: eng.qualityLevel,
       heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null,
     };
   }, { secs: r.secs, hold: r.hold, path: r.path ?? null });

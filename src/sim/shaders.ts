@@ -41,6 +41,7 @@ uniform float uTime;
 uniform vec3 uFogColor;
 uniform vec3 uGlow;      // twilight glow low in the sky toward the sun (sky.ts)
 uniform float uPixelAngle; // radians per screen pixel, vertically
+uniform float uRelief;   // 0 gentle land .. 1 rugged mountains around the view (engine autoRelief)
 uniform float uEdgeFade; // explore mode: haze over the last metres of the loaded world
 uniform float uTileFade[9]; // explore mode: per window tile (row-major from the north-west), dissolves in once loaded
 // Sun shadows from buildings, bridges and trees (shadows.ts): 1 lit .. 0 shadowed.
@@ -122,6 +123,43 @@ float fbmAA(vec2 p, float px) {
     p = p * 2.03 + 17.1; a *= 0.5; px *= 2.03;
   }
   return s;
+}
+// Steep faces: the aerial photo, shot from above, is smeared down them, so
+// they get rock instead: streaks running down the fall line (water stains,
+// joints), banded across it, lit and toned like the photo's own colour there
+// (granite grey in Yosemite, sandstone red elsewhere). p: world position, n:
+// the drawn normal, photo: the photo's colour, dist: from the eye. 0..1 share.
+// Mountains: aerial photos carry their own shadows (black under every cliff),
+// from whatever hour they were flown, and neighbouring tiles were flown at
+// different hours: light and dark seams, shade on the wrong side. Lifted
+// towards the photo's lit tone where it's rugged (the sim lights it instead).
+vec3 liftShadows(vec3 img) {
+  float L = dot(img, vec3(0.299, 0.587, 0.114));
+  float w = smoothstep(0.24, 0.05, L) * uRelief;
+  float T = mix(L, 0.17 + 0.45 * L, w);
+  vec3 c = img * min(T / max(L, 0.01), 3.0);
+  return mix(c, vec3(T) * vec3(1.03, 1.0, 0.95), 0.6 * w); // shade is blue: take that out with it
+}
+// Steep faces are rock, unless the photo is plainly trees (they cling to steep slopes too).
+float rockShare(float slope, vec3 photo) {
+  float veg = smoothstep(0.01, 0.06, photo.g - max(photo.r, photo.b) * 0.97);
+  return smoothstep(0.32, 0.62, slope) * (1.0 - 0.75 * veg * smoothstep(0.78, 0.5, slope)); // sheer walls: rock whatever the photo smeared down them
+}
+vec3 rockFace(vec3 p, vec3 n, vec3 photo, float dist) {
+  vec2 f = n.xz / max(length(n.xz), 1e-4);
+  float u = dot(p.xz, vec2(-f.y, f.x));        // across the face (m)
+  float v = p.y / max(uExag, 1.0);             // up it (m, true scale)
+  float px = dist * uPixelAngle;               // metres per pixel
+  float streak = fbmAA(vec2(u * 0.09, v * 0.012), px * 0.09);
+  float fine = fbmAA(vec2(u * 0.7, v * 0.25), px * 0.7);
+  float stain = smoothstep(0.55, 0.85, fbmAA(vec2(u * 0.05, v * 0.003 + 3.1), px * 0.05));
+  float L = max(dot(photo, vec3(0.299, 0.587, 0.114)), 0.05);
+  vec3 tone = photo / L;                       // the photo's hue, without its smeared light and dark
+  tone.b = min(tone.b, tone.r);                // only warm casts (sandstone, iron stains): blue is shade,
+  tone.g = min(tone.g, max(tone.r, tone.b));   // green the trees smeared down it
+  tone = mix(vec3(1.0), clamp(tone, 0.7, 1.4), 0.45);
+  vec3 rock = vec3(0.50, 0.49, 0.46) * tone * (0.78 + 0.34 * streak + 0.16 * (fine - 0.5));
+  return rock * (1.0 - 0.3 * stain);
 }
 // Cloud cover over the sky dome: fbm on a plane overhead, drifting with the wind.
 float cloudAt(vec3 r) {
@@ -274,8 +312,7 @@ uniform float uReflPass;   // 1 while the reflection itself is drawn
 // reflected plane, rippled by n and smeared downward by rough water (s2);
 // the sky elsewhere.
 vec3 reflectionAt(vec3 pos, vec3 n, vec3 V, float s2, float h) {
-  vec3 sky = skyColor(reflect(-V, n));
-  if (uReflOn < 0.5 || abs(h - uReflLevel) > 1.0) return sky;
+  if (uReflOn < 0.5 || abs(h - uReflLevel) > 1.0) return skyColor(reflect(-V, n));
   vec4 p = uReflMat * vec4(pos, 1.0);
   // Ripples bend the image, but only where they're resolved: past a few
   // pixels' footprint they're noise, and the image would crawl.
@@ -347,7 +384,8 @@ in vec2 aUV;
 out vec2 vNdc;
 void main() {
   vNdc = aUV * 2.0 - 1.0;
-  gl_Position = vec4(vNdc, 0.9999, 1.0);
+  // On the far plane: drawn after everything opaque, it only fills what's left (depth test).
+  gl_Position = vec4(vNdc, 1.0, 1.0);
 }`;
 
 export const SKY_FS = /* glsl */ `${COMMON}
@@ -766,9 +804,9 @@ void main() {
 
   vec3 albedo;
   if (uUseImagery) {
-    vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
-    // Steep faces: imagery is smeared there, so blend toward rock.
-    albedo = mix(img, vec3(0.52, 0.47, 0.40) * (0.8 + 0.4 * vnoise(vPos.xz * 0.2 + vPos.y * 0.3)), smoothstep(0.35, 0.7, slope) * 0.6);
+    vec3 img = liftShadows(closeUp(vPos.xz, texture(uImagery, vUV).rgb));
+    // Steep faces: imagery is smeared there, so rock instead (rockFace).
+    albedo = mix(img, rockFace(vPos, n, img, length(uEye - vPos)), rockShare(slope, img) * 0.9);
     // Outside the aerial photo's coverage (offshore rocks) the image is black.
     albedo = mix(ramp(e), albedo, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
   } else {

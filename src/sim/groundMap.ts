@@ -58,6 +58,8 @@ export class GroundMap {
   private sig = '';
   private placed: [number, number, number] | null = null;
   private frame = 0;
+  /** Bumped on every redraw (what reads the map may need redrawing too). */
+  version = 0;
   /** Shared with every material that reads (or draws) the map. */
   readonly uniforms: { uGround: THREE.IUniform; uGMap: THREE.IUniform<THREE.Vector3>; uGOn: THREE.IUniform; uGSize: THREE.IUniform };
 
@@ -107,6 +109,7 @@ export class GroundMap {
     this.renderer.render(this.scene, this.cam);
     this.renderer.setRenderTarget(prev);
     this.uniforms.uGOn.value = 1;
+    this.version++;
     return true;
   }
 

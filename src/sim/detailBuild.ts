@@ -24,6 +24,9 @@ export const MAX_TREES = 12000;
 const M2_PER_TREE = 110;
 /** Ground grid samples per side (tile corners included). */
 export const GROUND_N = 65;
+/** Lite (far) tiles keep buildings mapped at least this tall (m), or this big (m²). */
+const LITE_TALL = 12;
+const LITE_AREA = 1500;
 
 type Pt = { x: number; y: number };
 const lonOf = (x: number) => (x / 2 ** Z) * 360 - 180;
@@ -178,6 +181,8 @@ export type BuildInput = {
   /** canopy cover percent (CANOPY_PX², row-major from the north-west), when trees are wanted */
   cover: Uint8Array | null;
   withTrees: boolean;
+  /** far off (Detail's far ring): only the big and tall buildings, plain boxes; no lamps, roads or trees */
+  lite?: boolean;
   /** metres per degree (local frame) */
   sx: number; sy: number;
   exag: number;
@@ -693,8 +698,9 @@ export function buildTile(inp: BuildInput): BuildOutput {
         // a pitched roof (hipped or gabled) over walls one or two storeys high.
         const M = ring.map((p) => ({ x: mx(p.x, ext), z: mz(p.y, ext) }));
         const area = Math.abs(ringArea(M.map((p) => ({ x: p.x, y: p.z }))));
+        if (inp.lite && !(pk.known && top >= LITE_TALL) && area < LITE_AREA) continue; // would be a pixel or two out there
         let pitched: { roof: number[]; gable: number[] } | null = null, eave = 0;
-        if (!pk.flat && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= 600 && (!pk.known || top <= 14)) {
+        if (!inp.lite && !pk.flat && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= 600 && (!pk.known || top <= 14)) {
           const r = minRect(M);
           if (area / (4 * r.a * r.b) > 0.8 && r.b > 2) {
             const tan = Math.tan((20 + 14 * hash(seed * 3.3)) * D);
@@ -733,7 +739,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
             siz.push(onDeck ? -size : size);
           }
         // Flat roofs of any size get a parapet; big ones the clutter real ones carry (air handlers, vents).
-        if (area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
+        if (!inp.lite && area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
         if (aImg) atlas!.add(x0, y0b, x1, y1b, vStart, pos.length / 3, aImg);
       }
     }
@@ -756,10 +762,10 @@ export function buildTile(inp: BuildInput): BuildOutput {
     for (const p of piers) for (const q of p.ring) { u0 = Math.min(u0, q.x / pierExt); u1 = Math.max(u1, q.x / pierExt); v0 = Math.min(v0, q.y / pierExt); v1 = Math.max(v1, q.y / pierExt); }
     atlas.add(Math.max(0, u0), Math.max(0, v0), Math.min(1, u1), Math.min(1, v1), pv0, pos.length / 3, aImg);
   }
-  const lamps = lampsOf(vt, mx, mz, ground);
+  const lamps = inp.lite ? null : lampsOf(vt, mx, mz, ground);
   out.lamps = lamps?.lamps ?? null;
   out.lampArm = lamps?.arm ?? null;
-  out.roads = roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6));
+  out.roads = inp.lite ? null : roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6));
   if (pos.length) {
     // Absolute-height pieces (bridges, decks, cables) are anchored per vertex, and
     // BUILDING_VS culls by the anchor: one triangle's corners must go together, or a

@@ -11,7 +11,7 @@ import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, typ
 import { GroundMap } from './groundMap';
 import { Post } from './post';
 import { Reflection } from './reflection';
-import { SunShadow } from './shadows';
+import { SunShadow, depthMaterial } from './shadows';
 import { MAP_INLAND, MAP_OCEAN } from './flood';
 import { loads } from './loadQueue';
 import type { LightMap } from './lighting';
@@ -24,6 +24,9 @@ import { gridMeshHeight } from './meshHeight';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 import { CameraRig } from './camera';
 import { QuadTerrain } from './terrain/quadTerrain';
+
+/** cos 0.05°: the shadows' sun moves on in steps this big (renderShadows). */
+const SUN_HOLD = Math.cos((0.05 * Math.PI) / 180);
 
 export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
@@ -181,6 +184,22 @@ export class Scene {
   private shadowSun = new THREE.Vector3();
   /** Reflection target size as a fraction of the screen's; 0 turns reflections off (quality ladder). */
   reflScale = 0.5;
+  /** Redraw the shadow map / reflection every n-th frame (quality ladder). */
+  shadowEvery = 1;
+  reflEvery = 1;
+  private shadowFrame = 0;
+  private reflFrame = 0;
+  /** The view didn't move since last frame (renderShadows/renderReflection skip only then). */
+  private camStill = false;
+  private lastView = new Float32Array(16);
+  private viewStill() {
+    const e = this.view.matrixWorld.elements, l = this.lastView;
+    let still = true;
+    for (let i = 0; i < 16; i++) { if (Math.abs(e[i] - l[i]) > 1e-4) still = false; l[i] = e[i]; }
+    return still;
+  }
+  /** The water level the reflection was last drawn for (null: none on screen). */
+  private reflLast: number | null = null;
   private landArr: Uint8Array | null = null;
   private reflEye = new THREE.Vector3();
   private reflIvp = new THREE.Matrix4();
@@ -444,7 +463,7 @@ export class Scene {
     this.renderer = new THREE.WebGLRenderer({ canvas, context: gl ?? undefined, antialias: false });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     if (hdrOk) {
-      this.post = new Post(this.renderer, this.renderer.getPixelRatio() >= 2 ? 2 : 4);
+      this.post = new Post(this.renderer, this.aaSamples);
       this.reflection = new Reflection();
     }
     this.renderer.setClearColor(this.fog, 1);
@@ -525,6 +544,7 @@ export class Scene {
       uGridAngle: { value: 0.01 },
       uGridAspect: { value: 1 },
       uPixelAngle: { value: 0.001 },
+      uRelief: { value: 0 },
       uBase: { value: 0 },
       uSunColor: { value: new THREE.Vector3(1, 1, 1) },
       uSunDisc: { value: new THREE.Vector3(0, 1, 0) },
@@ -608,7 +628,7 @@ export class Scene {
       this.disposables.push(rt, quad.geometry, quad.material as THREE.Material);
     }
     // Screen-space quads: their triangles wind clockwise in NDC, so draw both sides.
-    this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: false, side: THREE.DoubleSide });
+    this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: true, side: THREE.DoubleSide });
     this.terrainMat = mat(TERRAIN_VS, TERRAIN_FS);
     this.earthMat = mat(EARTH_VS, EARTH_FS, { side: THREE.DoubleSide });
     this.waterMat = mat(WATER_VS, WATER_FS, { transparent: true, depthWrite: false, side: THREE.DoubleSide });
@@ -645,7 +665,11 @@ export class Scene {
     const water = new THREE.Mesh(waterGeom, this.waterMat);
     const seaWall = new THREE.Mesh(wallGeom, this.seaWallMat);
     for (const m of [sky, terrain, earth, water, seaWall]) m.frustumCulled = false;
-    sky.renderOrder = -1;
+    // After the near opaque things (before water, clouds and the rest that
+    // blend): the depth test leaves it only the pixels they didn't cover. The
+    // horizon rings come after it (renderOrder 60): their polygon offset can
+    // push depth to the far plane, where the sky would paint over them.
+    sky.renderOrder = 50;
     water.renderOrder = 1;
     seaWall.renderOrder = 2;
     this.scene.add(sky, terrain, earth, water, seaWall, this.layers);
@@ -658,6 +682,19 @@ export class Scene {
     this.disposables.push(rainGeom, this.rainMat, this.flatWater);
     this.disposables.push(terrainGeom, waterGeom, skyGeom, wallGeom, this.skyMat, this.terrainMat, this.earthMat,
       this.waterMat, this.seaWallMat, this.elevTex, this.maskTex, this.lightTex, this.imageTex, ...this.waveTex, ...this.prevTex);
+  }
+
+  /** MSAA samples when on: fewer where the device's pixels are already fine (fixed at
+   *  start, so a lower pixel ratio on the ladder doesn't raise it). */
+  private get aaSamples() {
+    return Math.min(window.devicePixelRatio || 1, 2) >= 2 ? 2 : 4;
+  }
+
+  /** Antialiasing (the HDR target's MSAA) and bloom on or off (quality ladder). */
+  setPost(aa: boolean, bloom: boolean) {
+    if (!this.post) return;
+    this.post.samples = aa ? this.aaSamples : 0;
+    this.post.bloom = bloom ? Post.BLOOM : 0;
   }
 
   /** Trade detail for speed: pixel ratio, water grid density, terrain mesh step. */
@@ -743,6 +780,24 @@ export class Scene {
     void this.renderer.compileAsync(object, this.view, this.scene).catch(() => undefined);
     object.visible = was;
   }
+
+  /** Link the shadow pass's depth shaders for the casters under root now (in
+   *  parallel, off the frame), so the first pass that draws them doesn't stall
+   *  on it. Once per distinct vertex shader: programs are shared by source. */
+  warmCasters(root: THREE.Object3D) {
+    root.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh || !m.userData.caster) return;
+      const mat = m.material as THREE.RawShaderMaterial;
+      const key = mat.vertexShader + '|' + mat.side;
+      if (this.warmed.has(key)) return;
+      this.warmed.add(key);
+      const probe = new THREE.Mesh(m.geometry, depthMaterial(mat));
+      probe.frustumCulled = false;
+      void this.renderer.compileAsync(probe, this.view, this.scene).catch(() => undefined);
+    });
+  }
+  private warmed = new Set<string>();
 
   /** Explore mode: no cut-away walls; the world's edge dissolves into haze. */
   setExplore(on: boolean) {
@@ -986,12 +1041,26 @@ export class Scene {
     const u = this.uniforms, sk = this.sky;
     u.uShadowOn.value = 0;
     if (this.shadowSize <= 0 || !this.layers.children.length) return;
-    const sun = this.shadowSun.copy(u.uSun.value as THREE.Vector3);
+    const sunNow = u.uSun.value as THREE.Vector3;
     const below = this.groundAt(eye[0], eye[2]) ?? this.level;
     const agl = (eye[1] - Math.max(below, this.level) * this.exag) / this.exag;
     const S = THREE.MathUtils.smoothstep;
-    const on = S(sun.y, 0.03, 0.12) * (1 - sk.night) * (1 - 0.7 * sk.cloud) * (1 - S(agl, 2500, 4000));
+    const on = S(sunNow.y, 0.03, 0.12) * (1 - sk.night) * (1 - 0.7 * sk.cloud) * (1 - S(agl, 2500, 4000));
     if (on < 0.01) return;
+    if (!this.shadow) this.shadow = new SunShadow(this.shadowSize);
+    const s = this.shadow;
+    s.resize(this.shadowSize);
+    // Redrawn every shadowEvery-th frame (quality ladder) while the view is
+    // still; in between the last map stands. Moving, every frame: skipping
+    // then makes frame times uneven (judder).
+    if (!s.stale && this.camStill && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
+      u.uShadowOn.value = on;
+      return;
+    }
+    // The sun as drawn moves on only once it's turned 0.05°: in between, the
+    // map can stay as it is (render skips the pass when nothing changed).
+    if (this.shadowSun.dot(sunNow) < SUN_HOLD) this.shadowSun.copy(sunNow);
+    const sun = this.shadowSun;
     const t = this.camera.target, f = this.forwardXZ;
     const d = Math.hypot(t[0] - eye[0], t[2] - eye[2]);
     // Covers the near ground in view: a bit past the target, or the eye's height, whichever's more.
@@ -1001,15 +1070,16 @@ export class Scene {
     const ahead = Math.min(d, R * 0.75);
     const cx = eye[0] + f[0] * ahead, cz = eye[2] + f[1] * ahead;
     const c = this.shadowC.set(cx, Math.max(this.groundAt(cx, cz) ?? this.level, this.level) * this.exag, cz);
-    if (!this.shadow) this.shadow = new SunShadow(this.shadowSize);
-    const s = this.shadow;
-    s.resize(this.shadowSize);
     s.place(c, sun, R);
-    s.render(this.renderer, this.layers);
-    u.uShadowMap.value = s.texture;
-    (u.uShadowMat.value as THREE.Matrix4).copy(s.matrix);
-    u.uShadowTexel.value = 1 / s.size;
-    u.uShadowOff.value = s.texel;
+    // What else the casters' shaders read: the eye (fade rings), the ground map, exaggeration.
+    const extra = Math.round(eye[0] / 4) * 73856093 ^ Math.round(eye[1] / 4) * 19349663 ^ Math.round(eye[2] / 4) * 83492791
+      ^ (this.groundMap?.version ?? 0) * 2654435761 ^ Math.round(this.exag * 100);
+    if (s.render(this.renderer, this.layers, extra)) {
+      u.uShadowMap.value = s.texture;
+      (u.uShadowMat.value as THREE.Matrix4).copy(s.matrix);
+      u.uShadowTexel.value = 1 / s.size;
+      u.uShadowOff.value = s.texel;
+    }
     u.uShadowOn.value = on;
   }
 
@@ -1019,11 +1089,20 @@ export class Scene {
   private renderReflection(eye: [number, number, number]) {
     const u = this.uniforms, r = this.reflection;
     u.uReflOn.value = 0;
+    const last = this.reflLast;
+    this.reflLast = null;
     if (!r || this.reflScale <= 0) return;
     const m = this.waterPlane();
     if (m === null) return;
     const y = m * this.exag;
     if ((eye[1] - y) / this.exag > 6000) return;
+    // Every reflEvery-th frame (quality ladder) while the view is still; moving,
+    // a reflection a frame old lags the water (and uneven frames judder).
+    if (last === m && this.camStill && this.reflEvery > 1 && ++this.reflFrame % this.reflEvery) {
+      this.reflLast = m;
+      u.uReflOn.value = 1;
+      return;
+    }
     if (!r.setup(this.view, y, 0.6 * this.exag)) return;
     r.resize(this.renderer, this.reflScale);
     const water = this.meshes.water, wv = water.visible;
@@ -1046,6 +1125,7 @@ export class Scene {
     (u.uReflMat.value as THREE.Matrix4).copy(r.texMatrix);
     u.uReflLevel.value = m;
     u.uReflOn.value = 1;
+    this.reflLast = m;
   }
 
   /** The water map over the grid (MAP_* per cell, edited in place as tiles
@@ -1328,6 +1408,7 @@ export class Scene {
       this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
     }
     this.updateSoftElev();
+    this.camStill = this.viewStill();
     this.renderShadows(eye);
     this.renderReflection(eye);
     this.post?.begin();

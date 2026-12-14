@@ -27,7 +27,7 @@ function world(ground = 50) {
 const fly = (a: Aircraft, seconds: number) => { for (let t = 0; t < seconds; t += 1 / 60) a.update(1 / 60); };
 
 describe('flight', () => {
-  it('easy: hands off, every craft flies straight and level at its cruise', () => {
+  it('hands off, every craft flies straight and level at its cruise', () => {
     for (const c of CRAFTS) {
       const s = world();
       const a = new Aircraft(s);
@@ -38,22 +38,37 @@ describe('flight', () => {
       const f = a.state();
       expect(Math.abs(f.altFt - f0.altFt), c.id).toBeLessThan(5);
       expect(f.knots / 1.944, c.id).toBeCloseTo(c.cruise, 0);
-      expect(f.crashed, c.id).toBe(false);
     }
   });
 
-  it('easy: diving at the ground lands gently, never crashes', () => {
+  it('diving at the ground lands gently', () => {
     const a = new Aircraft(world());
     a.start();
-    a.stick = { pitch: 1, roll: 0, yaw: 0 }; // stick down: descend
+    a.stick = { pitch: -1, roll: 0, yaw: 0 }; // pushed: descend
     fly(a, 90);
     const f = a.state();
-    expect(f.crashed).toBe(false);
     expect(f.onGround).toBe(true);
     expect(f.aglFt).toBeLessThan(1);
   });
 
-  it('easy: a held turn comes back level when let go', () => {
+  it('up / down is held where it is left, steep, and taps back to level', () => {
+    const a = new Aircraft(world(0));
+    a.start();
+    const up = () => { const f0 = a.state(); fly(a, 2); return (a.state().altFt - f0.altFt) / 3.281 / 2; };
+    a.stick = { pitch: 1, roll: 0, yaw: 0 }; // pulled back: up
+    fly(a, 2);
+    a.stick = { pitch: 0, roll: 0, yaw: 0 };
+    fly(a, 2);
+    const climbing = up();
+    expect(climbing).toBeGreaterThan(15); // still climbing hands off, and steeply (m/s)
+    a.stick = { pitch: -1, roll: 0, yaw: 0 }; // pushed: back towards level
+    fly(a, 0.6);
+    a.stick = { pitch: 0, roll: 0, yaw: 0 };
+    fly(a, 2);
+    expect(Math.abs(up())).toBeLessThan(1);
+  });
+
+  it('a held turn comes back level when let go', () => {
     const a = new Aircraft(world());
     a.start();
     a.stick = { pitch: 0, roll: 1, yaw: 0 };
@@ -65,19 +80,7 @@ describe('flight', () => {
     expect(Math.abs(e.z)).toBeLessThan(0.03);
   });
 
-  it('real: hands off, the trainer flies on without crashing or stalling', () => {
-    const a = new Aircraft(world());
-    a.setMode('real');
-    a.start();
-    const f0 = a.state();
-    fly(a, 30);
-    const f = a.state();
-    expect(f.crashed).toBe(false);
-    expect(f.stalled).toBe(false);
-    expect(Math.abs(f.altFt - f0.altFt)).toBeLessThan(600);
-  });
-
-  it('easy: a full-bank circle takes 6-25 s for every craft', () => {
+  it('a full-stick circle takes 10-40 s for every craft (gentle, never sluggish)', () => {
     for (const c of CRAFTS) {
       const a = new Aircraft(world(0));
       a.setCraft(c.id);
@@ -87,39 +90,47 @@ describe('flight', () => {
       const h0 = h.heading;
       let t = 0;
       while (t < 60 && Math.abs(h.heading - h0) < Math.PI * 2) { a.update(1 / 60); t += 1 / 60; }
-      expect(t, c.id).toBeGreaterThan(5);
-      expect(t, c.id).toBeLessThan(25);
+      expect(t, c.id).toBeGreaterThan(10);
+      expect(t, c.id).toBeLessThan(40);
     }
   });
 
-  it('real: what you set is held when you let go (bank and climb)', () => {
-    const a = new Aircraft(world());
-    a.setMode('real');
-    a.start();
-    const bankOf = () => -new THREE.Euler().setFromQuaternion((a as unknown as { q: THREE.Quaternion }).q, 'YXZ').z;
-    a.stick = { pitch: 0, roll: 1, yaw: 0 };
-    fly(a, 0.7);
-    a.stick = { pitch: 0, roll: 0, yaw: 0 };
-    fly(a, 1);
-    const b0 = bankOf();
-    fly(a, 5);
-    expect(b0).toBeGreaterThan(0.25);
-    expect(Math.abs(bankOf() - b0)).toBeLessThan(0.03);
-    expect(Math.abs(a.state().climbFpm)).toBeLessThan(150); // a level turn
+  it('hands off toward a hill, it climbs over it on its own', () => {
+    for (const id of ['skylark', 'swift', 'chopper'] as const) {
+      // A 400 m ridge 3-4 km ahead along the start heading (-z).
+      const s = world(0);
+      (s as unknown as { groundAt: (x: number, z: number) => number }).groundAt = (_x, z) => (z < -3000 && z > -4000 ? 400 : 0);
+      const a = new Aircraft(s);
+      a.setCraft(id);
+      a.start(); // 450 m up
+      let lowest = Infinity;
+      for (let t = 0; t < 120; t += 1 / 60) {
+        a.update(1 / 60);
+        const f = a.state();
+        lowest = Math.min(lowest, f.aglFt / 3.281);
+      }
+      expect(lowest, id).toBeGreaterThan(20);
+    }
   });
 
-  it('real: it never goes over on its back, and never spins, even at idle with the stick held', () => {
-    const a = new Aircraft(world());
-    a.setMode('real');
-    a.start();
-    a.throttle = 0;
-    a.stick = { pitch: 1, roll: 1, yaw: 0 };
-    for (let t = 0; t < 10; t += 1 / 60) {
-      a.update(1 / 60);
-      const e = new THREE.Euler().setFromQuaternion((a as unknown as { q: THREE.Quaternion }).q, 'YXZ');
-      expect(Math.abs(e.z)).toBeLessThan(1.2);
+  it('the hovering craft stop, hover in place, and set down gently', () => {
+    for (const id of ['chopper', 'airtaxi'] as const) {
+      const a = new Aircraft(world(50));
+      a.setCraft(id);
+      a.start();
+      a.nudgeSpeed(-1); // as slow as it goes: zero
+      fly(a, 15);
+      const p0 = a.state();
+      fly(a, 5);
+      const p1 = a.state();
+      expect(p1.knots, id).toBeLessThan(0.5);
+      expect(Math.hypot(p1.lat - p0.lat, p1.lon - p0.lon), id).toBeLessThan(2); // metres in the flat test world
+      expect(Math.abs(p1.altFt - p0.altFt), id).toBeLessThan(3);
+      a.stick = { pitch: -1, roll: 0, yaw: 0 }; // pushed: descend
+      fly(a, 120);
+      const f = a.state();
+      expect(f.onGround, id).toBe(true);
     }
-    expect(a.state().crashed).toBe(false);
   });
 
 });

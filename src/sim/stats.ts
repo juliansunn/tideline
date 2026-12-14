@@ -6,9 +6,12 @@ export type PopEvent = { t: number; kind: string; size?: number };
 
 export const stats = {
   events: [] as PopEvent[],
+  /** Counts every note: a change says something landed since it was last read. */
+  seq: 0,
   /** Work still outstanding per subsystem (0 = settled). */
   busy: {} as Record<string, () => number>,
   note(kind: string, size?: number) {
+    stats.seq++;
     stats.events.push({ t: performance.now(), kind, size });
     if (stats.events.length > 5000) stats.events.splice(0, 1000);
   },

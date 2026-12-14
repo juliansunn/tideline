@@ -14,11 +14,11 @@ import { Clouds } from '@/sim/clouds';
 import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
-import { Aircraft, type FlightMode, type FlightState } from '@/sim/aircraft';
+import { Aircraft, type FlightState } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
 import { Cars } from '@/sim/cars';
-import { demand, localTime } from '@/data/roadDemand';
+import { demand, localTime, zoneFormat } from '@/data/roadDemand';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
 import { stats } from '@/sim/stats';
@@ -205,7 +205,7 @@ const LAYER_NAMES: Array<[LayerKey, string, string]> = [
 function roadNote(t: number, tz: string | undefined) {
   if (!tz) return '';
   const { hour, day } = localTime(t, tz);
-  const when = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit' }).format(new Date(t * 1000));
+  const when = zoneFormat(tz, { weekday: 'short', hour: 'numeric', minute: '2-digit' }, 'wd-hm').format(new Date(t * 1000));
   const SPEED = { light: 'flowing', moderate: 'slowing', heavy: 'slow', jammed: 'stop-and-go' } as const;
   const say = (cls: 'motorway' | 'primary') => { const d = demand(cls, hour, day); return d.volume === 'almost none' ? 'almost empty' : `${d.volume}, ${SPEED[d.level]}`; };
   return `Typical for ${when}: freeways ${say('motorway')}; main roads ${say('primary')}`;
@@ -249,7 +249,6 @@ function attachWorld(engine: Engine, world: World, on: {
   try {
     const c = localStorage.getItem('tl-craft');
     if (c && CRAFTS.some((k) => k.id === c)) plane.setCraft(c as CraftId);
-    if (localStorage.getItem('tl-fly-mode') === 'real') plane.setMode('real');
   } catch {}
   const offs: Array<() => void> = [];
   // The water map for the window's land grid (keeps sunken land behind levees dry; see flood.ts).
@@ -467,7 +466,7 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
     const x = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width) * 2 - 1));
     const y = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height) * 2 - 1));
     setKnob([x, y]);
-    plane.stick = { pitch: y, roll: x, yaw: 0 }; // pulled down: nose up (Real), descend (Easy)
+    plane.stick = { pitch: y, roll: x, yaw: 0 }; // pulled back (down the screen): nose up
   };
   const release = () => { setKnob([0, 0]); plane.stick = { pitch: 0, roll: 0, yaw: 0 }; };
   const pick = (id: CraftId) => {
@@ -475,13 +474,8 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
     setPicking(false);
     try { localStorage.setItem('tl-craft', id); } catch {}
   };
-  const setMode = (m: FlightMode) => {
-    plane.setMode(m);
-    try { localStorage.setItem('tl-fly-mode', m); } catch {}
-  };
   const spec = craftSpec(f.craft);
-  const easy = f.mode === 'easy';
-  const status = f.crashed ? 'CRASHED' : f.stalled ? 'TOO SLOW: nose down or more power' : f.onGround ? 'ON GROUND' : null;
+  const status = f.onGround ? 'ON GROUND' : null;
   return (
     <div className="flight-hud" role="region" aria-label="Flight">
       {picking && (
@@ -506,24 +500,16 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
         <div><span>{Math.round(f.altFt).toLocaleString()}</span><small>ft alt</small></div>
         <div><span>{Math.round(f.aglFt).toLocaleString()}</span><small>ft above ground</small></div>
         <div><span>{f.climbFpm > 0 ? '+' : ''}{Math.round(f.climbFpm / 50) * 50}</span><small>ft/min</small></div>
-        <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>{easy ? 'speed' : 'thr'}</small></div>
-        {!spec.arcade && (
-          <div className="fly-mode" role="group" aria-label="How it flies">
-            <button type="button" aria-pressed={easy} title="Steer: up climbs, turns level out by themselves, no crashes" onClick={() => setMode('easy')}>Easy</button>
-            <button type="button" aria-pressed={!easy} title="Fly it: set a bank and a climb and it holds them; watch your speed and the ground" onClick={() => setMode('real')}>Real</button>
-          </div>
-        )}
+        <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>speed</small></div>
       </div>
-      {status && <div className={`flight-status${f.crashed ? ' bad' : ''}`}>{status}</div>}
+      {status && <div className="flight-status">{status}</div>}
       <details className="flight-keys" open={keysOpen} onToggle={(e) => {
         const open = e.currentTarget.open;
         setKeysOpen(open);
         try { localStorage.setItem('tl-fly-keys', open ? '1' : '0'); } catch {}
       }}>
         <summary>Keys</summary>
-        {easy
-          ? <><kbd>W</kbd>/<kbd>S</kbd> up/down · <kbd>A</kbd>/<kbd>D</kbd> turn · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> speed · <kbd>Space</kbd> zoom · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> land here</>
-          : <><kbd>W</kbd>/<kbd>S</kbd> nose down/up · <kbd>A</kbd>/<kbd>D</kbd> bank (it holds) · <kbd>Q</kbd>/<kbd>E</kbd> rudder · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> throttle · <kbd>Space</kbd> boost · <kbd>C</kbd> cockpit · <kbd>Esc</kbd> land here</>}
+        <><kbd>S</kbd>/<kbd>W</kbd> nose up/down (it holds) · <kbd>A</kbd>/<kbd>D</kbd> turn · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> speed ·{!spec.stall && <> <kbd>H</kbd> stop and hover ·</>} <kbd>Space</kbd> zoom · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> land here</>
       </details>
       <div className="flight-touch">
         <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>
@@ -1125,7 +1111,8 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         <details className="section">
           <summary>View</summary>
           <div className="section-body">
-            <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×</span></label>
+            <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×{s?.exagAuto ? ' (auto)' : ''}</span>
+              {s && !s.exagAuto && <button type="button" className="link" onClick={() => engine()?.setAutoExag()}>Auto</button>}</label>
             <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
               onChange={(e) => engine()?.setExag(Number(e.target.value))} />
             <label className="range" htmlFor="opt-wexag">Wave exaggeration <span>{s?.waveExag ?? 3}×</span></label>

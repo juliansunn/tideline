@@ -230,3 +230,82 @@ Same-machine A/B against main (afb542c) on :3001; the laptop was capped at
 | zoom-in | 8 → 47 | 44 → 6 | 36.5 → 35.8 | 3 → 4 |
 | low-pass | 11 → 63 | 41 → 0 (settled 0.8 s) | 35.8 → 36.4 | 13 → 12 |
 | cruise | 13 → 74 | 46 → 0 (settled 3.9 s) | 36.8 → 35.5 | 10 → 9 |
+
+## B11+ Phase A: governor, shadow pass, sky, cars, planes (2026-12-14), branch perf/audit-3
+
+Same-machine A/B against main (4911908) served from a worktree on :3002. The
+machine was under heavy outside load the whole time (load avg 10–186, an iOS
+simulator app at ~140% CPU), so wall-clock numbers swing ±30% run to run.
+Every comparison is interleaved main/branch/branch/main (ABBA).
+
+Changes:
+- Governor (governor.ts, engine.ts LADDER): only steady frames count (no job,
+  no stats event, no new GPU geometry/texture in the frame; if nothing is
+  steady for 20 s, every frame counts). A descent that doesn't pay (≥3 levels
+  down bought <3% a level) is undone and blocked with backoff. The ladder now
+  trades shadow/reflection refresh rate (every 2nd/3rd frame) and size, then
+  MSAA and bloom, before pixel ratio.
+- Shadow pass (shadows.ts, scene.ts): casters culled to the light's box;
+  the pass is skipped when the box, the held sun (moves in 0.05° steps), the
+  eye (4 m), the ground map version and every caster drawn (id, matrix,
+  instance count, fades) hash the same; depth-only (colorWrite off); casters
+  drawn through a camera layer instead of hiding every other mesh; no
+  per-frame allocations in place().
+- Sky drawn after the near opaque things with a depth test (far plane), so it
+  only shades uncovered pixels. Horizon rings and quad tiles draw after it:
+  their polygon offset can push depth to the far plane, where the sky would
+  cover them (caught in a screenshot A/B). Water computes the sky colour only
+  when there's no planar reflection.
+- Cars: one Intl formatter per zone (roadDemand.zoneFormat, also Viewer's
+  roadNote); local clock re-read only when the tide clock moves 30 s; no
+  per-vehicle colour parse, palette closure or [-1, 1] array; step() reuses
+  its buffer; the nearest-first sort precomputes distances; reground does
+  at most 2000 points a frame; canvas.clientWidth → scene.cssW.
+- Planes/ships: per-family arrays instead of 8 Maps a frame; colours parsed
+  once per CSS string; ground under planes re-read once a second, never for
+  ships; blink phase cached; only drawn instances uploaded; no layout reads
+  (ResizeObserver for card sizes, scene.cssW/H) and no style writes unless
+  changed.
+- Shader warm-up: each new caster vertex shader's depth variant is linked
+  with compileAsync when its tile (or the aircraft) arrives.
+- lod-bench: new runs sf-steady (warm SF, slow orbit) and flight-sf, the
+  governor level in each result, and --level n to hold a quality level.
+  perf-probe/-governor/-profile take BASE=… for the A/B server.
+
+Steady SF downtown at forced High, 10 s CPU profile (perf-profile.mjs), ABBA:
+
+| | main | branch |
+|---|---|---|
+| frames in 10 s | 234, 249 | 391, 388 |
+| p50 / p95 ms | 44.0 / 55.0, 39.5 / 50.7 | 25.7 / 27.4, 25.6 / 28.8 |
+| renderShadows ms/frame | 0.79, 0.92 | 0.30, 0.28 |
+| cars clock (refresh → localTime) ms/frame | 0.38, 0.35 | ~0 |
+| placePlanes ms/frame | 0.35, 0.38 | 0.26, 0.19 |
+
+Shadow pass with the camera still: drawn 30 of 183 frames (detail still
+fading in); orbiting: every frame (the light's box moves), 10 casters after
+culling.
+
+lod-bench at level 0 (fixed), ABBA (cold-beach twice); main → branch:
+
+| run | fps | p95 ms | frames >50 ms |
+|---|---|---|---|
+| cold-beach | 24, 28, 24, 23 → 24, 23, 23, 20 | 67.8, 68.1, 97.9, 77.2 → 87.1, 90.2, 93.9, 93.4 | 108, 97, 244, 206 → 176, 156, 220, 248 |
+| zoom-in | 40, 31 → 36, 33 | 61, 61.4 → 58.6, 55.9 | 56, 45 → 63, 47 |
+| sf-steady | 26, 26 → 33, 34 | 54.6, 58.8 → 53.1, 42.7 | 40, 64 → 44, 21 |
+| flight-sf | 22, 16 → 25, 20 | 90.6, 89.1 → 84.5, 84.9 | 209, 228 → 188, 199 |
+| low-pass | 23, 26 → 26, 25 | 74.8, 78.3 → 69.1, 73 | 227, 170 → 192, 228 |
+| cruise | 29, 26 → 27, 26 | 81.4, 90.9 → 76.4, 82 | 212, 264 → 182, 238 |
+
+sf-steady is the clear win (+30% fps). Cold start is load-bound (stall
+totals even: 7.2 / 6.6 s main vs 5.8 / 7.1 s branch; texSubImage2D swung
+either way with the network); the rest is within noise.
+
+Governor (perf-governor.mjs, auto; level/fps every 3 s):
+- main: SF sinks to 9 (Lowest) at ~35 fps; Santa Cruz to 6 at ~53.
+- branch: SF 0 → 2 → 4 → 6 and holds 6 at 45–55 fps (one late step to 9);
+  Santa Cruz tried 2 and 4, undid them, stayed at High at 30–37 fps.
+  Still noisy under this load: worth re-running on a quiet machine.
+
+Not done in Phase A (Phase B): reflection size in CSS px and a cheaper
+reflection pass, React panel split, worker pool for town builds.

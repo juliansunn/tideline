@@ -223,7 +223,7 @@ void main() {
     vec3 n = normalize(vec3(-dx, 1.0, -dz));
     vec3 albedo = ramp(e);
     if (uHasImg > 0.5) {
-      vec3 img = texture(uRingImg, vUV).rgb;
+      vec3 img = liftShadows(texture(uRingImg, vUV).rgb);
       albedo = mix(albedo, img, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
     }
     if (k < 1.0) {
@@ -232,7 +232,7 @@ void main() {
       albedo = mix(from, albedo, k);
     }
     float slope = 1.0 - n.y;
-    albedo = mix(albedo, vec3(0.50, 0.46, 0.40), smoothstep(0.45, 0.8, slope) * 0.4);
+    albedo = mix(albedo, rockFace(vPos, n, albedo, dist), rockShare(slope, albedo) * 0.9);
     float lambert = max(dot(n, uSun), 0.0);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1;
@@ -435,6 +435,10 @@ export class FarField {
       const mesh = new THREE.Mesh(gpuOnly(gridGeometry(grid)), mat);
       mesh.frustumCulled = false;
       mesh.visible = false;
+      // After the sky (Scene: it fills only what's left by the depth test, and
+      // the offset above can push a far ring's depth to the far plane, where the
+      // sky would win): rings draw over it.
+      mesh.renderOrder = 60;
       this.group.add(mesh);
       // Same geometry and uniforms, drawing heights into the ground map.
       const hMat = new THREE.RawShaderMaterial({

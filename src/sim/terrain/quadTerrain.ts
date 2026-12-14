@@ -227,16 +227,16 @@ void main() {
     vec3 albedo = ramp(e);
     vec3 img = vec3(0.0);
     float has = 0.0;
-    if (uHasImg > 0.5) { img = texture(uImgT, uImgR.xy + vUV * uImgR.z).rgb; has = 1.0; }
+    if (uHasImg > 0.5) { img = liftShadows(texture(uImgT, uImgR.xy + vUV * uImgR.z).rgb); has = 1.0; }
     if (uHasPImg > 0.5 && uImgFade > 0.0) {
-      vec3 p = texture(uPImgT, uPImgR.xy + vUV * uPImgR.z).rgb;
+      vec3 p = liftShadows(texture(uPImgT, uPImgR.xy + vUV * uPImgR.z).rgb);
       img = has > 0.5 ? mix(img, p, uImgFade) : p;
       has = 1.0;
     }
     // (black imagery: outside the basemap's coverage)
     if (has > 0.5) albedo = mix(albedo, img, smoothstep(0.015, 0.05, lum(img)));
     float slope = 1.0 - n.y;
-    albedo = mix(albedo, vec3(0.50, 0.46, 0.40), smoothstep(0.45, 0.8, slope) * 0.4);
+    albedo = mix(albedo, rockFace(vPos, n, albedo, dist), rockShare(slope, albedo) * 0.9);
     float lambert = max(dot(n, uSun), 0.0) * sunShadow(vPos, n);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1;
@@ -672,6 +672,7 @@ export class QuadTerrain {
     t.hMesh = new THREE.Mesh(g, hMat);
     t.mesh.frustumCulled = t.hMesh.frustumCulled = false; // culled per tile in update()
     t.hMesh.renderOrder = t.z; // (tiles don't overlap; finer last anyway)
+    t.mesh.renderOrder = 60; // after the sky (see FarField's rings: the offset can reach the far plane)
     t.mat = mat;
     t.hMat = hMat;
     this.group.add(t.mesh);

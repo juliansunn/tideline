@@ -146,6 +146,8 @@ const hash = (n: number) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453
 
 /** Junction control on a lane's approach: traffic light (phase 0 or 1 of the junction's cycle) or stop sign. */
 type Stop = { s: number; kind: 'signal' | 'stop'; phase: number; offset: number };
+/** Ground re-reads (Scene.groundAt) per frame, at most (reground). */
+const REGROUND = 2000;
 type Car = { s: number; v: number; h: number; /** last stop sign served (s along the lane) */ done: number; wait: number; brake: boolean };
 type Lane = {
   cls: number;
@@ -313,11 +315,14 @@ function red(st: Stop, T: number, dist: number, v: number) {
 }
 
 /** One step of the lane's cars: each follows the one ahead (IDM) and stops for red lights and stop signs. */
+/** step()'s accelerations, reused (grown as needed). */
+let accBuf = new Float32Array(64);
 export function step(l: Lane, dt: number, T: number) {
   const cs = l.cars, n = cs.length;
   if (!n) return;
   const v0 = l.v * 1.12;
-  const acc = new Float32Array(n);
+  if (accBuf.length < n) accBuf = new Float32Array(n * 2);
+  const acc = accBuf;
   for (let i = 0; i < n; i++) {
     const c = cs[i], half = (c.h < TRUCKS[l.cls] ? TRUCK_LEN : CAR_LEN) / 2;
     const ahead = i + 1 < n ? cs[i + 1] : cs[0];
@@ -362,8 +367,15 @@ export class Cars {
   private resample = 0;
   /** seconds driven (the lights' clock) */
   private T = 0;
-  private c = new THREE.Color();
   private palette = COLOURS.map(([p, h]) => [p, new THREE.Color(h)] as const);
+  private cabs = ['#e9eaec', '#8f1d1d', '#1f3d78', '#141518'].map((h) => new THREE.Color(h));
+  /** refresh(): the clock it last read (s, zone); the local time is re-read only when it moves. */
+  private clockAt = NaN;
+  private clockTz = '';
+  /** reground(): the tile being re-read and where in it (lane, point). */
+  private regrounding: { key: string; lane: number; k: number } | null = null;
+  /** update()'s nearest-first order: tile distances, reused. */
+  private order: Array<{ r: ReturnType<Detail['roadTiles']>[number]; d: number }> = [];
 
   constructor(private scene: Scene, private detail: Detail, private clock: () => { t: number; tz: string }) {
     this.mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS, uniforms: { ...scene.shared } });
@@ -420,6 +432,10 @@ export class Cars {
   /** Counts and speeds for the local quarter hour; recomputed when it changes. */
   private refresh() {
     const { t, tz } = this.clock();
+    // Slots are a quarter hour: no need to read the zone's clock more than every 30 s of it.
+    if (this.slot && tz === this.clockTz && Math.abs(t - this.clockAt) < 30) return;
+    this.clockAt = t;
+    this.clockTz = tz;
     const { hour, day } = localTime(t, tz);
     const slot = `${day}:${Math.floor(hour * 4)}`;
     if (slot === this.slot) return;
@@ -434,29 +450,41 @@ export class Cars {
       }
   }
 
-  /** Re-read the drawn ground under lanes near the view, a few tiles a second (the terrain sharpens as it loads). */
+  /** Re-read the drawn ground under lanes near the view, a tile at a time
+   *  (the terrain sharpens as it loads), at most REGROUND points a frame. */
   private reground(list: ReturnType<Detail['roadTiles']>, cx: number, cz: number) {
-    if (performance.now() - this.resample < 400 || !list.length) return;
-    this.resample = performance.now();
-    const sc = this.scene;
-    let best: (typeof list)[number] | null = null, bd = Infinity;
-    for (const r of list) {
-      const tile = this.tiles.get(r.key);
-      if (!tile || (tile as RoadTile & { grounded?: number }).grounded! > performance.now() - 8000) continue;
-      const d = Math.hypot(r.ox + 1200 - cx, r.oz + 1200 - cz);
-      if (d < bd) { bd = d; best = r; }
+    const now = performance.now();
+    let job = this.regrounding;
+    if (!job) {
+      if (now - this.resample < 400 || !list.length) return;
+      let best: (typeof list)[number] | null = null, bd = Infinity;
+      for (const r of list) {
+        const tile = this.tiles.get(r.key);
+        if (!tile || (tile as RoadTile & { grounded?: number }).grounded! > now - 8000) continue;
+        const d = Math.hypot(r.ox + 1200 - cx, r.oz + 1200 - cz);
+        if (d < bd) { bd = d; best = r; }
+      }
+      if (!best) return;
+      (this.tiles.get(best.key)! as RoadTile & { grounded?: number }).grounded = now;
+      job = this.regrounding = { key: best.key, lane: 0, k: 0 };
     }
-    if (!best) return;
-    const tile = this.tiles.get(best.key)! as RoadTile & { grounded?: number };
-    tile.grounded = performance.now();
-    for (const l of tile.lanes) {
-      for (let k = 0; k < l.pts.length / 3; k++) {
-        const g = sc.groundAt(best.ox + l.pts[k * 3] * best.kx, best.oz + l.pts[k * 3 + 2] * best.kz);
+    const tile = this.tiles.get(job.key), r = list.find((x) => x.key === job.key);
+    if (!tile || !r) { this.regrounding = null; return; }
+    const sc = this.scene;
+    let budget = REGROUND;
+    for (; job.lane < tile.lanes.length; job.lane++, job.k = 0) {
+      const l = tile.lanes[job.lane], n = l.pts.length / 3;
+      for (; job.k < n; job.k++) {
+        if (budget-- <= 0) return;
+        const k = job.k;
+        const g = sc.groundAt(r.ox + l.pts[k * 3] * r.kx, r.oz + l.pts[k * 3 + 2] * r.kz);
         if (g === null || !Number.isFinite(g)) continue;
         // A deck is drawn never under the drawn ground (BUILDING_VS): its cars likewise, so they stay on it, not inside.
         l.pts[k * 3 + 1] = l.deck ? Math.max(l.deck[k], g + 0.25) : g;
       }
     }
+    this.regrounding = null;
+    this.resample = now;
   }
 
   update() {
@@ -476,7 +504,7 @@ export class Cars {
     const eye = sc.shared.uEye.value as THREE.Vector3, exag = sc.exag;
     const R = Math.max(1200, Math.min(5000, sc.camera.distance * 2.2)), R2 = R * R;
     const night = (sc.shared.uNight.value as number) > 0.05;
-    this.lightMat.uniforms.uPx.value = sc.canvas.width / Math.max(1, sc.canvas.clientWidth);
+    this.lightMat.uniforms.uPx.value = sc.canvas.width / Math.max(1, sc.cssW);
     const cm = this.carMesh.instanceMatrix.array as Float32Array, tm = this.truckMesh.instanceMatrix.array as Float32Array;
     const cc = this.carMesh.instanceColor!.array as Float32Array, tc = this.truckMesh.instanceColor!.array as Float32Array;
     const LP = this.lights.geometry.attributes.position.array as Float32Array, LC = this.lights.geometry.attributes.color.array as Float32Array;
@@ -485,9 +513,11 @@ export class Cars {
       LP[nl * 3] = x; LP[nl * 3 + 1] = y; LP[nl * 3 + 2] = z; LC[nl * 3] = r; LC[nl * 3 + 1] = g; LC[nl * 3 + 2] = b; nl++;
     };
     // Nearest tiles first, so the vehicle budget goes where you're looking.
-    const dist = (r: (typeof list)[number]) => { const t = this.tiles.get(r.key); return t ? Math.hypot(r.ox + t.mx * r.kx - cx, r.oz + t.mz * r.kz - cz) : Infinity; };
-    list.sort((a, b) => dist(a) - dist(b));
-    outer: for (const r of list) {
+    const order = this.order;
+    order.length = 0;
+    for (const r of list) { const t = this.tiles.get(r.key); order.push({ r, d: t ? Math.hypot(r.ox + t.mx * r.kx - cx, r.oz + t.mz * r.kz - cz) : Infinity }); }
+    order.sort((a, b) => a.d - b.d);
+    outer: for (const { r } of order) {
       const tile = this.tiles.get(r.key);
       if (!tile) continue;
       for (const l of tile.lanes) {
@@ -524,12 +554,15 @@ export class Cars {
           M[o + 12] = x; M[o + 13] = y + 0.05; M[o + 14] = z; M[o + 15] = 1;
           if (truck) {
             const cab = hash(hk * 3.1);
-            this.c.set(cab < 0.4 ? '#e9eaec' : cab < 0.6 ? '#8f1d1d' : cab < 0.8 ? '#1f3d78' : '#141518');
-            tc[nt * 3] = this.c.r; tc[nt * 3 + 1] = this.c.g; tc[nt * 3 + 2] = this.c.b;
+            const col = this.cabs[cab < 0.4 ? 0 : cab < 0.6 ? 1 : cab < 0.8 ? 2 : 3];
+            tc[nt * 3] = col.r; tc[nt * 3 + 1] = col.g; tc[nt * 3 + 2] = col.b;
             nt++;
           } else {
             const p = hash(hk * 5.3);
-            const col = this.palette.find(([q]) => p <= q)![1];
+            const pal = this.palette;
+            let ci = 0;
+            while (ci < pal.length - 1 && p > pal[ci][0]) ci++;
+            const col = pal[ci][1];
             cc[nc * 3] = col.r; cc[nc * 3 + 1] = col.g; cc[nc * 3 + 2] = col.b;
             nc++;
           }
@@ -537,10 +570,10 @@ export class Cars {
             // A pair each end: headlights (brighter, drawn bigger) and tail lights.
             const h = (len / 2) * sz, ly = y + 0.7 * sz, sx = -hz * 0.7 * sz, sz2 = hx * 0.7 * sz;
             const tr = car.brake ? 1 : 0.55;
-            for (const s of [-1, 1]) {
-              light(x + hx * h + sx * s, ly, z + hz * h + sz2 * s, 1.6, 1.5, 1.25);
-              light(x - hx * h + sx * s, ly, z - hz * h + sz2 * s, tr, 0.06 * tr, 0.04 * tr);
-            }
+            light(x + hx * h - sx, ly, z + hz * h - sz2, 1.6, 1.5, 1.25);
+            light(x - hx * h - sx, ly, z - hz * h - sz2, tr, 0.06 * tr, 0.04 * tr);
+            light(x + hx * h + sx, ly, z + hz * h + sz2, 1.6, 1.5, 1.25);
+            light(x - hx * h + sx, ly, z - hz * h + sz2, tr, 0.06 * tr, 0.04 * tr);
           }
         }
       }

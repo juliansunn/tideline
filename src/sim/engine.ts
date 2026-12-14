@@ -42,23 +42,31 @@ export type Layers = { imagery: boolean; swash: boolean; focus: boolean };
 export type Sim = { tide: number | null; surge: number; rise: number; waves: Swell | null; weather: Partial<Weather> | null };
 export type QualityMode = 'auto' | 0 | 1 | 2;
 /** Quality levels, best first, each a little cheaper than the last (see
- *  governor.ts): pixel ratio (a share of the device's, capped at 2), water
- *  grid, distance trees start thinning at (m; kept high: thinned trees grow to keep
- *  the canopy's cover, so the look barely changes with frame rate; eased, see
- *  Scene.easeThin). Close-up imagery stays on at every level: it's where the
- *  sharp photo and painted roads come from, at two texture reads a pixel
- *  (dropping it at level 5 made the roads blur away mid-session). */
-const LADDER: Array<{ dpr: number; waterGrid: number; thinD: number }> = [
-  { dpr: 1.0, waterGrid: 420, thinD: 900 },
-  { dpr: 0.88, waterGrid: 380, thinD: 850 },
-  { dpr: 0.77, waterGrid: 340, thinD: 800 },
-  { dpr: 0.68, waterGrid: 300, thinD: 750 },
-  { dpr: 0.6, waterGrid: 260, thinD: 700 },
-  { dpr: 0.52, waterGrid: 220, thinD: 650 },
-  { dpr: 0.45, waterGrid: 200, thinD: 600 },
-  { dpr: 0.4, waterGrid: 180, thinD: 550 },
-  { dpr: 0.35, waterGrid: 160, thinD: 500 },
-  { dpr: 0.3, waterGrid: 160, thinD: 500 },
+ *  governor.ts). What goes first is what costs most and shows least: how
+ *  often the sun-shadow map and the water reflection are redrawn (every
+ *  frame, 2nd, 3rd; a stale map is a frame or two behind, unseen), their
+ *  sizes, then antialiasing and bloom, and the pixel ratio (a share of the
+ *  device's, capped at 2) last, since soft pixels are what shows most.
+ *  Also: water grid, distance trees start thinning at (m; kept high:
+ *  thinned trees grow to keep the canopy's cover, so the look barely
+ *  changes with frame rate; eased, see Scene.easeThin). Close-up imagery
+ *  stays on at every level: it's where the sharp photo and painted roads
+ *  come from, at two texture reads a pixel (dropping it at level 5 made the
+ *  roads blur away mid-session).
+ *  sh/shN: shadow map size (0 off) / redrawn every shN frames; rf/rfN: reflection
+ *  size (share of the drawing buffer, 0 off) / every rfN frames; aa: MSAA on. */
+type Rung = { dpr: number; waterGrid: number; thinD: number; sh: number; shN: number; rf: number; rfN: number; aa: boolean; bloom: boolean };
+const LADDER: Rung[] = [
+  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 1, rf: 0.75, rfN: 1, aa: true, bloom: true },
+  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 2, rf: 0.75, rfN: 1, aa: true, bloom: true },
+  { dpr: 1.0, waterGrid: 400, thinD: 850, sh: 1024, shN: 2, rf: 0.5, rfN: 2, aa: true, bloom: true },
+  { dpr: 1.0, waterGrid: 380, thinD: 800, sh: 1024, shN: 3, rf: 0.5, rfN: 2, aa: true, bloom: true },
+  { dpr: 0.88, waterGrid: 340, thinD: 750, sh: 1024, shN: 3, rf: 0.4, rfN: 2, aa: true, bloom: true },
+  { dpr: 0.88, waterGrid: 300, thinD: 700, sh: 1024, shN: 3, rf: 0.35, rfN: 3, aa: false, bloom: false },
+  { dpr: 0.77, waterGrid: 260, thinD: 650, sh: 512, shN: 3, rf: 0.35, rfN: 3, aa: false, bloom: false },
+  { dpr: 0.68, waterGrid: 220, thinD: 600, sh: 512, shN: 3, rf: 0, rfN: 1, aa: false, bloom: false },
+  { dpr: 0.6, waterGrid: 200, thinD: 550, sh: 0, shN: 1, rf: 0, rfN: 1, aa: false, bloom: false },
+  { dpr: 0.5, waterGrid: 160, thinD: 500, sh: 0, shN: 1, rf: 0, rfN: 1, aa: false, bloom: false },
 ];
 /** The panel's fixed choices (High, Medium, Low) as ladder levels. */
 const MODE_LEVEL = [0, 3, 6];
@@ -99,6 +107,8 @@ export type Snapshot = {
   wx: Weather; // weather now (live or simulated), for the sandbox sliders
   quality: { mode: QualityMode; level: string; fps: number };
   exag: number;
+  /** exaggeration set from the land (true) or by hand */
+  exagAuto: boolean;
   waveExag: number;
   waveSpeed: number;
   layers: Layers;
@@ -223,6 +233,10 @@ export class Engine {
   private litKey: [number, number, number] = [0, 1, 0];
   private qualityMode: QualityMode = 'auto';
   private qualityLevel = 0;
+  /** For the governor's steady-frame test (govern). */
+  private jobRan = false;
+  private govSeq = 0;
+  private govMem = 0;
   private baseTerrainStep = 1;
   private frames = 0;
   private fpsWindowStart = 0;
@@ -489,7 +503,51 @@ export class Engine {
     }
     this.emit(true);
   }
+  /** Vertical exaggeration follows the land (autoExag) until it's set by hand. */
+  autoExag = true;
+  private exagAt = 0;
+  private exagGoal = 2;
+  private exagLit = 2;
+  /** 0 gentle .. 1 rugged, around the view */
+  private relief = 0;
+  /** Auto: 2× where the land is low and gentle (a coast reads), easing to true
+   *  scale where it's rugged (2× turns granite domes into needles), by the
+   *  spread of ground heights within ~7 km of the view, checked twice a second. */
+  private autoRelief(nowMs: number, dt: number) {
+    const s = this.scene;
+    if (nowMs - this.exagAt > 500) {
+      this.exagAt = nowMs;
+      const [tx, , tz] = s.camera.target, hs: number[] = [];
+      for (let j = -3; j <= 3; j++) for (let i = -3; i <= 3; i++) {
+        const h = s.groundAt(tx + i * 2300, tz + j * 2300);
+        if (h != null) hs.push(Math.max(0, h));
+      }
+      if (hs.length >= 10) {
+        hs.sort((a, b) => a - b);
+        const relief = hs[Math.floor(hs.length * 0.95)] - hs[Math.floor(hs.length * 0.05)];
+        this.relief = Math.min(1, Math.max(0, (relief - 300) / 900));
+        this.exagGoal = 2 - this.relief;
+      }
+    }
+    const ru = s.shared.uRelief as { value: number };
+    ru.value += (this.relief - ru.value) * (1 - Math.exp(-Math.min(dt, 0.1) / 1.5));
+    if (!this.autoExag) return;
+    const d = this.exagGoal - s.exag;
+    if (Math.abs(d) < 0.003) { if (s.exag !== this.exagGoal) s.exag = this.exagGoal; }
+    else s.exag += d * (1 - Math.exp(-Math.min(dt, 0.1) / 1.5));
+    if (Math.abs(s.exag - this.exagLit) > 0.08 || (s.exag === this.exagGoal && s.exag !== this.exagLit)) {
+      this.exagLit = s.exag;
+      this.requestLight();
+      this.emit(true);
+    }
+  }
+  setAutoExag() {
+    this.autoExag = true;
+    this.exagAt = 0;
+    this.emit(true);
+  }
   setExag(x: number) {
+    this.autoExag = false;
     this.scene.exag = x;
     this.requestLight();
     this.emit(true);
@@ -503,6 +561,7 @@ export class Engine {
     this.emit(true);
   }
   trueScale() {
+    this.autoExag = false;
     this.scene.exag = 1;
     this.scene.waveExag = 1;
     this.requestLight();
@@ -902,9 +961,13 @@ export class Engine {
   private applyQuality(level: number) {
     this.qualityLevel = level;
     this.scene.setQuality(ladderQuality(level, this.baseTerrainStep));
-    this.scene.thinD = LADDER[level].thinD;
-    this.scene.reflScale = level <= 1 ? 0.75 : level <= 4 ? 0.5 : level <= 6 ? 0.35 : 0; // water reflections: a second scene pass
-    this.scene.shadowSize = level <= 1 ? 2048 : level <= 4 ? 1024 : 0; // sun shadows from buildings, bridges, trees: a depth pass
+    const q = LADDER[level];
+    this.scene.thinD = q.thinD;
+    this.scene.reflScale = q.rf; // water reflections: a second scene pass
+    this.scene.reflEvery = q.rfN;
+    this.scene.shadowSize = q.sh; // sun shadows from buildings, bridges, trees: a depth pass
+    this.scene.shadowEvery = q.shN;
+    this.scene.setPost(q.aa, q.bloom);
   }
 
   /** Frame rate for the panel, and the quality governor (governor.ts). */
@@ -919,6 +982,11 @@ export class Engine {
     }
     const dt = this.lastFrameMs ? nowMs - this.lastFrameMs : 0;
     this.lastFrameMs = nowMs;
+    // Steady: the frame just timed only drew (no job ran, nothing landed or was uploaded).
+    const mem = this.scene.renderer.info.memory, memN = mem.geometries * 4096 + mem.textures;
+    const steady = !this.jobRan && stats.seq === this.govSeq && memN === this.govMem;
+    this.govSeq = stats.seq;
+    this.govMem = memN;
     if (this.qualityMode !== 'auto' || document.hidden || !dt) return;
     if (!this.governFrom) this.governFrom = nowMs + 12000;
     if (nowMs < this.governFrom) {
@@ -926,7 +994,7 @@ export class Engine {
       this.governFrom = nowMs;
       this.governor.reset(nowMs);
     }
-    const level = this.governor.frame(dt, nowMs);
+    const level = this.governor.frame(dt, nowMs, steady);
     if (level !== null && level !== this.qualityLevel) {
       this.applyQuality(level);
       this.emit(true);
@@ -1136,7 +1204,8 @@ export class Engine {
       sunText: `${this.sunText()} · ${moonPhaseName(moonPhase(this.t))}`,
       wx: { ...wx, cloud: Math.round(wx.cloud * 100) / 100, rainMm: Math.round(wx.rainMm * 10) / 10, windMs: Math.round(wx.windMs * 10) / 10, windFrom: Math.round(wx.windFrom), visKm: Math.round(wx.visKm * 10) / 10 },
       quality: { mode: this.qualityMode, level: levelName(this.qualityLevel), fps: this.shownFps() },
-      exag: this.scene.exag,
+      exag: Math.round(this.scene.exag * 10) / 10,
+      exagAuto: this.autoExag,
       waveExag: this.scene.waveExag,
       waveSpeed: this.waveSpeed,
       layers: { imagery: this.scene.useImagery, swash: this.scene.showSwash, focus: this.scene.showFocus },
@@ -1273,9 +1342,10 @@ export class Engine {
     scene.level = this.level;
     scene.runup = this.runup;
     this.updateSky();
+    this.autoRelief(nowMs, dt);
     this.requestLight(false);
     this.govern(nowMs);
-    this.jobs.tick(nowMs);
+    this.jobRan = this.jobs.tick(nowMs);
     for (const h of this.hooks) h(dt);
     scene.rig.stepMove(nowMs);
     this.followGround(dt);
