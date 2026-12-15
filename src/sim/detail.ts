@@ -18,7 +18,7 @@ import type { Scene } from './scene';
 import { stats } from './stats';
 import { Cancelled, hostOf, loads } from './loadQueue';
 import { GROUND_MAP_GLSL } from './groundMap';
-import { budget } from './budget';
+import { budget, lowMemory } from './budget';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 
 const Z = 14;
@@ -49,25 +49,34 @@ const tileY = (lat: number) => Math.floor(((1 - Math.log(Math.tan(lat * D) + 1 /
 const lonOf = (x: number) => (x / 2 ** Z) * 360 - 180;
 const latOf = (y: number) => Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / 2 ** Z))) / D;
 
-// One worker builds tiles in turn (they arrive a few at a time); in place
-// where workers aren't available.
-let worker: Worker | null | undefined;
+// A few workers build tiles side by side (each tile is ~0.2-3 s of decoding,
+// masking and meshing: one alone left a city queued for most of a minute);
+// each new build goes to the one with the least in hand. In place where
+// workers aren't available.
+const POOL = Math.max(1, Math.min(lowMemory ? 2 : 3, Math.floor((typeof navigator !== 'undefined' ? navigator.hardwareConcurrency ?? 4 : 4) / 3)));
+let pool: Array<{ w: Worker; busy: number }> | null | undefined;
 let nextId = 0;
-const waiting = new Map<number, { ok: (o: BuildOutput) => void; fail: (e: Error) => void }>();
+const waiting = new Map<number, { ok: (o: BuildOutput) => void; fail: (e: Error) => void; slot: { busy: number } }>();
 function buildOffThread(input: BuildInput): Promise<BuildOutput> {
-  if (worker === undefined) {
+  if (pool === undefined) {
     try {
-      worker = new Worker(new URL('./detailWorker.ts', import.meta.url), { type: 'module' });
-      worker.onmessage = (e: MessageEvent<{ id: number; out?: BuildOutput; error?: string }>) => {
-        const w = waiting.get(e.data.id);
-        waiting.delete(e.data.id);
-        if (e.data.out) w?.ok(e.data.out); else w?.fail(new Error(e.data.error));
-      };
-    } catch { worker = null; }
+      pool = Array.from({ length: POOL }, () => {
+        const slot = { w: new Worker(new URL('./detailWorker.ts', import.meta.url), { type: 'module' }), busy: 0 };
+        slot.w.onmessage = (e: MessageEvent<{ id: number; out?: BuildOutput; error?: string }>) => {
+          const w = waiting.get(e.data.id);
+          waiting.delete(e.data.id);
+          if (w) w.slot.busy--;
+          if (e.data.out) w?.ok(e.data.out); else w?.fail(new Error(e.data.error));
+        };
+        return slot;
+      });
+    } catch { pool = null; }
   }
-  if (!worker) return Promise.all([input.roofJpg, input.atlasJpg].map((b) => (b ? decodeImage(b).catch(() => null) : null))).then(([roofImg, atlasImg]) => buildTile({ ...input, roofJpg: null, atlasJpg: null, roofImg, atlasImg }));
+  if (!pool) return Promise.all([input.roofJpg, input.atlasJpg].map((b) => (b ? decodeImage(b).catch(() => null) : null))).then(([roofImg, atlasImg]) => buildTile({ ...input, roofJpg: null, atlasJpg: null, roofImg, atlasImg }));
   const id = nextId++;
-  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }, [input.roofJpg, input.atlasJpg].filter((b): b is ArrayBuffer => !!b)); });
+  const slot = pool.reduce((a, b) => (b.busy < a.busy ? b : a));
+  slot.busy++;
+  return new Promise((ok, fail) => { waiting.set(id, { ok, fail, slot }); slot.w.postMessage({ id, input }, [input.roofJpg, input.atlasJpg].filter((b): b is ArrayBuffer => !!b)); });
 }
 
 /** USGS aerial photo of a z14 tile (US only; ~1.9 m/px), for roof colours. */
@@ -541,6 +550,8 @@ type Tile = {
   missing: Missing[];
   /** built lite (far ring): big and tall buildings only */
   lite: boolean;
+  /** its load timeline (stats.tiles) */
+  log?: (typeof stats.tiles)[number];
 };
 
 export class Detail {
@@ -721,26 +732,33 @@ export class Detail {
     return g;
   }
 
-  private async build(x: number, y: number, withTrees: boolean, hi: boolean, lite = false): Promise<Tile | null> {
+  private async build(x: number, y: number, withTrees: boolean, hi: boolean, lite = false, log?: (typeof stats.tiles)[number]): Promise<Tile | null> {
     // The photos (rendered exports: seconds when warm, tens of seconds cold)
     // are started first but only waited for briefly. Buildings and trees go
     // up from the vector tiles and canopy as soon as those are in; roofs'
     // colours and texture and photo-placed trees follow in a rebuild when the
     // photos land. (Waiting for them was why a warm town like Santa Cruz
     // looked complete at once and a new one stayed bare for half a minute.)
+    // No ground there yet: nothing to stand on, try again later (before taking a slot's worth of waiting).
+    const sig = this.groundSig(x, y);
+    if (sig.includes('-')) { if (log) log.end = 'noGround'; return null; }
     const photoP = lite ? Promise.resolve(null) : (this.request('photo', x, y) as Promise<ArrayBuffer | null>);
     const sharpP = hi ? (this.request('naip', x, y) as Promise<ArrayBuffer | null>) : null;
     const missing: Missing[] = [];
     const stillWanted = () => { if (!this.wantRing.has(`${x}/${y}`)) throw new Cancelled(); }; // flown past: free the slot
     const orMissing = <T>(kind: Kind, p: Promise<T> | null) => (p ? p.catch(() => { missing.push(kind); return null; }) : null);
+    const t0 = performance.now();
+    const timed = <T,>(name: string, p: Promise<T> | null) => p && p.finally(() => { if (log) (log.kinds ??= {})[name] = Math.round(performance.now() - t0); });
     const [buf, extraBuf, cover] = await Promise.all([
-      this.fetchTile(x, y), // without the map's own tile there's nothing to build: a failure retries the tile
-      lite ? null : orMissing('overture', this.request('overture', x, y) as Promise<ArrayBuffer | null>),
-      withTrees ? orMissing('canopy', this.request('canopy', x, y) as Promise<Uint8Array | null>) : null,
+      timed('osm', this.fetchTile(x, y)), // without the map's own tile there's nothing to build: a failure retries the tile
+      lite ? null : timed('overture', orMissing('overture', this.request('overture', x, y) as Promise<ArrayBuffer | null>)),
+      withTrees ? timed('canopy', orMissing('canopy', this.request('canopy', x, y) as Promise<Uint8Array | null>)) : null,
     ]);
     stillWanted();
+    if (log) log.data = performance.now();
     const [photo, sharp] = await Promise.all([within(photoP, PHOTO_WAIT_MS), within(sharpP, PHOTO_WAIT_MS)]);
     stillWanted();
+    if (log) log.photos = performance.now();
     if (!lite && (photo === undefined || (photo === null && !this.ok.has(`photo:${x}/${y}`)))) missing.push('photo');
     if (hi && (sharp === undefined || (sharp === null && !this.ok.has(`naip:${x}/${y}`)))) missing.push('naip');
     const far = this.scene.farField;
@@ -749,8 +767,6 @@ export class Detail {
     const sx = far.scale.x, sy = far.scale.y;
     const group = new THREE.Group();
     const mats: THREE.RawShaderMaterial[] = [];
-    const sig = this.groundSig(x, y);
-    if (sig.includes('-')) return null; // no ground there yet: try again later
     const probe: number[] = [];
     for (const fy of [0.1, 0.5, 0.9]) for (const fx of [0.1, 0.5, 0.9]) {
       const [lx, lz] = far.toLocal(lonOf(x + fx), latOf(y + fy));
@@ -767,6 +783,7 @@ export class Detail {
     // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
     const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, lite, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
     if (!this.scene.farField) return null;
+    if (log) { log.buildMs = out.ms; log.stages = out.stages; }
     tile.roads = out.roads;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
     const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;
@@ -1000,6 +1017,13 @@ export class Detail {
     // a sharper ring loaded).
     let missing = 0;
     const hiAt = (k: string) => (this.wantRing.get(k) ?? 9) <= 1;
+    // Downloads start for every wanted tile at once (the queue orders them,
+    // nearest first); only building is limited to a few at a time. Holding a
+    // build slot through its downloads left most of a town waiting to start them.
+    if (this.frame % 10 === 0) {
+      for (const [k, trees] of want) if (!this.tiles.has(k)) this.prefetch(k, trees, hiAt(k), false);
+      if (!missing) for (const k of farWant) if (!this.tiles.has(k)) this.prefetch(k, false, false, true);
+    }
     for (const [k, trees] of want) if (!this.tiles.has(k)) { missing++; this.load(k, false, trees, hiAt(k)); }
     this.missing = missing;
     // Far tiles once the block is in (they share the download queue).
@@ -1023,16 +1047,31 @@ export class Detail {
     }
   }
 
+  /** Starts (or joins: they're cached) a tile's downloads, without building it. */
+  private prefetch(k: string, trees: boolean, hi: boolean, lite: boolean) {
+    const [x, y] = k.split('/').map(Number);
+    const kinds: Kind[] = lite ? ['osm'] : ['osm', 'overture', 'photo'];
+    if (!lite && trees) kinds.push('canopy');
+    if (hi) kinds.push('naip');
+    for (const kind of kinds) this.request(kind, x, y)?.catch(() => {});
+  }
+
   private load(k: string, replace: boolean, trees: boolean, hi: boolean, lite = false) {
-    if (this.pending.has(k) || this.pending.size >= 5 || this.arrivals.some((a) => a.k === k) || (this.retryAt.get(k) ?? 0) > performance.now()) return;
+    if (this.pending.has(k) || this.pending.size >= 5 + POOL || this.groundSig(...(k.split('/').map(Number) as [number, number])).includes('-') || this.arrivals.some((a) => a.k === k) || (this.retryAt.get(k) ?? 0) > performance.now()) return;
     this.pending.add(k);
     const [x, y] = k.split('/').map(Number);
-    this.build(x, y, trees, hi, lite).then((t) => {
+    const log = { k, lite, replace, asked: performance.now() } as (typeof stats.tiles)[number];
+    stats.tiles.push(log);
+    if (stats.tiles.length > 2000) stats.tiles.splice(0, 500);
+    this.build(x, y, trees, hi, lite, log).then((t) => {
       if (!t) return;
+      log.built = performance.now();
+      t.log = log;
       this.arrivals = this.arrivals.filter((a) => (a.k === k ? (this.free(a.t), false) : true)); // a newer build of it supersedes
       this.arrivals.push({ k, t, replace });
       this.retryAt.delete(k);
     }).catch((e) => {
+      log.end = e instanceof Cancelled ? 'cancelled' : 'failed';
       if (e instanceof Cancelled) return;
       if (!this.retryAt.has(k)) console.warn('detail tile failed (will retry)', k, e);
       this.retryAt.set(k, performance.now() + RETRY_MS);
@@ -1046,6 +1085,7 @@ export class Detail {
     for (let i = 1; i < this.arrivals.length; i++)
       if ((this.wantRing.get(this.arrivals[i].k) ?? 99) < (this.wantRing.get(this.arrivals[best].k) ?? 99)) best = i;
     const { k, t, replace } = this.arrivals.splice(best, 1)[0];
+    if (t.log) t.log.shown = performance.now();
     {
       const old = this.tiles.get(k);
       if (old) {

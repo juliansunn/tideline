@@ -1,0 +1,63 @@
+// Town load timeline: cold-load a place, wait until the detail layer settles
+// (or a cap), and summarise where tile time went (stats.tiles, detail.ts).
+//   node scripts/town-load.mjs [lat,lon] [capSeconds]
+import { chromium } from 'playwright-core';
+const at = process.argv[2] ?? '37.7946,-122.3999';
+const cap = Number(process.argv[3] ?? 60);
+const base = process.env.BASE ?? 'http://localhost:3000';
+const b = await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-angle=metal'] });
+try {
+  const ctx = await b.newContext({ viewport: { width: 1400, height: 800 } });
+  const p = await ctx.newPage();
+  const longs = [];
+  await p.addInitScript(() => {
+    window.__long = [];
+    new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__long.push([e.startTime, e.duration]); }).observe({ type: 'longtask', buffered: true });
+  });
+  const t0 = Date.now();
+  await p.goto(base + '/explore/' + at + '?debug');
+  await p.waitForFunction(() => window.__tideline?.scene?.firstViewReady, null, { timeout: 120000 });
+  const ready = (Date.now() - t0) / 1000;
+  const r = await p.evaluate(async (cap) => {
+    const s = window.__tlStats, start = performance.now();
+    // Settled: the detail layer had work and has none left (stats.tiles may be absent on older builds).
+    let settledAt = null, seen = false;
+    while (performance.now() - start < cap * 1000) {
+      await new Promise((r) => setTimeout(r, 250));
+      const busy = s.busy.detail?.() ?? 0;
+      if (busy > 0) seen = true;
+      if (seen && busy === 0 && performance.now() - start > 3000) { settledAt = (performance.now() - start) / 1000; break; }
+    }
+    if (!s.tiles) return { settleS: settledAt };
+    const T = s.tiles.filter((t) => !t.replace);
+    const med = (a) => { a = a.filter((v) => v != null && !isNaN(v)).sort((x, y) => x - y); return a.length ? Math.round(a[Math.floor(a.length / 2)]) : null; };
+    const p90 = (a) => { a = a.filter((v) => v != null && !isNaN(v)).sort((x, y) => x - y); return a.length ? Math.round(a[Math.floor(a.length * 0.9)]) : null; };
+    const near = T.filter((t) => !t.lite);
+    const firstAsk = Math.min(...near.map((t) => t.asked));
+    const lastShown = Math.max(...near.filter((t) => t.shown).map((t) => t.shown));
+    const longs = window.__long.filter(([st]) => st >= firstAsk);
+    return {
+      settleS: settledAt, nearTiles: near.length, shown: near.filter((t) => t.shown).length, rebuilds: s.tiles.filter((t) => t.replace).length,
+      firstAskToLastShownS: +((lastShown - firstAsk) / 1000).toFixed(1),
+      dataMs: { med: med(near.map((t) => t.data - t.asked)), p90: p90(near.map((t) => t.data - t.asked)) },
+      photoWaitMs: { med: med(near.map((t) => t.photos - t.data)) },
+      workerMs: { med: med(near.map((t) => t.buildMs)), p90: p90(near.map((t) => t.buildMs)), sum: Math.round(near.reduce((a, t) => a + (t.buildMs ?? 0), 0)) },
+      queueMs: { med: med(near.map((t) => t.built - t.photos - (t.buildMs ?? 0))), p90: p90(near.map((t) => t.built - t.photos - (t.buildMs ?? 0))) },
+      commitWaitMs: { med: med(near.map((t) => t.shown - t.built)), p90: p90(near.map((t) => t.shown - t.built)) },
+      stagesSum: (() => { const o = {}; for (const t of near) for (const [k, v] of Object.entries(t.stages ?? {})) o[k] = (o[k] ?? 0) + v; for (const k in o) o[k] = Math.round(o[k]); return o; })(),
+      builds: near.filter((t) => t.buildMs != null).length,
+      shownAtS: (() => { const a = near.filter((t) => t.shown).map((t) => (t.shown - firstAsk) / 1000).sort((x, y) => x - y); return { n: a.length, p50: +(a[Math.floor(a.length * 0.5)] ?? 0).toFixed(1), p90: +(a[Math.floor(a.length * 0.9)] ?? 0).toFixed(1), last: +(a[a.length - 1] ?? 0).toFixed(1) }; })(),
+      rebuildAtS: s.tiles.filter((t) => t.replace).map((t) => +((t.asked - firstAsk) / 1000).toFixed(1)).slice(0, 30),
+      ends: (() => { const o = {}; for (const t of s.tiles) { const e = t.end ?? (t.shown ? 'shown' : t.built ? 'built' : 'open'); o[e] = (o[e] ?? 0) + 1; } return o; })(),
+      endsByS: (() => { const o = {}; for (const t of s.tiles) if (t.end) { const b = Math.floor((t.asked - firstAsk) / 5000) * 5; o[t.end + '@' + b] = (o[t.end + '@' + b] ?? 0) + 1; } return o; })(),
+      timeline: near.filter((t) => t.shown).sort((a, b) => a.asked - b.asked).map((t) => [+((t.asked - firstAsk) / 1000).toFixed(1), Math.round(t.data - t.asked), Math.round(t.photos - t.data), Math.round(t.buildMs ?? -1), Math.round(t.built - t.photos - (t.buildMs ?? 0)), Math.round(t.shown - t.built)].join('/')).join(' '),
+      kindsP90: (() => { const o = {}; for (const t of near) for (const [k, v] of Object.entries(t.kinds ?? {})) (o[k] ??= []).push(v); for (const k in o) { const a = o[k].sort((x, y) => x - y); o[k] = { n: a.length, med: a[Math.floor(a.length / 2)], p90: a[Math.floor(a.length * 0.9)] }; } return o; })(),
+      loads: window.__tlLoads?.stats?.() ?? null,
+      lastNoGroundS: +((Math.max(...s.tiles.filter((t) => t.end === 'noGround').map((t) => t.asked)) - firstAsk) / 1000).toFixed(1),
+      liteBuilt: s.tiles.filter((t) => t.lite && t.shown).length,
+      busyEnd: Object.fromEntries(Object.entries(s.busy).map(([k, f]) => [k, f()])),
+      longTasks: { n: longs.length, sumMs: Math.round(longs.reduce((a, [, d]) => a + d, 0)), max: Math.round(Math.max(0, ...longs.map(([, d]) => d))) },
+    };
+  }, cap);
+  console.log(JSON.stringify({ at, ready, ...r }));
+} finally { await b.close(); }

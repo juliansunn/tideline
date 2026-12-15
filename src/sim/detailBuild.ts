@@ -50,7 +50,8 @@ export type Img = { data: Uint8ClampedArray; w: number; h: number };
 /** Decode a JPEG/PNG to pixels (worker or main thread). */
 export async function decodeImage(buf: ArrayBuffer): Promise<Img | null> {
   try {
-    const bmp = await createImageBitmap(new Blob([buf]));
+    // No colour-space or alpha conversion: the bytes as encoded (sRGB photos, opaque).
+    const bmp = await createImageBitmap(new Blob([buf]), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
     const c = new OffscreenCanvas(bmp.width, bmp.height);
     const ctx = c.getContext('2d', { willReadFrequently: true })!;
     ctx.drawImage(bmp, 0, 0);
@@ -202,7 +203,7 @@ export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32A
  *  lampArm: per lamp, the unit direction (x, z) from the road out to its pole. */
 /** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
 /** roads: drivable roads for the traffic layer (roadsOf), packed. */
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null };
+export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
@@ -604,8 +605,14 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
   const out: BuildOutput = { buildings: null, trees: [], lamps: null, lampArm: null, roofAtlas: null, roads: null };
+  // Where the time goes (ms per stage: town-load bench).
+  const stages: Record<string, number> = {};
+  let lapAt = performance.now();
+  const lap = (name: string) => { const t = performance.now(); stages[name] = (stages[name] ?? 0) + t - lapAt; lapAt = t; };
+  out.stages = stages;
   const vt = inp.osm ? new VectorTile(new PbfReader(new Uint8Array(inp.osm))) : null;
   const ov = inp.overture ? new VectorTile(new PbfReader(new Uint8Array(inp.overture))) : null;
+  lap('parse');
   const lon0 = lonOf(x), lat0 = latOf(y), lon1 = lonOf(x + 1), lat1 = latOf(y + 1);
   // Tile units → metres from the north-west corner, and the ground there.
   const mx = (px: number, ext: number) => (px / ext) * (lon1 - lon0) * sx;
@@ -631,6 +638,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const open = new OpenMask();
   const tileW = (lon1 - lon0) * sx;
   maskVector(open, vt, tileW);
+  lap('mask');
   const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
   let nb = 0;
   /** known: the height was mapped (not a default); flat: mapped as a flat roof */
@@ -746,9 +754,11 @@ export function buildTile(inp: BuildInput): BuildOutput {
   };
   // OpenMapTiles' render_height is 5 when nothing is mapped.
   addLayer(vt?.layers.building, (p) => (p.hide_3d ? null : { top: Number(p.render_height ?? 6), minH: Number(p.render_min_height ?? 0), colour: p.colour, known: p.render_height != null && Number(p.render_height) !== 5 }));
+  lap('osmBuildings');
   addLayer(ov?.layers.building, (p) => (isExtraBuilding(p)
     ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0, colour: p.facade_color, roofColour: p.roof_color, known: Number(p.height) > 0 || Number(p.num_floors) > 0, flat: p.roof_shape === 'flat' }
     : null));
+  lap('overture');
   onDeck = false;
   addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz }, laid);
   addBigBridges(laid, { lon0, lat0, sx, sy, w: mx(1, 1), h: mz(1, 1) }, (px, pz, h, c, size) => {
@@ -762,10 +772,13 @@ export function buildTile(inp: BuildInput): BuildOutput {
     for (const p of piers) for (const q of p.ring) { u0 = Math.min(u0, q.x / pierExt); u1 = Math.max(u1, q.x / pierExt); v0 = Math.min(v0, q.y / pierExt); v1 = Math.max(v1, q.y / pierExt); }
     atlas.add(Math.max(0, u0), Math.max(0, v0), Math.min(1, u1), Math.min(1, v1), pv0, pos.length / 3, aImg);
   }
+  lap('bridgesPiers');
   const lamps = inp.lite ? null : lampsOf(vt, mx, mz, ground);
+  lap('lamps');
   out.lamps = lamps?.lamps ?? null;
   out.lampArm = lamps?.arm ?? null;
   out.roads = inp.lite ? null : roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6));
+  lap('roads');
   if (pos.length) {
     // Absolute-height pieces (bridges, decks, cables) are anchored per vertex, and
     // BUILDING_VS culls by the anchor: one triangle's corners must go together, or a
@@ -790,6 +803,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
   // --- trees: where the aerial photo shows canopy (treeSpots.ts); without a
   // photo, from canopy cover, else in mapped woods. Never on roofs, roads,
   // rails or sports grounds.
+  lap('meshAtlas');
   const spots: number[] = [];
   /** per spot: crown colour (linear), conifer odds, height factor */
   const tints: Array<[number, number, number] | null> = [], conifer: number[] = [], tall: number[] = [];
@@ -856,6 +870,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
       }
     }
   }
+  lap('treeSpots');
   const count = spots.length / 3;
   if (count) {
     const kinds = Array.from({ length: count }, (_, k) => (hash(k * 2.3 + x) < conifer[k] ? 0 : 1));
@@ -886,5 +901,6 @@ export function buildTile(inp: BuildInput): BuildOutput {
       out.trees.push({ aInst, aShape, aTint, aRank });
     }
   }
+  lap('treeOut');
   return out;
 }

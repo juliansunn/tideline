@@ -309,3 +309,25 @@ Governor (perf-governor.mjs, auto; level/fps every 3 s):
 
 Not done in Phase A (Phase B): reflection size in CSS px and a cheaper
 reflection pass, React panel split, worker pool for town builds.
+
+## B11+ Phase B #9: town load (2026-12-14)
+
+`node scripts/town-load.mjs <lat,lon> 60` (cold page, waits until the detail layer has no work left; with `stats.tiles` it also breaks each tile's time down). ABBA against main on :3002, machine load avg 45–57, so absolutes are pessimistic.
+
+| settle (s) | main | branch | main | branch |
+|---|---|---|---|---|
+| SF downtown | 42.9 | 19.7 | 32.4 | 23.8 |
+| Santa Cruz | 26.3 | 17.0 | 25.7 | 18.8 |
+
+(The branch also loads the far-ring lite tiles, which main doesn't have.)
+
+What it was, SF, one worker: 49 tiles × ~1 s each built in turn (~60 s of worker time), and each tile held one of 5 build slots through its downloads and a 0.9 s wait for its photo, so most tiles hadn't started downloading. Worker time by stage: photo decode 30 s, tree mask 14 s, buildings 8.5 s, mesh + roof atlas 5 s.
+
+Changes:
+- Tree mask (treeSpots.ts OpenMask): scanline fill for polygons and per-row capsule spans for roads, the same cells exactly; 18× faster (14 s → 0.5 s of worker time at SF).
+- Build workers: a pool of up to 3 (hardwareConcurrency/3; 2 on low-memory devices), least-loaded first.
+- Downloads start for every wanted tile at once (prefetch, ordered by the load queue); only building is limited. Photos are then usually in by build time: rebuilds for late photos 5–22 → ~1.
+- No-ground check before a tile takes a slot.
+- Photo decode without colour/alpha conversion. (WebCodecs ImageDecoder tried: same pixels, no faster; not kept.)
+
+Still short of the <5 s target: worker time is now buildings (~0.3 s/tile), mesh/atlas and decode, under load.

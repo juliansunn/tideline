@@ -40,26 +40,63 @@ export class OpenMask {
     const i = Math.floor(u * OPEN_N), j = Math.floor(v * OPEN_N);
     return i < 0 || j < 0 || i >= OPEN_N || j >= OPEN_N ? false : this.m[j * OPEN_N + i] === 1;
   }
-  /** A polygon (tile fractions). */
-  ring(r: Pt[]) {
-    let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
-    for (const p of r) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
+  /** Cells i0..i1 of row j (clamped). */
+  private span(j: number, i0: number, i1: number) {
     const N = OPEN_N;
-    for (let j = Math.max(0, Math.floor(y0 * N)); j <= Math.min(N - 1, Math.floor(y1 * N)); j++)
-      for (let i = Math.max(0, Math.floor(x0 * N)); i <= Math.min(N - 1, Math.floor(x1 * N)); i++)
-        if (inside((i + 0.5) / N, (j + 0.5) / N, r)) this.m[j * N + i] = 1;
+    if (j < 0 || j >= N) return;
+    i0 = Math.max(0, i0); i1 = Math.min(N - 1, i1);
+    if (i1 >= i0) this.m.fill(1, j * N + i0, j * N + i1 + 1);
   }
-  /** A line (tile fractions) with a half width (tile fractions). */
+  /** A polygon (tile fractions): the cells whose centre is inside (even-odd), a row at a time. */
+  ring(r: Pt[]) {
+    const N = OPEN_N, n = r.length;
+    if (n < 3) return;
+    let y0 = 1, y1 = 0;
+    for (const p of r) { y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
+    const xs: number[] = [];
+    for (let j = Math.max(0, Math.floor(y0 * N)); j <= Math.min(N - 1, Math.floor(y1 * N)); j++) {
+      const py = (j + 0.5) / N;
+      xs.length = 0;
+      for (let i = 0, k = n - 1; i < n; k = i++) {
+        const a = r[i], b = r[k];
+        if (a.y > py !== b.y > py) xs.push(((b.x - a.x) * (py - a.y)) / (b.y - a.y) + a.x);
+      }
+      xs.sort((p, q) => p - q);
+      // Cell centres (i + 0.5) / N strictly left of each crossing count as in between pairs.
+      for (let k = 0; k + 1 < xs.length; k += 2) this.span(j, Math.ceil(xs[k] * N - 0.5), Math.ceil(xs[k + 1] * N - 0.5) - 1);
+    }
+  }
+  /** A line (tile fractions) with a half width (tile fractions): each segment's capsule, a row at a time. */
   line(l: Pt[], half: number) {
-    const N = OPEN_N, rc = half * N, r2 = rc * rc;
+    const N = OPEN_N, rc = half * N;
     for (let k = 0; k + 1 < l.length; k++) {
-      const a = l[k], b = l[k + 1];
-      const len = Math.hypot(b.x - a.x, b.y - a.y) * N, steps = Math.max(1, Math.ceil(len * 2));
-      for (let s = 0; s <= steps; s++) {
-        const cx = (a.x + ((b.x - a.x) * s) / steps) * N, cy = (a.y + ((b.y - a.y) * s) / steps) * N;
-        for (let j = Math.max(0, Math.floor(cy - rc)); j <= Math.min(N - 1, Math.floor(cy + rc)); j++)
-          for (let i = Math.max(0, Math.floor(cx - rc)); i <= Math.min(N - 1, Math.floor(cx + rc)); i++)
-            if ((i + 0.5 - cx) ** 2 + (j + 0.5 - cy) ** 2 <= r2) this.m[j * N + i] = 1;
+      const ax = l[k].x * N, ay = l[k].y * N, bx = l[k + 1].x * N, by = l[k + 1].y * N;
+      const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
+      for (let j = Math.max(0, Math.floor(Math.min(ay, by) - rc)); j <= Math.min(N - 1, Math.floor(Math.max(ay, by) + rc)); j++) {
+        const cy = j + 0.5;
+        let lo = Infinity, hi = -Infinity;
+        // The end discs.
+        for (const [px, py] of [[ax, ay], [bx, by]]) {
+          const h = rc * rc - (cy - py) ** 2;
+          if (h >= 0) { const w = Math.sqrt(h); lo = Math.min(lo, px - w); hi = Math.max(hi, px + w); }
+        }
+        // The band between them: |cross| <= rc·|d| and 0 <= dot <= |d|² are each an interval in x.
+        if (L2 > 1e-12) {
+          const L = Math.sqrt(L2);
+          let a0 = -Infinity, a1 = Infinity;
+          // cross = dx·(cy - ay) - dy·(x - ax), in [-rc·L, rc·L]
+          if (Math.abs(dy) > 1e-12) {
+            const c = ax + (dx * (cy - ay)) / dy, w = Math.abs((rc * L) / dy);
+            a0 = c - w; a1 = c + w;
+          } else if (Math.abs(cy - ay) > rc) { a0 = 1; a1 = 0; }
+          // dot = dx·(x - ax) + dy·(cy - ay), in [0, L²]
+          if (Math.abs(dx) > 1e-12) {
+            const t0 = ax - (dy * (cy - ay)) / dx, t1 = ax + (L2 - dy * (cy - ay)) / dx;
+            a0 = Math.max(a0, Math.min(t0, t1)); a1 = Math.min(a1, Math.max(t0, t1));
+          } else { const d = dy * (cy - ay); if (d < 0 || d > L2) { a0 = 1; a1 = 0; } }
+          if (a1 >= a0) { lo = Math.min(lo, a0); hi = Math.max(hi, a1); }
+        }
+        if (hi >= lo) this.span(j, Math.ceil(lo - 0.5), Math.floor(hi - 0.5));
       }
     }
   }
