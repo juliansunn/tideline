@@ -7,7 +7,7 @@
 
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
-import { ShapeUtils, Vector2 } from 'three';
+import { DataUtils, ShapeUtils, Vector2 } from 'three';
 import { CANOPY_PX, canopySpots } from './canopy';
 import { offsetLine, roadStyle } from './roads';
 import { minRect, type Rect } from './geom';
@@ -218,8 +218,30 @@ export type BuildInput = {
   atlasJpg?: ArrayBuffer | null;
   atlasImg?: Img | null;
 };
-/** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none) */
-export type Buildings = { position: Float32Array; normal: Float32Array; color: Float32Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Float32Array };
+/** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none).
+ *  Packed small for the upload (a town is millions of vertices): normal as
+ *  normalized bytes, color as half floats, roofUv as normalized shorts. */
+export type Buildings = { position: Float32Array; normal: Int8Array; color: Uint16Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Int16Array; /** of everything but color and roofUv: equal → a photo rebuild changes only those two */ shape: number };
+/** FNV-1a over some arrays' bytes (4 at a time). */
+function hashArrays(arrs: ArrayBufferView[]) {
+  let h = 0x811c9dc5;
+  for (const a of arrs) {
+    const n4 = a.byteLength >> 2, w = new Uint32Array(a.buffer, a.byteOffset, n4), bytes = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    for (let i = 0; i < n4; i++) h = Math.imul(h ^ w[i], 0x01000193);
+    for (let i = n4 * 4; i < a.byteLength; i++) h = Math.imul(h ^ bytes[i], 0x01000193);
+    h = Math.imul(h ^ a.byteLength, 0x01000193);
+  }
+  return h >>> 0;
+}
+const packSnorm8 = (a: Float32Array) => { const o = new Int8Array(a.length); for (let i = 0; i < a.length; i++) o[i] = Math.round(Math.max(-1, Math.min(1, a[i])) * 127); return o; };
+const packSnorm16 = (a: Float32Array) => { const o = new Int16Array(a.length); for (let i = 0; i < a.length; i++) o[i] = Math.round(Math.max(-1, Math.min(1, a[i])) * 32767); return o; };
+const packHalf = (a: ArrayLike<number>) => {
+  const o = new Uint16Array(a.length);
+  // Colours repeat run after run (a building's walls, its roof): convert once per run.
+  let last = NaN, h = 0;
+  for (let i = 0; i < a.length; i++) { const v = a[i]; if (v !== last) { last = v; h = DataUtils.toHalfFloat(v); } o[i] = h; }
+  return o;
+};
 export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32Array; aRank: Float32Array };
 /** Streetlights: x, ground, z, code per lamp (code: pool radius in m, negative for sodium orange);
  *  lampArm: per lamp, the unit direction (x, z) from the road out to its pole. */
@@ -229,7 +251,7 @@ export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
-  ...(o.buildings ? Object.values(o.buildings) : []),
+  ...(o.buildings ? Object.values(o.buildings).filter((v): v is Exclude<typeof v, number> => ArrayBuffer.isView(v)) : []),
   ...o.trees.flatMap((t) => (t ? Object.values(t) : [])),
   ...(o.lamps ? [o.lamps] : []),
   ...(o.lampArm ? [o.lampArm] : []),
@@ -822,10 +844,12 @@ export function buildTile(inp: BuildInput): BuildOutput {
       };
       out.roofAtlas = atlas.build(aImg, position, roofUv, fracOf, aImg.w >= 2048 ? 2048 : 1024);
     }
-    out.buildings = {
-      position, normal: flatNormals(position, gnd, siz, inp.exag), color: new Float32Array(col), facade: new Float32Array(fac),
-      aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv,
+    const bl = {
+      position, normal: packSnorm8(flatNormals(position, gnd, siz, inp.exag)), color: packHalf(col), facade: new Float32Array(fac),
+      aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv: packSnorm16(roofUv), shape: 0,
     };
+    bl.shape = hashArrays([bl.position, bl.normal, bl.facade, bl.aGround, bl.aAnchor, bl.aSize]);
+    out.buildings = bl;
   }
 
   // --- trees: where the aerial photo shows canopy (treeSpots.ts); without a

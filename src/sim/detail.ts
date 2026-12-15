@@ -68,6 +68,12 @@ function buildOffThread(input: BuildInput): Promise<BuildOutput> {
           if (w) w.slot.busy--;
           if (e.data.out) w?.ok(e.data.out); else w?.fail(new Error(e.data.error));
         };
+        // A worker that dies (or fails to load) fails its builds, which retry, instead of leaving them waiting for good.
+        const dead = (e: Event) => {
+          for (const [id, w] of waiting) if (w.slot === slot) { waiting.delete(id); slot.busy--; w.fail(new Error('detail worker: ' + ((e as ErrorEvent).message || e.type))); }
+        };
+        slot.w.onerror = dead;
+        slot.w.onmessageerror = dead;
         return slot;
       });
     } catch { pool = null; }
@@ -105,6 +111,8 @@ const imageOrNull = (url: string, ms: number) =>
   });
 /** How long a tile waits for its aerial photos before building without them (they're added when they land). */
 const PHOTO_WAIT_MS = 900;
+/** ...or this long, when it won't come that soon (one in the browser's cache still makes it). */
+const PHOTO_GRACE_MS = 40;
 /** First retry of a failed download (doubling each time, to RETRY_MAX_MS). */
 const RETRY_MS = 8000;
 const RETRY_MAX_MS = 300_000;
@@ -528,6 +536,8 @@ const NO_MAP = { uGround: { value: null }, uGOn: { value: 0 }, uGSize: { value: 
 
 type Tile = {
   group: THREE.Group;
+  /** the buildings' mesh, and a hash of its shape (detailBuild Buildings.shape) */
+  bldg?: { mesh: THREE.Mesh; shape: number };
   /** drivable roads (detailBuild.ts roadsOf), for the traffic layer */
   roads?: Float32Array | null;
   /** metres per degree when built (the local frame can be re-centred) */
@@ -564,6 +574,9 @@ export class Detail {
   private byKind: Record<Kind, Map<string, Promise<unknown>>> = { osm: this.bufs, overture: this.extra, canopy: this.canopy, photo: this.photos, naip: this.photosHi };
   /** `kind:x/y` downloads that came in (data or a definite "none") */
   private ok = new Set<string>();
+  /** when each download started (ms), and how long each kind has been taking lately */
+  private started = new Map<string, number>();
+  private latency: Partial<Record<Kind, number>> = {};
   /** failures in a row per `kind:x/y`, for the retry backoff */
   private fails = new Map<string, number>();
   /** a tile whose build failed waits until then (ms) before trying again */
@@ -583,6 +596,7 @@ export class Detail {
   private wantRing = new Map<string, number>();
   constructor(private scene: Scene, private url: Promise<string>) {
     stats.busy.detail = () => (this.enabled ? this.pending.size + this.missing + this.arrivals.length : 0);
+    stats.detailParts = () => ({ pending: this.pending.size, missing: this.missing, arrivals: this.arrivals.length, pendingKeys: [...this.pending].join('|') });
   }
 
   /** Download priority of a tile's data (loadQueue.ts); null once not wanted. */
@@ -621,7 +635,14 @@ export class Detail {
       const q = get();
       p = q;
       m.set(k, q);
-      q.then(() => { this.ok.add(id); this.fails.delete(id); }, (e) => {
+      const t0 = performance.now();
+      this.started.set(id, t0);
+      const took = () => { const dt = performance.now() - t0, l = this.latency[kind]; this.latency[kind] = l === undefined ? dt : l * 0.7 + dt * 0.3; };
+      q.then(() => {
+        this.ok.add(id); this.fails.delete(id);
+        took();
+      }, (e) => {
+        if (!(e instanceof Cancelled)) took();
         const forget = () => { if (m.get(k) === q) m.delete(k); };
         if (e instanceof Cancelled) { forget(); return; } // dropped from the queue: fetch again when wanted
         const n = (this.fails.get(id) ?? 0) + 1;
@@ -749,14 +770,30 @@ export class Detail {
     const orMissing = <T>(kind: Kind, p: Promise<T> | null) => (p ? p.catch(() => { missing.push(kind); return null; }) : null);
     const t0 = performance.now();
     const timed = <T,>(name: string, p: Promise<T> | null) => p && p.finally(() => { if (log) (log.kinds ??= {})[name] = Math.round(performance.now() - t0); });
-    const [buf, extraBuf, cover] = await Promise.all([
+    // Tree cover is extra like the photos (its server can be slow or down for
+    // minutes, and every tile waiting on it held every build slot): started now,
+    // waited for after the map data only as long as it's likely to come.
+    const coverP = withTrees ? timed('canopy', orMissing('canopy', this.request('canopy', x, y) as Promise<Uint8Array | null>)) : null;
+    const [buf, extraBuf] = await Promise.all([
       timed('osm', this.fetchTile(x, y)), // without the map's own tile there's nothing to build: a failure retries the tile
       lite ? null : timed('overture', orMissing('overture', this.request('overture', x, y) as Promise<ArrayBuffer | null>)),
-      withTrees ? timed('canopy', orMissing('canopy', this.request('canopy', x, y) as Promise<Uint8Array | null>)) : null,
     ]);
     stillWanted();
     if (log) log.data = performance.now();
-    const [photo, sharp] = await Promise.all([within(photoP, PHOTO_WAIT_MS), within(sharpP, PHOTO_WAIT_MS)]);
+    timed('photo', photoP)?.catch(() => {}); timed('naip', sharpP)?.catch(() => {});
+    // Wait for a photo only when it should land within PHOTO_WAIT_MS (going by how
+    // long they've been taking): a wait that won't be rewarded holds a build slot,
+    // and a cold town's photos take seconds. Otherwise build now, rebuild when it lands.
+    const grace = (kind: Kind) => {
+      if (this.ok.has(`${kind}:${x}/${y}`)) return PHOTO_WAIT_MS; // already in
+      const est = this.latency[kind], since = this.started.get(`${kind}:${x}/${y}`);
+      if (est === undefined || since === undefined) return PHOTO_WAIT_MS;
+      const left = est - (performance.now() - since);
+      return left > 0 && left <= PHOTO_WAIT_MS ? PHOTO_WAIT_MS : PHOTO_GRACE_MS;
+    };
+    const [photo, sharp, coverIn] = await Promise.all([within(photoP, grace('photo')), within(sharpP, grace('naip')), within(coverP, grace('canopy'))]);
+    const cover = coverIn ?? null;
+    if (coverIn === undefined && !missing.includes('canopy')) missing.push('canopy');
     stillWanted();
     if (log) log.photos = performance.now();
     if (!lite && (photo === undefined || (photo === null && !this.ok.has(`photo:${x}/${y}`)))) missing.push('photo');
@@ -792,13 +829,13 @@ export class Detail {
       const g = new THREE.BufferGeometry();
       const b = out.buildings;
       g.setAttribute('position', new THREE.BufferAttribute(b.position, 3));
-      g.setAttribute('normal', new THREE.BufferAttribute(b.normal, 3));
-      g.setAttribute('color', new THREE.BufferAttribute(b.color, 3));
+      g.setAttribute('normal', new THREE.BufferAttribute(b.normal, 3, true));
+      g.setAttribute('color', new THREE.Float16BufferAttribute(b.color, 3));
       g.setAttribute('facade', new THREE.BufferAttribute(b.facade, 2));
       g.setAttribute('aGround', new THREE.BufferAttribute(b.aGround, 1));
       g.setAttribute('aAnchor', new THREE.BufferAttribute(b.aAnchor, 2));
       g.setAttribute('aSize', new THREE.BufferAttribute(b.aSize, 1));
-      g.setAttribute('aRoofUv', new THREE.BufferAttribute(b.roofUv, 2));
+      g.setAttribute('aRoofUv', new THREE.BufferAttribute(b.roofUv, 2, true));
       gpuOnly(g, tileSphere);
       const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide, this.buildR);
       const a = out.roofAtlas;
@@ -819,6 +856,7 @@ export class Detail {
       mesh.frustumCulled = false;
       mesh.userData.caster = 'tile'; // sun shadows (shadows.ts); bounds about the ground
       group.add(mesh);
+      tile.bldg = { mesh, shape: b.shape };
     }
     if (out.lamps && out.lampArm) {
       const shape = poleShape();
@@ -1085,7 +1123,39 @@ export class Detail {
     for (let i = 1; i < this.arrivals.length; i++)
       if ((this.wantRing.get(this.arrivals[i].k) ?? 99) < (this.wantRing.get(this.arrivals[best].k) ?? 99)) best = i;
     const { k, t, replace } = this.arrivals.splice(best, 1)[0];
-    if (t.log) t.log.shown = performance.now();
+    // A rebuild that changed only the roofs' colours and texture (the photo came
+    // in): keep the buildings already on the GPU and send just those two.
+    const prev = this.tiles.get(k);
+    if (replace && prev?.bldg && t.bldg && prev.bldg.shape === t.bldg.shape) {
+      const og = prev.bldg.mesh.geometry, ng = t.bldg.mesh.geometry;
+      if (og.getAttribute('position').count === ng.getAttribute('position').count) {
+        for (const name of ['color', 'aRoofUv']) {
+          const oa = og.getAttribute(name) as THREE.BufferAttribute, na = ng.getAttribute(name) as THREE.BufferAttribute;
+          (oa as { array: unknown }).array = na.array;
+          oa.needsUpdate = true;
+        }
+        t.bldg.mesh.geometry = og;
+        prev.bldg.mesh.geometry = ng; // never uploaded: freed with the old tile
+        if (t.log) t.log.patched = true;
+      }
+    }
+    if (t.log) {
+      t.log.shown = performance.now();
+      // What this tile uploads on its first frame (by mesh name / kind).
+      const by: Record<string, number> = {};
+      const seen = new Set<unknown>();
+      t.group.traverse((o) => {
+        const g = (o as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
+        if (!g || seen.has(g)) return;
+        seen.add(g);
+        by['verts:' + Object.keys(g.attributes)[0]] = (by['verts:' + Object.keys(g.attributes)[0]] ?? 0) + (g.attributes.position?.count ?? 0) * 1024;
+        let n = g.index?.array ? g.index.array.byteLength : 0;
+        for (const a of Object.values(g.attributes)) n += ((a as THREE.BufferAttribute).array as ArrayLike<number> | null)?.length ? (a as THREE.BufferAttribute).array.byteLength : 0; // (null: on the GPU already)
+        const key = o.name || (g instanceof THREE.InstancedBufferGeometry ? 'inst:' : 'mesh:') + Object.keys(g.attributes).slice(0, 4).join(',') + (g.index ? '+idx' : '');
+        by[key] = (by[key] ?? 0) + n;
+      });
+      t.log.bytes = by;
+    }
     {
       const old = this.tiles.get(k);
       if (old) {

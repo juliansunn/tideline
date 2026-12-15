@@ -9,7 +9,9 @@ export const stats = {
   /** Counts every note: a change says something landed since it was last read. */
   seq: 0,
   /** Detail tiles' timeline (ms, performance.now()): asked, data in, photos in, built, on screen. */
-  tiles: [] as Array<{ k: string; lite: boolean; replace: boolean; asked: number; data?: number; photos?: number; built?: number; shown?: number; buildMs?: number; stages?: Record<string, number>; end?: string; kinds?: Record<string, number> }>,
+  tiles: [] as Array<{ k: string; lite: boolean; replace: boolean; asked: number; data?: number; photos?: number; built?: number; shown?: number; buildMs?: number; stages?: Record<string, number>; end?: string; kinds?: Record<string, number>; /** first-frame upload by mesh kind (bytes) */ bytes?: Record<string, number>; /** a photo rebuild that sent only roof colours */ patched?: boolean }>,
+  /** The detail layer's outstanding work, by part (debug: scripts/town-load.mjs). */
+  detailParts: null as null | (() => Record<string, number | string>),
   /** Work still outstanding per subsystem (0 = settled). */
   busy: {} as Record<string, () => number>,
   note(kind: string, size?: number) {

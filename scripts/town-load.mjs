@@ -25,13 +25,16 @@ try {
     const s = window.__tlStats, start = performance.now();
     // Settled: the detail layer had work and has none left (stats.tiles may be absent on older builds).
     let settledAt = null, seen = false;
+    const trace = [];
     while (performance.now() - start < cap * 1000) {
       await new Promise((r) => setTimeout(r, 250));
       const busy = s.busy.detail?.() ?? 0;
+      trace.push(s.detailParts?.() ?? busy);
       if (busy > 0) seen = true;
       if (seen && busy === 0 && performance.now() - start > 3000) { settledAt = (performance.now() - start) / 1000; break; }
     }
     if (!s.tiles) return { settleS: settledAt };
+    const busyTrace = trace.map((t) => (typeof t === 'object' ? Object.values(t).join('.') : t)).join(' ');
     const T = s.tiles.filter((t) => !t.replace);
     const med = (a) => { a = a.filter((v) => v != null && !isNaN(v)).sort((x, y) => x - y); return a.length ? Math.round(a[Math.floor(a.length / 2)]) : null; };
     const p90 = (a) => { a = a.filter((v) => v != null && !isNaN(v)).sort((x, y) => x - y); return a.length ? Math.round(a[Math.floor(a.length * 0.9)]) : null; };
@@ -40,7 +43,7 @@ try {
     const lastShown = Math.max(...near.filter((t) => t.shown).map((t) => t.shown));
     const longs = window.__long.filter(([st]) => st >= firstAsk);
     return {
-      settleS: settledAt, nearTiles: near.length, shown: near.filter((t) => t.shown).length, rebuilds: s.tiles.filter((t) => t.replace).length,
+      settleS: settledAt, busyTrace: busyTrace.slice(-400), stuck: s.tiles.filter((t) => !t.end && !t.shown).map((t) => ({ k: t.k, at: +((t.asked - firstAsk) / 1000).toFixed(1), data: t.data ? +((t.data - t.asked) / 1000).toFixed(1) : null, photos: !!t.photos, built: !!t.built, kinds: t.kinds })).slice(0, 12), nearTiles: near.length, shown: near.filter((t) => t.shown).length, rebuilds: s.tiles.filter((t) => t.replace).length,
       firstAskToLastShownS: +((lastShown - firstAsk) / 1000).toFixed(1),
       dataMs: { med: med(near.map((t) => t.data - t.asked)), p90: p90(near.map((t) => t.data - t.asked)) },
       photoWaitMs: { med: med(near.map((t) => t.photos - t.data)) },
@@ -57,7 +60,11 @@ try {
       kindsP90: (() => { const o = {}; for (const t of near) for (const [k, v] of Object.entries(t.kinds ?? {})) (o[k] ??= []).push(v); for (const k in o) { const a = o[k].sort((x, y) => x - y); o[k] = { n: a.length, med: a[Math.floor(a.length / 2)], p90: a[Math.floor(a.length * 0.9)] }; } return o; })(),
       loads: window.__tlLoads?.stats?.() ?? null,
       lastNoGroundS: +((Math.max(...s.tiles.filter((t) => t.end === 'noGround').map((t) => t.asked)) - firstAsk) / 1000).toFixed(1),
+      uploadKB: (() => { const o = {}; let max = 0; for (const t of s.tiles) if (t.bytes) { let sum = 0; for (const [k, v] of Object.entries(t.bytes)) { o[k] = (o[k] ?? 0) + v / 1024; sum += v; } max = Math.max(max, sum / 1024); } for (const k in o) o[k] = Math.round(o[k]); return { ...o, maxTile: Math.round(max) }; })(),
+      patched: s.tiles.filter((t) => t.patched).length,
       liteBuilt: s.tiles.filter((t) => t.lite && t.shown).length,
+      // When the last of each kind went on screen (s after the first ask): far (lite) tiles, rebuilds (photos in), near tiles.
+      lastShownS: (() => { const L = (f) => { const a = s.tiles.filter((t) => f(t) && t.shown).map((t) => t.shown); return a.length ? +((Math.max(...a) - firstAsk) / 1000).toFixed(1) : null; }; return { near: L((t) => !t.lite && !t.replace), rebuild: L((t) => t.replace && !t.lite), lite: L((t) => t.lite) }; })(),
       busyEnd: Object.fromEntries(Object.entries(s.busy).map(([k, f]) => [k, f()])),
       longTasks: { n: longs.length, sumMs: Math.round(longs.reduce((a, [, d]) => a + d, 0)), max: Math.round(Math.max(0, ...longs.map(([, d]) => d))) },
     };
