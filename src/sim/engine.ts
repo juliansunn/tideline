@@ -3,7 +3,7 @@
 // snapshot this emits and calls its setters.
 
 import { TideChart } from './chart';
-import { erodeLand, MAP_OCEAN, findOceanSeeds, flood, guardBelow, INTERTIDAL, markIntertidal, SHORE_BUFFER_M, reachMask, MAX_SWASH_M, WATER, type FloodGuard, type FloodScratch } from './flood';
+import { changedRows, erodeLand, MAP_OCEAN, findOceanSeeds, flood, guardBelow, INTERTIDAL, markIntertidal, SHORE_BUFFER_M, reachMask, MAX_SWASH_M, WATER, type FloodGuard, type FloodScratch } from './flood';
 import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
 import { surfFocus, type Focus } from './focus';
@@ -726,13 +726,37 @@ export class Engine {
     return this.openSea ? this.expo[i] ?? 1 : 0;
   }
 
+  /** The land map as landCore was last derived from (heights change far more often than it does). */
+  private landSeen: Uint8Array | null = null;
+  private landCounts = { land: 0, ocean: 0 };
   private refreshLand() {
     const { width, height } = this.info.terrain;
-    this.landVer++;
     const map = this.land;
-    let land = 0, ocean = 0;
-    if (map) for (let i = 0; i < map.length; i++) { if (map[i] === 1) land++; else if (map[i] === MAP_OCEAN) ocean++; }
-    this.landCore = map && land ? erodeLand(map, width, height, Math.ceil(SHORE_BUFFER_M / this.cellM)) : null;
+    const r = Math.ceil(SHORE_BUFFER_M / this.cellM);
+    // The rows that changed since last time (all on the first).
+    let y0 = 0, y1 = height;
+    const seen = this.landSeen;
+    if (map && seen && seen.length === map.length) {
+      const band = changedRows(seen, map, width, height);
+      if (!band) { if (this.scene) this.refreshExposure(); return; } // land as it was: nothing to redo
+      [y0, y1] = band;
+    }
+    this.landVer++;
+    // Counts: take the changed rows' old counts off, the new ones on.
+    const c = y0 === 0 && y1 === height ? { land: 0, ocean: 0 } : this.landCounts;
+    if (map) {
+      if (c !== this.landCounts) for (let i = 0; i < map.length; i++) { if (map[i] === 1) c.land++; else if (map[i] === MAP_OCEAN) c.ocean++; }
+      else for (let i = y0 * width; i < y1 * width; i++) {
+        const o = seen![i], v = map[i];
+        if (o === 1) c.land--; else if (o === MAP_OCEAN) c.ocean--;
+        if (v === 1) c.land++; else if (v === MAP_OCEAN) c.ocean++;
+      }
+    }
+    this.landCounts = c;
+    if (map) (this.landSeen ??= new Uint8Array(map.length)).set(map);
+    const { land, ocean } = c;
+    const partial = !!this.landCore && !(y0 === 0 && y1 === height);
+    this.landCore = map && land ? erodeLand(map, width, height, r, partial ? this.landCore! : undefined, partial ? Math.max(0, y0 - r) : 0, partial ? Math.min(height, y1 + r) : height) : null;
     // Mapped, and less than 0.2% of it the sea: inland. (A sliver of bay at the edge isn't open sea either.)
     const open = !map || land === 0 || ocean > map.length * 0.002;
     if (open !== this.openSea) {
@@ -1024,7 +1048,10 @@ export class Engine {
     const elev = this.elev.slice();
     const g = this.guard;
     this.terrainVer++;
-    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, map: this.land?.slice() ?? null, land: g?.land.slice() ?? null, core: g?.core.slice() ?? null, guardBelow: g?.below ?? 0, width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, [elev.buffer]);
+    // Fresh copies, so moved rather than copied again.
+    const map = this.land?.slice() ?? null, land = g?.land.slice() ?? null, core = g?.core.slice() ?? null;
+    const moved = [elev, map, land, core].filter((a) => a !== null).map((a) => a.buffer);
+    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, map, land, core, guardBelow: g?.below ?? 0, width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, moved);
     this.workerHasTerrain = true;
   }
 
