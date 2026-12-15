@@ -88,14 +88,22 @@ export class World {
     if (what.elev) this.levelWindowLakes();
     this.onChange(what);
   }
-  private lakeMask: Uint8Array | null = null;
+  /** Window slots (col + 3 × row) whose heights or land were redrawn since the lakes were last levelled. */
+  private lakeDirty = new Uint8Array(9).fill(1);
   private levelWindowLakes() {
-    const m = (this.lakeMask ??= new Uint8Array(this.land.length));
-    let any = false;
-    for (let i = 0; i < m.length; i++) { const v = this.land[i] === MAP_INLAND ? 255 : 0; m[i] = v; any ||= v > 0; }
+    // Levelling is idempotent, so lakes only need it again when a redrawn
+    // slot has inland water (a lake reaching into one is levelled whole).
+    let wet = false;
+    const { tw, th, W } = this;
+    for (let s = 0; s < 9 && !wet; s++) {
+      if (!this.lakeDirty[s]) continue;
+      const col = s % 3, row = (s / 3) | 0;
+      for (let y = 0; y < th && !wet; y++) { const o = (row * th + y) * W + col * tw; wet = this.land.subarray(o, o + tw).includes(MAP_INLAND); }
+    }
+    this.lakeDirty.fill(0);
     // Only lakes well above the sea: sloughs and river mouths are the coast
-    // simulation's, beds and all.
-    if (any) levelLakes(this.elev, m, this.W, this.H, 64, 5);
+    // simulation's, beds and all. (The land map's inland water is the lake mask.)
+    if (wet) levelLakes(this.elev, this.land, this.W, this.H, 64, 5, MAP_INLAND);
   }
 
   constructor(readonly opts: WorldOpts) {
@@ -150,6 +158,7 @@ export class World {
     if (!Number.isFinite(d) || Math.abs(d) < 0.01) return;
     (this.opts as { navd88: number }).navd88 = navd88;
     for (let i = 0; i < this.elev.length; i++) this.elev[i] += d;
+    this.lakeDirty.fill(1);
     this.changed({ elev: true, image: false });
   }
 
@@ -280,6 +289,7 @@ export class World {
     if (Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1 && !this.src) {
       const [col, row] = this.slot(i, j);
       for (let y = 0; y < this.th; y++) this.land.set(g.subarray(y * this.tw, y * this.tw + this.tw), (row * this.th + y) * this.W + col * this.tw);
+      this.lakeDirty[col + 3 * row] = 1;
       this.changed({ elev: true, image: false });
     }
   }
@@ -372,6 +382,7 @@ export class World {
     if (col < 0 || col > 2 || row < 0 || row > 2) return;
     const k = key(i, j);
     if (elev) {
+      this.lakeDirty[col + 3 * row] = 1;
       const full = this.full.get(k);
       const off = this.opts.navd88;
       const { tw, th, W } = this;

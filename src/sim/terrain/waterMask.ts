@@ -88,15 +88,16 @@ export function isSea(e: number, ocean: number, lake: number, sea: number, rise:
  *  common height among the lake's cells; a bed's heights spread. A region of
  *  lake cells (lake >= 128, 4-connected) where that height holds for at least
  *  a quarter of the cells is set to it; rivers (which fall) and small ponds
- *  are left alone, and so are lakes with their surface at or below `above`. Big grids find the regions on every 4th cell (a ring's
+ *  are left alone, and so are lakes with their surface at or below `above`. With `code`, lake cells are those equal to it (a land map read as is) instead. Big grids find the regions on every 4th cell (a ring's
  *  mosaic is millions of cells, and this runs on the main thread). Edits elev. */
-export function levelLakes(elev: Float32Array, lake: Uint8Array, w: number, h: number, minCells = 64, above = -Infinity) {
+export function levelLakes(elev: Float32Array, lake: Uint8Array, w: number, h: number, minCells = 64, above = -Infinity, code?: number) {
+  const isWet = code === undefined ? (v: number) => v >= 128 : (v: number) => v === code;
   const k = w * h > 1 << 20 ? 4 : 1;
   const cw = Math.ceil(w / k), ch = Math.ceil(h / k), N = cw * ch;
   const wet = new Uint8Array(N), e = new Float32Array(N);
   for (let cy = 0; cy < ch; cy++) for (let cx = 0; cx < cw; cx++) {
     const i = cy * k * w + cx * k;
-    wet[cy * cw + cx] = lake[i] >= 128 ? 1 : 0;
+    wet[cy * cw + cx] = isWet(lake[i]) ? 1 : 0;
     e[cy * cw + cx] = elev[i];
   }
   const label = new Int32Array(N).fill(-1), stack = new Int32Array(N), order = new Int32Array(N);
@@ -151,7 +152,7 @@ export function levelLakes(elev: Float32Array, lake: Uint8Array, w: number, h: n
       const sv = surface[id];
       if (Number.isNaN(sv)) continue;
       const x1 = Math.min(w, cx * k + k);
-      for (let y = cy * k; y < y1; y++) for (let x = cx * k, i = y * w + x; x < x1; x++, i++) if (lake[i] >= 128) elev[i] = sv;
+      for (let y = cy * k; y < y1; y++) for (let x = cx * k, i = y * w + x; x < x1; x++, i++) if (isWet(lake[i])) elev[i] = sv;
     }
   }
 }
