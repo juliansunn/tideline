@@ -913,10 +913,10 @@ export class Scene {
     const s = this.soft;
     if (!s) return;
     s.frame++;
-    const verChanged = s.ver !== this.elevTex.version;
+    const verChanged = s.ver !== this.elevVer;
     const tideMoved = !(Math.abs(this.level - s.level) < 0.1) && s.frame % 10 === 0;
     if (!verChanged && !tideMoved) return;
-    s.ver = this.elevTex.version;
+    s.ver = this.elevVer;
     s.level = this.level;
     const prev = this.renderer.getRenderTarget();
     this.renderer.setRenderTarget(s.rt);
@@ -926,13 +926,43 @@ export class Scene {
 
   /** The elevation array was edited in place (explore mode streaming). */
   elevChanged() {
+    if (this.uniforms.uHasLand.value) this.landTex.needsUpdate = true;
+    // Only the rows that changed go to the GPU (a window tile's heights, a lake
+    // levelled): the whole map is 20+ MB of floats, and each full upload stalled
+    // a frame by 100 ms or more. A copy of what was sent tells which rows moved.
+    const W = this.width, H = this.height, cur = new Uint32Array(this.elev.buffer, this.elev.byteOffset, this.elev.length);
+    const sent = this.elevSent;
+    let y0 = -1, y1 = -1;
+    if (sent && sent.length === cur.length) {
+      for (let y = 0; y < H; y++) {
+        const o = y * W;
+        for (let i = o, e = o + W; i < e; i++) if (cur[i] !== sent[i]) { if (y0 < 0) y0 = y; y1 = y + 1; break; }
+      }
+      if (y0 < 0) return; // nothing moved
+    }
     let mn = Infinity, mxe = -Infinity;
     for (let i = 0; i < this.elev.length; i += 7) { mn = Math.min(mn, this.elev[i]); mxe = Math.max(mxe, this.elev[i]); }
     this.maxElev = mxe;
     this.minElev = mn;
-    this.elevTex.needsUpdate = true;
-    if (this.uniforms.uHasLand.value) this.landTex.needsUpdate = true;
+    this.elevVer++;
+    const p = this.renderer.properties.get(this.elevTex) as { __webglTexture?: WebGLTexture; __version?: number };
+    if (y0 < 0 || !p.__webglTexture || p.__version !== this.elevTex.version) {
+      // Not on the GPU yet (or no copy): all of it, the usual way.
+      this.elevSent = cur.slice();
+      this.elevTex.needsUpdate = true;
+      return;
+    }
+    sent!.set(cur.subarray(y0 * W, y1 * W), y0 * W);
+    const gl = this.renderer.getContext() as WebGL2RenderingContext, st = this.renderer.state;
+    st.bindTexture(gl.TEXTURE_2D, p.__webglTexture);
+    st.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    st.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    st.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y0, W, y1 - y0, gl.RED, gl.FLOAT, this.elev.subarray(y0 * W, y1 * W));
   }
+  /** what elevTex last got (as bits), and a count bumped whenever it changes */
+  private elevSent: Uint32Array | null = null;
+  elevVer = 0;
 
   imageryChanged() {
     this.imageTex.needsUpdate = true;
@@ -1405,7 +1435,7 @@ export class Scene {
       // The LOD surface shifts a little as the eye moves: redraw in steps.
       const c = this.clip;
       const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
-      this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevTex.version}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
+      this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
     }
     this.updateSoftElev();
     this.camStill = this.viewStill();

@@ -10,6 +10,29 @@ try {
   const ctx = await b.newContext({ viewport: { width: 1400, height: 800 } });
   const p = await ctx.newPage();
   const longs = [];
+  if (process.env.TEXTRACE) await p.addInitScript(() => {
+    // Every texture upload: time and size, by the app function behind it (three's frames skipped).
+    window.__tex = {};
+    const P = WebGL2RenderingContext.prototype;
+    for (const name of ['texImage2D', 'texSubImage2D', 'texImage3D', 'texSubImage3D', 'generateMipmap']) {
+      const f = P[name];
+      P[name] = function (...a) {
+        const t = performance.now();
+        const r = f.apply(this, a);
+        const dt = performance.now() - t;
+        const st = new Error().stack.split('\n').slice(2).map((l) => l.trim()).filter((l) => !l.includes('three') && !l.includes('node_modules'));
+        const who = name + ' ' + (st[0] ?? '?').replace(/\(?(http[^)]*\/)?([^/)]+?)(\?[^:)]*)?:(\d+):\d+\)?/, '$2:$4');
+        // texSubImage2D(target, level, x, y, w, h, format, type, data) or (…, x, y, format, type, source)
+        const src = a[a.length - 1];
+        const w = name === 'texSubImage2D' && a.length >= 9 ? a[4] : src?.width ?? a[3], h = name === 'texSubImage2D' && a.length >= 9 ? a[5] : src?.height ?? a[4];
+        const px = (w | 0) * (h | 0);
+        const kind = (src?.constructor?.name ?? typeof src) + ' ' + w + 'x' + h + ' L' + a[1];
+        const e = (window.__tex[who + ' | ' + kind] ??= { n: 0, ms: 0, mpx: 0, maxMs: 0 });
+        e.n++; e.ms += dt; e.mpx += px / 1e6; e.maxMs = Math.max(e.maxMs, dt);
+        return r;
+      };
+    }
+  });
   await p.addInitScript(() => {
     window.__long = [];
     new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__long.push([e.startTime, e.duration]); }).observe({ type: 'longtask', buffered: true });
@@ -64,6 +87,7 @@ try {
       uploadKB: (() => { const o = {}; let max = 0; for (const t of s.tiles) if (t.bytes) { let sum = 0; for (const [k, v] of Object.entries(t.bytes)) { o[k] = (o[k] ?? 0) + v / 1024; sum += v; } max = Math.max(max, sum / 1024); } for (const k in o) o[k] = Math.round(o[k]); return { ...o, maxTile: Math.round(max) }; })(),
       patched: s.tiles.filter((t) => t.patched).length,
       longList: longs.filter(([, d]) => d >= 80),
+      tex: window.__tex ? Object.fromEntries(Object.entries(window.__tex).sort((a, b) => b[1].ms - a[1].ms).slice(0, 15).map(([k, v]) => [k, { n: v.n, ms: Math.round(v.ms), maxMs: Math.round(v.maxMs), mpx: +v.mpx.toFixed(1) }])) : undefined,
       // Each long task (≥80 ms), with the tiles that went on screen in the frame before it (MB to upload).
       longWhy: longs.filter(([, d]) => d >= 80).map(([st, d]) => Math.round(d) + 'ms:' + s.tiles.filter((t) => t.shown && t.shown <= st + d && t.shown >= st - 40).map((t) => { let b = 0; for (const v of Object.values(t.bytes ?? {})) b += v; return (t.lite ? 'L' : t.replace ? (t.patched ? 'P' : 'R') : 'N') + (b / 1048576).toFixed(0); }).join(',')),
       liteBuilt: s.tiles.filter((t) => t.lite && t.shown).length,
