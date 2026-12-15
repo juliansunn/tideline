@@ -926,43 +926,53 @@ export class Scene {
 
   /** The elevation array was edited in place (explore mode streaming). */
   elevChanged() {
-    if (this.uniforms.uHasLand.value) this.landTex.needsUpdate = true;
-    // Only the rows that changed go to the GPU (a window tile's heights, a lake
-    // levelled): the whole map is 20+ MB of floats, and each full upload stalled
-    // a frame by 100 ms or more. A copy of what was sent tells which rows moved.
-    const W = this.width, H = this.height, cur = new Uint32Array(this.elev.buffer, this.elev.byteOffset, this.elev.length);
-    const sent = this.elevSent;
-    let y0 = -1, y1 = -1;
-    if (sent && sent.length === cur.length) {
-      for (let y = 0; y < H; y++) {
-        const o = y * W;
-        for (let i = o, e = o + W; i < e; i++) if (cur[i] !== sent[i]) { if (y0 < 0) y0 = y; y1 = y + 1; break; }
-      }
-      if (y0 < 0) return; // nothing moved
-    }
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (this.uniforms.uHasLand.value) this.sendChanged(this.landTex, gl.RED, gl.UNSIGNED_BYTE);
+    if (!this.sendChanged(this.elevTex, gl.RED, gl.FLOAT)) return; // nothing moved
     let mn = Infinity, mxe = -Infinity;
     for (let i = 0; i < this.elev.length; i += 7) { mn = Math.min(mn, this.elev[i]); mxe = Math.max(mxe, this.elev[i]); }
     this.maxElev = mxe;
     this.minElev = mn;
     this.elevVer++;
-    const p = this.renderer.properties.get(this.elevTex) as { __webglTexture?: WebGLTexture; __version?: number };
-    if (y0 < 0 || !p.__webglTexture || p.__version !== this.elevTex.version) {
+  }
+  /** bumped whenever elevTex changes */
+  elevVer = 0;
+  /** What each in-place-edited texture last sent to the GPU (its bytes). */
+  private sent = new WeakMap<THREE.DataTexture, Uint8Array>();
+  /** A data texture edited in place (heights as tiles land, the land map, the
+   *  flood mask): only the band of rows that changed goes to the GPU. These are
+   *  window-sized (2880 × 1920 on desktop, up to 22 MB) and each full upload
+   *  stalled a frame by 100 ms or more. False when nothing changed. */
+  private sendChanged(tex: THREE.DataTexture, glFormat: number, glType: number) {
+    const img = tex.image as { data: ArrayBufferView; width: number; height: number };
+    const cur = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
+    const H = img.height, rowB = cur.length / H;
+    const prev = this.sent.get(tex);
+    const p = this.renderer.properties.get(tex) as { __webglTexture?: WebGLTexture; __version?: number };
+    if (!prev || prev.length !== cur.length || !p.__webglTexture || p.__version !== tex.version) {
       // Not on the GPU yet (or no copy): all of it, the usual way.
-      this.elevSent = cur.slice();
-      this.elevTex.needsUpdate = true;
-      return;
+      this.sent.set(tex, cur.slice());
+      tex.needsUpdate = true;
+      return true;
     }
-    sent!.set(cur.subarray(y0 * W, y1 * W), y0 * W);
+    const words = rowB % 4 === 0 && cur.byteOffset % 4 === 0;
+    const a = words ? new Uint32Array(cur.buffer, cur.byteOffset, cur.length / 4) : cur, b = words ? new Uint32Array(prev.buffer, 0, prev.length / 4) : prev;
+    const rowN = words ? rowB / 4 : rowB;
+    let y0 = -1, y1 = -1;
+    for (let y = 0; y < H; y++)
+      for (let i = y * rowN, e = i + rowN; i < e; i++) if (a[i] !== b[i]) { if (y0 < 0) y0 = y; y1 = y + 1; break; }
+    if (y0 < 0) return false;
+    prev.set(cur.subarray(y0 * rowB, y1 * rowB), y0 * rowB);
     const gl = this.renderer.getContext() as WebGL2RenderingContext, st = this.renderer.state;
+    const Ctor = img.data.constructor as new (b: ArrayBufferLike, o: number, n: number) => ArrayBufferView;
+    const per = (img.data as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
     st.bindTexture(gl.TEXTURE_2D, p.__webglTexture);
     st.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     st.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     st.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y0, W, y1 - y0, gl.RED, gl.FLOAT, this.elev.subarray(y0 * W, y1 * W));
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y0, img.width, y1 - y0, glFormat, glType, new Ctor(img.data.buffer, img.data.byteOffset + y0 * rowB, ((y1 - y0) * rowB) / per));
+    return true;
   }
-  /** what elevTex last got (as bits), and a count bumped whenever it changes */
-  private elevSent: Uint32Array | null = null;
-  elevVer = 0;
 
   imageryChanged() {
     this.imageTex.needsUpdate = true;
@@ -1177,7 +1187,8 @@ export class Scene {
 
   setMask(mask: Uint8Array) {
     (this.maskTex.image.data as Uint8Array).set(mask);
-    this.maskTex.needsUpdate = true;
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    this.sendChanged(this.maskTex, gl.RG, gl.UNSIGNED_BYTE);
   }
 
   /** World x,z (m) for a lon/lat inside bbox. */
