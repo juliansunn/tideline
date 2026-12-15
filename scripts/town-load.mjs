@@ -18,6 +18,9 @@ try {
   await p.goto(base + '/explore/' + at + '?debug');
   await p.waitForFunction(() => window.__tideline?.scene?.firstViewReady, null, { timeout: 120000 });
   const ready = (Date.now() - t0) / 1000;
+  // PROFILE=1: a main-thread CPU profile from here until settled; top self time printed.
+  const cdp = process.env.PROFILE ? await ctx.newCDPSession(p) : null;
+  if (cdp) { await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', { interval: 500 }); await cdp.send('Profiler.start'); }
   const r = await p.evaluate(async (cap) => {
     const s = window.__tlStats, start = performance.now();
     // Settled: the detail layer had work and has none left (stats.tiles may be absent on older builds).
@@ -60,4 +63,12 @@ try {
     };
   }, cap);
   console.log(JSON.stringify({ at, ready, ...r }));
+  if (cdp) {
+    const { profile } = await cdp.send('Profiler.stop');
+    const byId = new Map(profile.nodes.map((n) => [n.id, n]));
+    const acc = new Map();
+    profile.samples.forEach((id, i) => { const n = byId.get(id), f = n.callFrame; const k = (f.functionName || '(anon)') + ' ' + f.url.split('/').pop().split('?')[0] + ':' + (f.lineNumber + 1); acc.set(k, (acc.get(k) ?? 0) + (profile.timeDeltas[i] ?? 0)); });
+    const top = [...acc.entries()].filter(([k]) => !k.startsWith('(idle)')).sort((a, b) => b[1] - a[1]).slice(0, Number(process.env.TOP ?? 30));
+    for (const [k, v] of top) console.log((v / 1000).toFixed(0).padStart(6) + 'ms ' + k);
+  }
 } finally { await b.close(); }

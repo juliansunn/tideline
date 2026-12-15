@@ -65,6 +65,9 @@ export async function decodeImage(buf: ArrayBuffer): Promise<Img | null> {
 /** A roof's colour (linear) from the photo: the middle half by brightness of
  *  the pixels inside the footprint shrunk towards its centre (keeps off eaves,
  *  shadows and the yard). Ring in tile fractions. Null where the photo has nothing. */
+const ROOF_KEYS = new Float64Array(4096);
+/** sRGB byte → linear */
+const LIN8 = Float32Array.from({ length: 256 }, (_, v) => lin(v / 255));
 export function roofColour(img: Img, ring: Pt[]): [number, number, number] | null {
   let cx = 0, cy = 0;
   const n = ring.length > 1 && ring[0].x === ring[ring.length - 1].x && ring[0].y === ring[ring.length - 1].y ? ring.length - 1 : ring.length;
@@ -75,24 +78,43 @@ export function roofColour(img: Img, ring: Pt[]): [number, number, number] | nul
   for (const p of s) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
   const i0 = Math.max(0, Math.floor(x0)), j0 = Math.max(0, Math.floor(y0)), i1 = Math.min(img.w - 1, Math.floor(x1)), j1 = Math.min(img.h - 1, Math.floor(y1));
   const step = Math.max(1, Math.ceil(Math.sqrt(((i1 - i0 + 1) * (j1 - j0 + 1)) / 600)));
-  const px: number[][] = [];
+  // Samples as brightness × 2²² + pixel index: one numeric sort orders them by
+  // brightness, then in scan order (as a stable sort of the samples would).
+  const keys = ROOF_KEYS;
+  let n0 = 0;
   const take = (i: number, j: number) => {
     const o = (j * img.w + i) * 4, r = img.data[o], g = img.data[o + 1], b = img.data[o + 2];
     if (Math.max(r, g, b) < 10) return; // no photo here
     if (treeLike(r, g, b) > 0.4) return; // a tree over the roof
-    px.push([0.3 * r + 0.59 * g + 0.11 * b, r, g, b]);
+    if (n0 < keys.length) keys[n0++] = (30 * r + 59 * g + 11 * b) * 4194304 + (o >> 2);
   };
-  for (let j = j0; j <= j1; j += step) for (let i = i0; i <= i1; i += step) if (insideRing(i + 0.5, j + 0.5, s)) take(i, j);
-  if (px.length < 3) {
+  // Row by row: the spans inside the shrunk footprint (crossings), sampled every step.
+  const xs: number[] = [];
+  for (let j = j0; j <= j1; j += step) {
+    const py = j + 0.5;
+    xs.length = 0;
+    for (let a = 0, k = s.length - 1; a < s.length; k = a++) {
+      const p = s[a], q = s[k];
+      if (p.y > py !== q.y > py) xs.push(((q.x - p.x) * (py - p.y)) / (q.y - p.y) + p.x);
+    }
+    xs.sort((p, q) => p - q);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      // i + 0.5 strictly between the crossings, on the step grid from i0.
+      let i = Math.max(i0, Math.ceil(xs[k] - 0.5));
+      i = i0 + Math.ceil((i - i0) / step) * step;
+      for (; i <= i1 && i + 0.5 < xs[k + 1]; i += step) if (i + 0.5 > xs[k]) take(i, j);
+    }
+  }
+  if (n0 < 3) {
     const i = Math.floor(cx * img.w), j = Math.floor(cy * img.h);
     if (i < 0 || j < 0 || i >= img.w || j >= img.h) return null;
     take(i, j);
   }
-  if (!px.length) return null;
-  px.sort((a, b) => a[0] - b[0]);
-  const a = Math.floor(px.length * 0.25), b = Math.max(a + 1, Math.ceil(px.length * 0.75));
+  if (!n0) return null;
+  const px = keys.subarray(0, n0).sort();
+  const a = Math.floor(n0 * 0.25), b = Math.max(a + 1, Math.ceil(n0 * 0.75));
   const out: [number, number, number] = [0, 0, 0];
-  for (let k = a; k < b; k++) for (let c = 0; c < 3; c++) out[c] += lin(px[k][c + 1] / 255);
+  for (let k = a; k < b; k++) { const o = (px[k] % 4194304) * 4; for (let c = 0; c < 3; c++) out[c] += LIN8[img.data[o + c]]; }
   const c = out.map((v) => (v / (b - a)) * ROOF_GAIN) as [number, number, number];
   // Most roofs are near grey (shingle, tar, metal); the photo's colour cast
   // reads as olive on them. Pull towards grey, but keep red tile red.
@@ -791,7 +813,13 @@ export function buildTile(inp: BuildInput): BuildOutput {
       // Metres from the tile's north-west corner → tile fraction (the photo is Web Mercator).
       const merc = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * D) / 2));
       const m0 = merc(lat0), mspan = m0 - merc(lat1);
-      const fracOf = (px: number, pz: number): [number, number] => [px / tileW, (m0 - merc(lat0 - pz / sy)) / mspan];
+      // Across one tile Mercator's y is smooth in metres south: tabulated (a log·tan per vertex was a hot spot).
+      const MT = 1024, spanZ = (lat0 - lat1) * sy, mtab = new Float64Array(MT + 1);
+      for (let k = 0; k <= MT; k++) mtab[k] = (m0 - merc(lat0 - (k / MT) * spanZ / sy)) / mspan;
+      const fracOf = (px: number, pz: number): [number, number] => {
+        const t = Math.min(MT, Math.max(0, (pz / spanZ) * MT)), k = Math.min(MT - 1, Math.floor(t));
+        return [px / tileW, pz < 0 || pz > spanZ ? (m0 - merc(lat0 - pz / sy)) / mspan : mtab[k] + (mtab[k + 1] - mtab[k]) * (t - k)];
+      };
       out.roofAtlas = atlas.build(aImg, position, roofUv, fracOf, aImg.w >= 2048 ? 2048 : 1024);
     }
     out.buildings = {
