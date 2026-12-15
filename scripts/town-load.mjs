@@ -62,6 +62,8 @@ try {
       lastNoGroundS: +((Math.max(...s.tiles.filter((t) => t.end === 'noGround').map((t) => t.asked)) - firstAsk) / 1000).toFixed(1),
       uploadKB: (() => { const o = {}; let max = 0; for (const t of s.tiles) if (t.bytes) { let sum = 0; for (const [k, v] of Object.entries(t.bytes)) { o[k] = (o[k] ?? 0) + v / 1024; sum += v; } max = Math.max(max, sum / 1024); } for (const k in o) o[k] = Math.round(o[k]); return { ...o, maxTile: Math.round(max) }; })(),
       patched: s.tiles.filter((t) => t.patched).length,
+      // Each long task (≥80 ms), with the tiles that went on screen in the frame before it (MB to upload).
+      longWhy: longs.filter(([, d]) => d >= 80).map(([st, d]) => Math.round(d) + 'ms:' + s.tiles.filter((t) => t.shown && t.shown <= st + d && t.shown >= st - 40).map((t) => { let b = 0; for (const v of Object.values(t.bytes ?? {})) b += v; return (t.lite ? 'L' : t.replace ? (t.patched ? 'P' : 'R') : 'N') + (b / 1048576).toFixed(0); }).join(',')),
       liteBuilt: s.tiles.filter((t) => t.lite && t.shown).length,
       // When the last of each kind went on screen (s after the first ask): far (lite) tiles, rebuilds (photos in), near tiles.
       lastShownS: (() => { const L = (f) => { const a = s.tiles.filter((t) => f(t) && t.shown).map((t) => t.shown); return a.length ? +((Math.max(...a) - firstAsk) / 1000).toFixed(1) : null; }; return { near: L((t) => !t.lite && !t.replace), rebuild: L((t) => t.replace && !t.lite), lite: L((t) => t.lite) }; })(),

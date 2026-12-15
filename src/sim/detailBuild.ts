@@ -206,6 +206,9 @@ export type BuildInput = {
   withTrees: boolean;
   /** far off (Detail's far ring): only the big and tall buildings, plain boxes; no lamps, roads or trees */
   lite?: boolean;
+  /** parapets and rooftop units (default on): only near the eye, where they're more
+   *  than a pixel; they're over half the vertices of a dense tile */
+  roofDetail?: boolean;
   /** metres per degree (local frame) */
   sx: number; sy: number;
   exag: number;
@@ -791,7 +794,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
             siz.push(onDeck ? -size : size);
           }
         // Flat roofs of any size get a parapet; big ones the clutter real ones carry (air handlers, vents).
-        if (!inp.lite && area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
+        if (!inp.lite && inp.roofDetail !== false && area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
         if (aImg) atlas!.add(x0, y0b, x1, y1b, vStart, pos.length / 3, aImg);
       }
     }

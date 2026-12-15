@@ -538,6 +538,9 @@ type Tile = {
   group: THREE.Group;
   /** the buildings' mesh, and a hash of its shape (detailBuild Buildings.shape) */
   bldg?: { mesh: THREE.Mesh; shape: number };
+  /** the ground grid it was built on, and at what exaggeration */
+  ground?: Float32Array;
+  exag?: number;
   /** drivable roads (detailBuild.ts roadsOf), for the traffic layer */
   roads?: Float32Array | null;
   /** metres per degree when built (the local frame can be re-centred) */
@@ -815,10 +818,17 @@ export class Detail {
     // Parsing, triangulating and placing run in a worker; the ground it needs
     // is sampled here on a grid. Where it isn't drawn yet, buildings and trees
     // are left out: built again once it is (they'd be lost for good otherwise).
-    const ground = this.groundGrid(x, y);
+    // When the drawn ground follows the ground map on the GPU, the heights baked
+    // in are only a fallback: a rebuild for the photo keeps the grid the tile was
+    // built on, so its shape is unchanged and only roof colours go up (commit).
+    const prev = this.tiles.get(`${x}/${y}`);
+    const reuse = !!prev && !prev.lite && !lite && !!prev.ground && prev.exag === this.scene.exag && !prev.missing.includes('ground') && !!this.scene.groundMap?.on;
+    const ground = reuse ? prev!.ground!.slice() : this.groundGrid(x, y);
     if (ground.some(Number.isNaN)) missing.push('ground');
+    tile.ground = ground.slice();
+    tile.exag = this.scene.exag;
     // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
-    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, lite, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
+    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, lite, roofDetail: hi, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
     if (!this.scene.farField) return null;
     if (log) { log.buildMs = out.ms; log.stages = out.stages; }
     tile.roads = out.roads;
@@ -1148,7 +1158,6 @@ export class Detail {
         const g = (o as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
         if (!g || seen.has(g)) return;
         seen.add(g);
-        by['verts:' + Object.keys(g.attributes)[0]] = (by['verts:' + Object.keys(g.attributes)[0]] ?? 0) + (g.attributes.position?.count ?? 0) * 1024;
         let n = g.index?.array ? g.index.array.byteLength : 0;
         for (const a of Object.values(g.attributes)) n += ((a as THREE.BufferAttribute).array as ArrayLike<number> | null)?.length ? (a as THREE.BufferAttribute).array.byteLength : 0; // (null: on the GPU already)
         const key = o.name || (g instanceof THREE.InstancedBufferGeometry ? 'inst:' : 'mesh:') + Object.keys(g.attributes).slice(0, 4).join(',') + (g.index ? '+idx' : '');
