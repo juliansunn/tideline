@@ -224,7 +224,7 @@ export type BuildInput = {
 /** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none).
  *  Packed small for the upload (a town is millions of vertices): normal as
  *  normalized bytes, color as half floats, roofUv as normalized shorts. */
-export type Buildings = { position: Float32Array; normal: Int8Array; color: Uint16Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Int16Array; /** of everything but color and roofUv: equal → a photo rebuild changes only those two */ shape: number };
+export type Buildings = { position: Float32Array | Int16Array; normal: Int8Array; color: Uint16Array; facade: Float32Array | Int16Array; /** what position and facade are multiplied by in the shader (1: floats) */ q: [number, number]; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Int16Array; /** of everything but color and roofUv: equal → a photo rebuild changes only those two */ shape: number };
 /** FNV-1a over some arrays' bytes (4 at a time). */
 function hashArrays(arrs: ArrayBufferView[]) {
   let h = 0x811c9dc5;
@@ -236,6 +236,13 @@ function hashArrays(arrs: ArrayBufferView[]) {
   }
   return h >>> 0;
 }
+/** Metres as shorts in steps of 1/scale (6 cm for positions), or null when one doesn't fit. */
+const packQ = (a: Float32Array, scale: number) => {
+  const o = new Int16Array(a.length);
+  for (let i = 0; i < a.length; i++) { const v = Math.round(a[i] * scale); if (v > 32767 || v < -32768) return null; o[i] = v; }
+  return o;
+};
+const POS_Q = 16, FAC_Q = 8;
 const packSnorm8 = (a: Float32Array) => { const o = new Int8Array(a.length); for (let i = 0; i < a.length; i++) o[i] = Math.round(Math.max(-1, Math.min(1, a[i])) * 127); return o; };
 const packSnorm16 = (a: Float32Array) => { const o = new Int16Array(a.length); for (let i = 0; i < a.length; i++) o[i] = Math.round(Math.max(-1, Math.min(1, a[i])) * 32767); return o; };
 const packHalf = (a: ArrayLike<number>) => {
@@ -254,7 +261,7 @@ export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
-  ...(o.buildings ? Object.values(o.buildings).filter((v): v is Exclude<typeof v, number> => ArrayBuffer.isView(v)) : []),
+  ...(o.buildings ? (Object.values(o.buildings).filter((v) => ArrayBuffer.isView(v)) as ArrayBufferView[]) : []),
   ...o.trees.flatMap((t) => (t ? Object.values(t) : [])),
   ...(o.lamps ? [o.lamps] : []),
   ...(o.lampArm ? [o.lampArm] : []),
@@ -848,9 +855,13 @@ export function buildTile(inp: BuildInput): BuildOutput {
       out.roofAtlas = atlas.build(aImg, position, roofUv, fracOf, aImg.w >= 2048 ? 2048 : 1024);
     }
     const bl = {
-      position, normal: packSnorm8(flatNormals(position, gnd, siz, inp.exag)), color: packHalf(col), facade: new Float32Array(fac),
-      aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv: packSnorm16(roofUv), shape: 0,
+      position: position as Float32Array | Int16Array, normal: packSnorm8(flatNormals(position, gnd, siz, inp.exag)), color: packHalf(col), facade: new Float32Array(fac) as Float32Array | Int16Array,
+      aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv: packSnorm16(roofUv), shape: 0, q: [1, 1] as [number, number],
     };
+    // Positions (m from the tile's corner) and facade metres as shorts: 10 B a vertex less to upload.
+    const qp = packQ(position, POS_Q), qf = packQ(bl.facade as Float32Array, FAC_Q);
+    if (qp) { bl.position = qp; bl.q[0] = 1 / POS_Q; }
+    if (qf) { bl.facade = qf; bl.q[1] = 1 / FAC_Q; }
     bl.shape = hashArrays([bl.position, bl.normal, bl.facade, bl.aGround, bl.aAnchor, bl.aSize]);
     out.buildings = bl;
   }

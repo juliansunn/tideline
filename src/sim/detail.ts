@@ -141,6 +141,7 @@ uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
 uniform vec2 uFadeR;
 uniform float uFade;
+uniform vec2 uQ; // position, facade: shorts to metres (1 when floats)
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
@@ -170,16 +171,17 @@ void main() {
   if (aSize < 0.0) { keep = step(0.02, keep); vLook = 1.0; } // bridges: shown or not (their decks have their own heights)
   if (keep <= 0.02) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   keep = keep * keep * (3.0 - 2.0 * keep);
-  vec4 w = modelMatrix * vec4(position.x, 0.0, position.z, 1.0);
+  vec3 P = position * uQ.x;
+  vec4 w = modelMatrix * vec4(P.x, 0.0, P.z, 1.0);
   // Bridges (aSize < 0): each vertex at its own deck height, never under the drawn ground.
   if (aSize < 0.0) g = max(aGround, mapGround(w.xz, -1.0e4) + 0.25);
-  w.y = g * uExag + position.y * (aSize < 0.0 ? 1.0 : keep);
+  w.y = g * uExag + P.y * (aSize < 0.0 ? 1.0 : keep);
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
   vPos = w.xyz;
   vN = normal;
   vCol = color;
-  vFacade = facade;
+  vFacade = facade * uQ.y;
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
 
@@ -860,6 +862,7 @@ export class Detail {
         tile.tex = gpuOnlyTex(tex); // up to 16 MB: don't keep a CPU copy per tile
       }
       m.uniforms.uRoofTex = { value: tile.tex };
+      m.uniforms.uQ = { value: new THREE.Vector2(b.q[0], b.q[1]) };
       m.uniforms.uRoofOn = { value: tile.tex ? 1 : 0 };
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);

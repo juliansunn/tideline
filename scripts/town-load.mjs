@@ -20,6 +20,7 @@ try {
   const ready = (Date.now() - t0) / 1000;
   // PROFILE=1: a main-thread CPU profile from here until settled; top self time printed.
   const cdp = process.env.PROFILE ? await ctx.newCDPSession(p) : null;
+  const nowAtStart = cdp ? await p.evaluate(() => performance.now()) : 0;
   if (cdp) { await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', { interval: 500 }); await cdp.send('Profiler.start'); }
   const r = await p.evaluate(async (cap) => {
     const s = window.__tlStats, start = performance.now();
@@ -62,6 +63,7 @@ try {
       lastNoGroundS: +((Math.max(...s.tiles.filter((t) => t.end === 'noGround').map((t) => t.asked)) - firstAsk) / 1000).toFixed(1),
       uploadKB: (() => { const o = {}; let max = 0; for (const t of s.tiles) if (t.bytes) { let sum = 0; for (const [k, v] of Object.entries(t.bytes)) { o[k] = (o[k] ?? 0) + v / 1024; sum += v; } max = Math.max(max, sum / 1024); } for (const k in o) o[k] = Math.round(o[k]); return { ...o, maxTile: Math.round(max) }; })(),
       patched: s.tiles.filter((t) => t.patched).length,
+      longList: longs.filter(([, d]) => d >= 80),
       // Each long task (≥80 ms), with the tiles that went on screen in the frame before it (MB to upload).
       longWhy: longs.filter(([, d]) => d >= 80).map(([st, d]) => Math.round(d) + 'ms:' + s.tiles.filter((t) => t.shown && t.shown <= st + d && t.shown >= st - 40).map((t) => { let b = 0; for (const v of Object.values(t.bytes ?? {})) b += v; return (t.lite ? 'L' : t.replace ? (t.patched ? 'P' : 'R') : 'N') + (b / 1048576).toFixed(0); }).join(',')),
       liteBuilt: s.tiles.filter((t) => t.lite && t.shown).length,
@@ -79,5 +81,20 @@ try {
     profile.samples.forEach((id, i) => { const n = byId.get(id), f = n.callFrame; const k = (f.functionName || '(anon)') + ' ' + f.url.split('/').pop().split('?')[0] + ':' + (f.lineNumber + 1); acc.set(k, (acc.get(k) ?? 0) + (profile.timeDeltas[i] ?? 0)); });
     const top = [...acc.entries()].filter(([k]) => !k.startsWith('(idle)')).sort((a, b) => b[1] - a[1]).slice(0, Number(process.env.TOP ?? 30));
     for (const [k, v] of top) console.log((v / 1000).toFixed(0).padStart(6) + 'ms ' + k);
+    // The same, only inside long tasks (≥ 80 ms): what the stalls are made of.
+    const longs = r.longList ?? [];
+    if (longs.length) {
+      const inLong = new Map();
+      let t = 0;
+      profile.samples.forEach((id, i) => {
+        t += profile.timeDeltas[i] ?? 0;
+        const ms = nowAtStart + t / 1000;
+        if (!longs.some(([st, d]) => ms >= st && ms <= st + d)) return;
+        const f = byId.get(id).callFrame; const k = (f.functionName || '(anon)') + ' ' + f.url.split('/').pop().split('?')[0] + ':' + (f.lineNumber + 1);
+        inLong.set(k, (inLong.get(k) ?? 0) + (profile.timeDeltas[i] ?? 0));
+      });
+      console.log('--- inside long tasks (' + longs.length + ', ' + Math.round(longs.reduce((a, [, d]) => a + d, 0)) + ' ms)');
+      for (const [k, v] of [...inLong.entries()].filter(([k]) => !k.startsWith('(idle)')).sort((a, b) => b[1] - a[1]).slice(0, 25)) console.log((v / 1000).toFixed(0).padStart(6) + 'ms ' + k);
+    }
   }
 } finally { await b.close(); }
