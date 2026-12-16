@@ -118,6 +118,33 @@ bool isSea(float e, vec2 w) {
 float seaClamp(float e, vec2 w) { return isSea(e, w) ? uLevel : e; }
 `;
 
+// How far the tiles' flat sea stays below the sea level (m, before
+// exaggeration): under the deepest trough the wave mesh (WATER_VS) can draw,
+// or the tiles cover its troughs with dark patches. Bounds addSwell() in
+// shaders.ts: a trough is at most 0.5 * hb (hb <= 0.85 depth with an offshore
+// wind) and 0.69 * the shoaled height, with half again to spare for corners
+// too far apart to follow the bed in the surf zone. 0 where the waves end: at
+// the shoreline, the window's edge, and high up (uSwell fades out).
+// Returns the drop, and how surely the simulation has open water here: there,
+// heights above the sea in a tile's ocean are bad readings, and sink too.
+const SEA_SINK = /* glsl */ `
+uniform vec4 uSwell[3];
+uniform float uWaveExag;
+uniform float uWaterEdge;
+vec2 seaSink(vec2 xz) {
+  vec2 edge = min(xz, uExtent - xz);
+  float inside = min(edge.x, edge.y);
+  if (inside <= 0.0) return vec2(0.0);
+  float depth = uLevel - softElev(xz / uExtent);
+  if (depth <= 0.0) return vec2(0.0);
+  float a = 0.0;
+  for (int i = 0; i < 3; i++) a += min(0.45 * depth, 1.2 * uSwell[i].x) * uSwell[i].w;
+  if (a <= 0.0) return vec2(0.0);
+  float edgeK = uWaterEdge > 0.0 ? smoothstep(0.0, uWaterEdge, inside) : 1.0;
+  return vec2((1.5 * a * uWaveExag + min(depth, 0.5)) * edgeK, smoothstep(0.5, 2.0, depth) * edgeK);
+}
+`;
+
 const tileVS = (height: boolean) => /* glsl */ `${COMMON}${GDRAW_GLSL}
 in vec2 aPos;   // local x, z from the tile's centre (m)
 in vec2 aPar;   // where it sits in the parent's mesh
@@ -152,6 +179,7 @@ out vec2 vUV;
 out vec3 vPos;
 out float vH;
 ${SAMPLE}
+${height ? '' : SEA_SINK}
 float parE(vec2 uv) { return texE(uParT, uParR.xy + uv * uParR.z); }
 float fromV(vec2 a) {
   vec2 o = uHasFromW > 0.5 ? texture(uFromWT, uFromWR.xy + a * uFromWR.z).rg : vec2(-1.0);
@@ -182,6 +210,12 @@ void main() {
   if (uFrom > 0.5) { y = mix(y, fromMesh(aUV), uAppear); xz = mix(xz, aPos, uAppear); }
   vH = y;
   vUV = aUV;
+  ${height ? '' : `if (y > uLevel - 0.01) {
+    vec2 sink = seaSink(uCentre.xz + xz);
+    float k = 1.0 - smoothstep(0.0, 0.5, y - uLevel);
+    if (k < 1.0 && sink.y > 0.0) k = max(k, waterAt(aUV).r > 0.5 ? sink.y : 0.0);
+    y = mix(y, uLevel - sink.x, sink.x > 0.0 ? k : 0.0);
+  }`}
   vec3 p = uCentre + vec3(xz.x, y * uExag - aSkirt * uSkirt, xz.y);
   vec2 dd = p.xz - uEye.xz;
   float drop = dot(dd, dd) / (2.0 * 6371000.0); // the Earth's curvature
