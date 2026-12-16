@@ -8,8 +8,9 @@ import {
   TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
-import { GroundMap } from './groundMap';
+import { DETAIL_MAX, GroundMap } from './groundMap';
 import { Post } from './post';
+import { changedRect, seabedRect, type Rect } from './textureEdits';
 import { Reflection } from './reflection';
 import { SunShadow, depthMaterial } from './shadows';
 import { MAP_INLAND, MAP_OCEAN } from './flood';
@@ -164,7 +165,8 @@ export class Scene {
   private uniforms: Record<string, THREE.IUniform>;
   private elevTex: THREE.DataTexture;
   /** Elevation low-passed for the waves (SOFT_ELEV_FS); null where float targets don't render (waves use uElev). */
-  private soft: { rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
+  private softDirty: Rect | null = null;
+  private soft: { clampLevel: THREE.IUniform<number>; rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
   private maskTex: THREE.DataTexture;
   private lightTex: THREE.DataTexture;
   /** The water map's codes per grid cell (flood.ts MAP_*), for lakes and rivers (setLand). */
@@ -191,13 +193,9 @@ export class Scene {
   private reflFrame = 0;
   /** The view didn't move since last frame (renderShadows/renderReflection skip only then). */
   private camStill = false;
-  private lastView = new Float32Array(16);
-  private viewStill() {
-    const e = this.view.matrixWorld.elements, l = this.lastView;
-    let still = true;
-    for (let i = 0; i < 16; i++) { if (Math.abs(e[i] - l[i]) > 1e-4) still = false; l[i] = e[i]; }
-    return still;
-  }
+  // Keep Three's double precision. Rounding kilometre-scale translations
+  // to Float32 could mark an unmoving camera as moving on every frame.
+  private lastView = new THREE.Matrix4();
   /** The water level the reflection was last drawn for (null: none on screen). */
   private reflLast: number | null = null;
   private landArr: Uint8Array | null = null;
@@ -233,23 +231,27 @@ export class Scene {
   private quad: QuadTerrain | null = null;
   private quadOn = false;
   get quadTerrain() { return this.quadOn ? this.quad : null; }
-  /** Whether there's a view worth showing (the quadtree's coarse levels are in). */
-  get firstViewReady() { return !this.quadOn || !this.quad || this.quad.firstViewReady; }
+  /** Wait for the first drawable terrain or the provider timeout. */
+  get firstViewReady() { return this.quadTerrain?.firstViewReady ?? this.far?.firstViewReady ?? true; }
   /** Whether the quadtree preview should start on: ?terrain=quad, or the last choice. */
   static quadWanted() {
     if (typeof window === 'undefined') return false;
+    if (new URLSearchParams(window.location.search).get('runtime') === 'stream') return true;
     const q = new URLSearchParams(window.location.search).get('terrain');
     if (q) return q === 'quad';
     try { return localStorage.getItem('tl-terrain') === 'quad'; } catch { return false; }
   }
+  readonly streaming = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('runtime') === 'stream';
   setQuadTerrain(on: boolean) {
-    try { localStorage.setItem('tl-terrain', on ? 'quad' : 'window'); } catch { /* private mode */ }
+    if (!this.streaming) try { localStorage.setItem('tl-terrain', on ? 'quad' : 'window'); } catch { /* private mode */ }
     if (!this.far) return;
     if (on && !this.quad) {
       const small = Math.min(window.innerWidth, window.innerHeight) < 700;
-      this.quad = new QuadTerrain(this.uniforms, this.far, { small });
+      this.quad = new QuadTerrain(this.uniforms, this.far, { small,
+        stream: this.streaming ? { renderer: this.renderer, target: () => this.camera.target } : undefined });
       this.scene.add(this.quad.group);
     }
+    if (!on) this.ensureWindow();
     this.quadOn = on && !!this.quad;
     this.quad?.setVisible(this.quadOn);
     this.far.group.visible = !this.quadOn;
@@ -469,7 +471,9 @@ export class Scene {
     this.renderer.setClearColor(this.fog, 1);
 
     this.elevTex = new THREE.DataTexture(elev, width, height, THREE.RedFormat, THREE.FloatType);
-    this.elevTex.minFilter = this.elevTex.magFilter = THREE.NearestFilter;
+    const linear = this.renderer.extensions.has('OES_texture_float_linear');
+    const elevFilter = linear ? THREE.LinearFilter : THREE.NearestFilter;
+    this.elevTex.minFilter = this.elevTex.magFilter = elevFilter;
     this.elevTex.unpackAlignment = 1;
     this.elevTex.needsUpdate = true;
 
@@ -506,6 +510,7 @@ export class Scene {
 
     // One set of uniform objects shared by every material: one update feeds all.
     this.uniforms = {
+      uFloatLinear: { value: linear },
       uElev: { value: this.elevTex },
       uElevSoft: { value: this.elevTex },
       uThinD: { value: 900 },
@@ -562,6 +567,7 @@ export class Scene {
       uRefl: { value: Scene.blankTex() },
       uReflMat: { value: new THREE.Matrix4() },
       uReflOn: { value: 0 },
+      uReflBias: { value: 0 },
       uReflLevel: { value: 0 },
       uReflPass: { value: 0 },
       // Sun shadows from the detail layer (shadows.ts).
@@ -584,6 +590,8 @@ export class Scene {
       uFogFar: { value: 32000 },
       uEdgeFade: { value: 0 },
       uWaterEdge: { value: 0 },
+      uOceanOffset: { value: new THREE.Vector2() },
+      uAerial: { value: 0 },
       uTileFade: { value: new Array(9).fill(1) },
       // Ground maps (explore mode, see groundMap.ts): the one being drawn,
       // and the rings-only one the window's tiles grow out of.
@@ -614,16 +622,17 @@ export class Scene {
     if (this.renderer.extensions.has('EXT_color_buffer_float')) {
       const rt = new THREE.WebGLRenderTarget(width, height, {
         type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: false,
-        minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false,
+        minFilter: elevFilter, magFilter: elevFilter, generateMipmaps: false,
       });
+      const clampLevel = { value: 0 };
       const quad = new THREE.Mesh(
         new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)),
-        mat(SOFT_ELEV_VS, SOFT_ELEV_FS, { depthTest: false, depthWrite: false }),
+        mat(SOFT_ELEV_VS, SOFT_ELEV_FS, { uniforms: { ...this.uniforms, uLevel: clampLevel }, depthTest: false, depthWrite: false }),
       );
       quad.frustumCulled = false;
       const scene = new THREE.Scene();
       scene.add(quad);
-      this.soft = { rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
+      this.soft = { clampLevel, rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
       this.uniforms.uElevSoft.value = rt.texture;
       this.disposables.push(rt, quad.geometry, quad.material as THREE.Material);
     }
@@ -654,7 +663,7 @@ export class Scene {
     }
 
     const step = Math.max(1, opts.terrainStep);
-    const terrainGeom = gridGeometry(Math.ceil(width / step), Math.ceil(height / step));
+    const terrainGeom = this.streaming ? gridGeometry(2,2) : gridGeometry(Math.ceil(width / step), Math.ceil(height / step));
     const waterGeom = gpuOnly(gridGeometry(opts.waterGrid, opts.waterGrid));
     this.waterGeom = waterGeom;
     const skyGeom = gridGeometry(2, 2);
@@ -710,7 +719,7 @@ export class Scene {
       if (this.meshes.water.geometry !== this.flatWater) { this.meshes.water.geometry = g; this.gridRows = q.waterGrid; }
       this.disposables.push(g);
     }
-    if (q.terrainStep !== prev.terrainStep && !this.clip) {
+    if (!this.streaming && q.terrainStep !== prev.terrainStep && !this.clip) {
       const g = gridGeometry(Math.ceil(this.width / q.terrainStep), Math.ceil(this.height / q.terrainStep));
       this.meshes.terrain.geometry.dispose();
       this.meshes.terrain.geometry = g;
@@ -758,15 +767,43 @@ export class Scene {
     tex.unpackAlignment = 1;
     tex.needsUpdate = true;
     this.lightTex.dispose();
+    this.disposables = this.disposables.filter(d => d !== this.lightTex);
     this.lightTex = tex;
     this.disposables.push(tex);
     this.uniforms.uLight.value = tex;
+  }
+
+  private warmedTiles = false;
+  prepareStream() {
+    const q=this.quadTerrain;
+    if (!q) return;
+    const eye=this.syncCamera();
+    this.frustumM.multiplyMatrices(this.view.projectionMatrix,this.view.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.frustumM);
+    (this.uniforms.uEye.value as THREE.Vector3).set(...eye);
+    this.updateTree(eye);
+    if (!this.warmedTiles && q.drawnCount) {
+      this.warmedTiles=true;
+      this.warm(q.group.children[0]);
+      this.warm(q.heightGroup.children[0]);
+    }
+  }
+
+  private updateTree(eye: [number,number,number]) {
+    const q=this.quadTerrain;
+    if (!q) return;
+    q.exag=this.exag;
+    q.rise=this.rise;
+    q.level=this.level;
+    q.datum=this.datum;
+    q.update(eye, this.cssH, this.view.fov, (b) => this.inView(b.x0,b.y0,b.z0,b.x1,b.y1,b.z1), this.velocity);
   }
 
   /** Compile and link the shaders for what's in the scene now, in parallel where
    *  the browser allows (KHR_parallel_shader_compile), so the first frame doesn't
    *  stall on them. Resolves after at most maxMs either way. */
   precompile(maxMs = 1500): Promise<void> {
+    if (this.streaming) this.post?.warm();
     const done = this.renderer.compileAsync(this.scene, this.view).then(() => undefined, () => undefined);
     return Promise.race([done, new Promise<void>((r) => setTimeout(r, maxMs))]);
   }
@@ -808,28 +845,43 @@ export class Scene {
     this.uniforms.uWaterEdge.value = on ? Scene.WATER_EDGE_M : 0;
   }
 
+  private oceanAnchor?: [number, number];
+
   /** Explore mode: horizon rings around the window (lon/lat box w, s, e, n). */
   setGeo(bbox: [number, number, number, number]) {
     if (!this.far) {
       const small = Math.min(window.innerWidth, window.innerHeight) < 700;
-      this.far = new FarField(this.uniforms, small);
+      this.far = new FarField(this.uniforms, small, this.streaming);
       this.far.priority = (x0, z0, x1, z1) => this.viewPriority(x0, z0, x1, z1);
       this.scene.add(this.far.group);
       const draw = this.uniforms.uGDraw as THREE.IUniform<THREE.Vector3>;
       this.groundMap = new GroundMap(this.renderer, draw, small);
-      this.ringMap = new GroundMap(this.renderer, draw, small);
-      Object.assign(this.uniforms, this.ringMap.as({ tex: 'uRingMap', map: 'uRMap', on: 'uROn', size: 'uRSize' }));
-      this.disposables.push(this.groundMap, this.ringMap);
-      this.buildClip(small ? 160 : 256);
+      this.disposables.push(this.groundMap);
+      if (!this.streaming) this.ensureWindow();
+      else this.meshes.terrain.visible = false;
       // The rings carry on where the window ends: no haze wall at its edge.
       this.uniforms.uEdgeFade.value = 0;
     }
+    // Keep offshore patterns fixed to the first window when local coordinates rebase.
+    this.oceanAnchor ??= [bbox[0], bbox[3]];
     this.far.setWindow(bbox, this.extent);
+    const [ox, oz] = this.far.toLocal(...this.oceanAnchor);
+    (this.uniforms.uOceanOffset.value as THREE.Vector2).set(-ox, -oz);
     if (!this.quad && Scene.quadWanted()) this.setQuadTerrain(true);
   }
 
   /** Explore mode: the window terrain as LOD levels around the eye (clipmap.ts),
    *  replacing the full-resolution grid; each level also draws into the ground map. */
+  private ensureWindow() {
+    if (this.clip || !this.far) return;
+    this.far.ensureRings();
+    const small = Math.min(window.innerWidth, window.innerHeight) < 700;
+    this.ringMap = new GroundMap(this.renderer, this.uniforms.uGDraw as THREE.IUniform<THREE.Vector3>, small);
+    Object.assign(this.uniforms, this.ringMap.as({ tex: 'uRingMap', map: 'uRMap', on: 'uROn', size: 'uRSize' }));
+    this.disposables.push(this.ringMap);
+    this.buildClip(small ? 160 : 256);
+  }
+
   private buildClip(n: number) {
     const s0 = 1;
     let levels = 1;
@@ -916,10 +968,19 @@ export class Scene {
     const verChanged = s.ver !== this.elevVer;
     const tideMoved = !(Math.abs(this.level - s.level) < 0.1) && s.frame % 10 === 0;
     if (!verChanged && !tideMoved) return;
+    // Keep the same clamp across the whole texture until the next tide
+    // refresh. Several edits can land between renders.
+    const edit = this.softDirty;
+    this.softDirty = null;
+    s.rt.scissorTest = !!edit && s.ver >= 0 && Math.abs(this.level - s.level) < 0.1;
+    if (edit && s.rt.scissorTest) {
+      const { x0, y0, x1, y1 } = seabedRect(edit, s.rt.width, s.rt.height, this.extent);
+      s.rt.scissor.set(x0, y0, x1 - x0, y1 - y0);
+    } else s.level = this.level;
     s.ver = this.elevVer;
-    s.level = this.level;
     const prev = this.renderer.getRenderTarget();
     this.renderer.setRenderTarget(s.rt);
+    s.clampLevel.value = s.level;
     this.renderer.render(s.scene, s.cam);
     this.renderer.setRenderTarget(prev);
   }
@@ -928,21 +989,28 @@ export class Scene {
   elevChanged() {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     if (this.uniforms.uHasLand.value) this.sendChanged(this.landTex, gl.RED, gl.UNSIGNED_BYTE);
-    if (!this.sendChanged(this.elevTex, gl.RED, gl.FLOAT)) return; // nothing moved
+    const edit = this.sendChanged(this.elevTex, gl.RED, gl.FLOAT);
+    if (!edit) return null;
+    const d = this.softDirty;
+    this.softDirty = d ? {
+      x0: Math.min(d.x0, edit.x0), x1: Math.max(d.x1, edit.x1),
+      y0: Math.min(d.y0, edit.y0), y1: Math.max(d.y1, edit.y1),
+    } : edit;
     let mn = Infinity, mxe = -Infinity;
     for (let i = 0; i < this.elev.length; i += 7) { mn = Math.min(mn, this.elev[i]); mxe = Math.max(mxe, this.elev[i]); }
     this.maxElev = mxe;
     this.minElev = mn;
     this.elevVer++;
+    return edit;
   }
   /** bumped whenever elevTex changes */
   elevVer = 0;
   /** What each in-place-edited texture last sent to the GPU (its bytes). */
   private sent = new WeakMap<THREE.DataTexture, Uint8Array>();
   /** A data texture edited in place (heights as tiles land, the land map, the
-   *  flood mask): only the band of rows that changed goes to the GPU. These are
+   *  flood mask): only the rectangle that changed goes to the GPU. These are
    *  window-sized (2880 × 1920 on desktop, up to 22 MB) and each full upload
-   *  stalled a frame by 100 ms or more. False when nothing changed. */
+   *  stalled a frame by 100 ms or more. Null when nothing changed. */
   private sendChanged(tex: THREE.DataTexture, glFormat: number, glType: number) {
     const img = tex.image as { data: ArrayBufferView; width: number; height: number };
     const cur = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
@@ -953,29 +1021,62 @@ export class Scene {
       // Not on the GPU yet (or no copy): all of it, the usual way.
       this.sent.set(tex, cur.slice());
       tex.needsUpdate = true;
-      return true;
+      return { x0: 0, y0: 0, x1: img.width, y1: H };
     }
-    const words = rowB % 4 === 0 && cur.byteOffset % 4 === 0;
-    const a = words ? new Uint32Array(cur.buffer, cur.byteOffset, cur.length / 4) : cur, b = words ? new Uint32Array(prev.buffer, 0, prev.length / 4) : prev;
-    const rowN = words ? rowB / 4 : rowB;
-    let y0 = -1, y1 = -1;
-    for (let y = 0; y < H; y++)
-      for (let i = y * rowN, e = i + rowN; i < e; i++) if (a[i] !== b[i]) { if (y0 < 0) y0 = y; y1 = y + 1; break; }
-    if (y0 < 0) return false;
-    prev.set(cur.subarray(y0 * rowB, y1 * rowB), y0 * rowB);
+    const rect = changedRect(cur, prev, img.width, H);
+    if (!rect) return null;
+    const { x0, x1, y0, y1 } = rect;
+    const pixelB = rowB / img.width;
+    for (let y = y0; y < y1; y++) {
+      const start = y * rowB + x0 * pixelB;
+      prev.set(cur.subarray(start, y * rowB + x1 * pixelB), start);
+    }
     const gl = this.renderer.getContext() as WebGL2RenderingContext, st = this.renderer.state;
-    const Ctor = img.data.constructor as new (b: ArrayBufferLike, o: number, n: number) => ArrayBufferView;
-    const per = (img.data as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
+    const data = img.data as Uint8Array | Float32Array;
+    const offset = (y0 * rowB + x0 * pixelB) / data.BYTES_PER_ELEMENT;
     st.bindTexture(gl.TEXTURE_2D, p.__webglTexture);
     st.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     st.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     st.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y0, img.width, y1 - y0, glFormat, glType, new Ctor(img.data.buffer, img.data.byteOffset + y0 * rowB, ((y1 - y0) * rowB) / per));
-    return true;
+    st.pixelStorei(gl.UNPACK_ROW_LENGTH, img.width);
+    try {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, x1 - x0, y1 - y0, glFormat, glType, data, offset);
+    } finally {
+      st.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    }
+    return rect;
   }
 
-  imageryChanged() {
-    this.imageTex.needsUpdate = true;
+  /** Aerial photos arrive independently. Upload just the painted slots from
+   * the composite canvas, then rebuild the mip chain once for the batch. */
+  imageryChanged(slots: number) {
+    if (!slots) return;
+    const tex = this.imageTex, image = tex.image;
+    const p = this.renderer.properties.get(tex) as { __webglTexture?: WebGLTexture; __version?: number };
+    if (slots === 0x1ff || !p.__webglTexture || p.__version !== tex.version ||
+        !(image instanceof HTMLCanvasElement) || Math.max(image.width, image.height) > this.renderer.capabilities.maxTextureSize) {
+      tex.needsUpdate = true;
+      return;
+    }
+    const gl = this.renderer.getContext() as WebGL2RenderingContext, st = this.renderer.state;
+    const w = image.width / 3, h = image.height / 3;
+    st.bindTexture(gl.TEXTURE_2D, p.__webglTexture);
+    st.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    st.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    st.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    try {
+      for (let i = 0; i < 9; i++) {
+        if (!(slots & (1 << i))) continue;
+        const x = (i % 3) * w, y = Math.floor(i / 3) * h;
+        st.pixelStorei(gl.UNPACK_SKIP_PIXELS, x);
+        st.pixelStorei(gl.UNPACK_SKIP_ROWS, y);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, image);
+      }
+      gl.generateMipmap(gl.TEXTURE_2D);
+    } finally {
+      st.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      st.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    }
   }
 
   /** Shift the shadow map with the world (fractions of the extent), until it re-bakes. */
@@ -1138,13 +1239,15 @@ export class Scene {
     if ((eye[1] - y) / this.exag > 6000) return;
     // Every reflEvery-th frame (quality ladder) while the view is still; moving,
     // a reflection a frame old lags the water (and uneven frames judder).
-    if (last === m && this.camStill && this.reflEvery > 1 && ++this.reflFrame % this.reflEvery) {
-      this.reflLast = m;
+    // Live tides change every frame. Compare to the last rendered plane,
+    // so sub-millimetre drift cannot defeat the stationary cadence.
+    if (last !== null && Math.abs(last - m) * this.exag < 0.001 && this.camStill && this.reflEvery > 1 && ++this.reflFrame % this.reflEvery) {
+      this.reflLast = last;
       u.uReflOn.value = 1;
       return;
     }
     if (!r.setup(this.view, y, 0.6 * this.exag)) return;
-    r.resize(this.renderer, this.reflScale);
+    u.uReflBias.value = r.resize(this.renderer, this.reflScale);
     const water = this.meshes.water, wv = water.visible;
     water.visible = false;
     const eyeU = u.uEye.value as THREE.Vector3;
@@ -1366,6 +1469,7 @@ export class Scene {
       this.waveFade = 1 - THREE.MathUtils.smoothstep(agl, Scene.WAVES_MAX - 1500, Scene.WAVES_MAX);
     }
     // No waves: a flat sea needs only a coarse grid.
+    u.uAerial.value = this.far ? 1 - this.waveFade : 0;
     const flat = this.waveFade <= 0;
     const wantGeom = flat ? this.flatWater : this.waterGeom;
     if (this.meshes.water.geometry !== wantGeom) {
@@ -1386,7 +1490,7 @@ export class Scene {
     // pauses them instead of landing a big step in one frame.
     const bdt = Math.min(dt, 1 / 30);
     // Tiles start growing once what they grow out of is drawn (rings + map).
-    const canGrow = !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
+    const canGrow = this.quadOn || !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
     for (let i = 0; i < 9; i++) {
       const g = this.tileTarget[i];
       const d = this.tileDist(i, eye);
@@ -1411,7 +1515,7 @@ export class Scene {
       const want = this.camera.distance < Scene.NEAR_MAX && inside;
       this.winFade = want ? Math.min(1, this.winFade + bdt / Scene.TILE_FADE_S) : Math.max(0, this.winFade - bdt / Scene.TILE_FADE_S);
       this.nearOn = this.winFade > 0;
-      for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn && (k === 'water' || !this.clip);
+      for (const k of ['terrain', 'water'] as const) this.meshes[k].visible = this.nearOn && (k === 'water' || (!this.clip && !this.quadOn));
       if (this.labelBox) this.labelBox.style.display = this.nearOn ? '' : 'none';
     }
     for (let i = 0; i < 9; i++) fades[i] = this.tileProg[i] * (this.far ? this.winFade : 1);
@@ -1422,34 +1526,34 @@ export class Scene {
       this.far.rise = this.rise;
       if (!this.quadOn) this.far.update(tx, tz, this.viewRange, this.nearOn, (...b) => this.inView(...b));
     }
-    if (this.quadOn && this.quad) {
-      const q = this.quad;
-      q.exag = this.exag;
-      q.rise = this.rise;
-      q.level = this.level;
-      q.datum = this.datum;
-      q.update(eye, this.cssH, this.view.fov, (b) => this.inView(b.x0, b.y0, b.z0, b.x1, b.y1, b.z1), this.velocity);
-    }
+    this.updateTree(eye);
     this.updateClip(eye);
     this.placeLabels();
     this.onRender?.();
     if (this.quadOn && this.quad && this.groundMap) {
+      if (this.streaming) this.quad.cullHeightPass(this.groundMap.bounds);
       // Buildings and trees stand on the quadtree's triangles.
-      this.groundMap.update(`q|${this.quad.signature()}`, [this.quad.heightGroup]);
+      if (this.viewRange < DETAIL_MAX) this.groundMap.update(`q|${this.quad.signature()}`, [this.quad.heightGroup]);
     } else if (this.groundMap && this.ringMap && this.far && this.heightWindow) {
       // Rings only, over the window: what its tiles grow out of. Then
       // everything, over the buildings: what they stand on.
-      const ringSig = `${this.far.signature()}|${this.level.toFixed(2)}`;
-      this.ringMap.place(this.extent[0] / 2, this.extent[1] / 2, Math.max(this.extent[0], this.extent[1]) * 1.04);
-      this.ringMap.update(ringSig, [this.far.heightGroup]);
-      this.heightWindow.visible = this.nearOn;
-      // The LOD surface shifts a little as the eye moves: redraw in steps.
-      const c = this.clip;
-      const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
-      this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
+      const tide = this.level.toFixed(2);
+      if (this.nearOn) {
+        this.ringMap.place(this.extent[0] / 2, this.extent[1] / 2, Math.max(this.extent[0], this.extent[1]) * 1.04);
+        this.ringMap.update(`${this.far.prepareHeights(this.ringMap.bounds)}|${tide}`, [this.far.heightGroup]);
+      }
+      if (this.viewRange < DETAIL_MAX) {
+        const ringSig = `${this.far.prepareHeights(this.groundMap.bounds)}|${tide}`;
+        this.heightWindow.visible = this.nearOn;
+        // The LOD surface shifts a little as the eye moves: redraw in steps.
+        const c = this.clip;
+        const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
+        this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
+      }
     }
-    this.updateSoftElev();
-    this.camStill = this.viewStill();
+    if (this.nearOn) this.updateSoftElev();
+    this.camStill = this.lastView.equals(this.frustumM);
+    this.lastView.copy(this.frustumM);
     this.renderShadows(eye);
     this.renderReflection(eye);
     this.post?.begin();

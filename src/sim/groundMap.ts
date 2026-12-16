@@ -10,6 +10,9 @@
 
 import * as THREE from 'three';
 
+// No structures sample the combined height map past the detail cutoff.
+export const DETAIL_MAX = 5000;
+
 const NO_DATA = -10000;
 
 /** GLSL: the drawn ground at a local x, z, or fallback where the map doesn't reach. */
@@ -89,6 +92,9 @@ export class GroundMap {
     const p = this.placed;
     if (!p || p[0] !== x0 || p[1] !== z0 || p[2] !== span) this.placed = [x0, z0, span];
   }
+
+  /** Snapped bounds for culling height-only geometry before a pass. */
+  get bounds(): readonly [number, number, number] | null { return this.placed; }
 
   /** Redraw from parts (moved into this map's scene for the pass) when the
    *  placement or what they draw (sig) changed; at most every other frame

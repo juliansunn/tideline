@@ -31,10 +31,12 @@ import type { FarField } from '../farField';
 import { tilesUrl } from '../labels';
 import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, mapCode, maskAt, type WaterMask } from './waterMask';
 import { LEVEE_HOLD_M } from '../flood';
+import { UploadQueue } from '../../stream/uploads';
+import { buildingJob } from '../../lib/areas';
 import { Workers } from './workers';
 import { ROAD_MIN_Z, roadsWanted } from '../roads';
 import {
-  TILE_PX, type Box, boxDistance, horizonM, keyOf, latOfY, lodK, lonOfX, selectTiles, tileGrid, xOfLon, yOfLat,
+  TILE_PX, type Box, boxDistance, horizonM, keyOf, latOfY, lodK, lonOfX, selectTiles, tileGrid, quadrantRanges, xOfLon, yOfLat,
 } from './tiles';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
@@ -88,6 +90,9 @@ uniform sampler2D uElevT;
 uniform vec3 uElevR;   // this tile's uv -> its height texture's uv: offset.xy, scale
 // Bilinear between texel centres (as texture() would), from a 256² float texture.
 float texE(sampler2D t, vec2 uv) {
+  #ifdef LINEAR_HEIGHT
+  return texture(t, uv).r + uDatum;
+  #else
   vec2 f = clamp(uv * ${TILE_PX.toFixed(1)} - 0.5, vec2(0.0), vec2(${(TILE_PX - 1).toFixed(1)}));
   ivec2 i = ivec2(floor(f));
   vec2 k = fract(f);
@@ -95,6 +100,7 @@ float texE(sampler2D t, vec2 uv) {
   float a = texelFetch(t, i, 0).r, b = texelFetch(t, min(i + ivec2(1, 0), m), 0).r;
   float c = texelFetch(t, min(i + ivec2(0, 1), m), 0).r, d = texelFetch(t, min(i + ivec2(1, 1), m), 0).r;
   return mix(mix(a, b, k.x), mix(c, d, k.x), k.y) + uDatum;
+  #endif
 }
 float ownE(vec2 uv) { return texE(uElevT, uElevR.xy + uv * uElevR.z); }
 // Land / water (waterMask.ts): r ocean, g lake; -1 where no mask is in.
@@ -213,12 +219,12 @@ void main() {
   float e = texE(uElevT, euv);
   vec2 w = waterAt(vUV);
   vec3 col;
-  if (isSea(e, w) || w.g > 0.5) {
-    // Open sea away from the coast simulation, or a lake at its own height:
-    // sky reflection, glint, slow ripples.
+  if (isSea(e, w)) {
+    col = aerialOcean(vPos, V, uLevel, 0.0);
+  } else if (w.g > 0.5) {
     float foot = footAt(vPos);
     vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, isSea(e, w) ? uLevel : e);
+    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, e);
   } else {
     float s = 1.0 / ${TILE_PX.toFixed(1)};
     float dx = (texE(uElevT, euv + vec2(s, 0.0)) - texE(uElevT, euv - vec2(s, 0.0))) * uExag / (2.0 * uCell.x);
@@ -235,8 +241,7 @@ void main() {
     }
     // (black imagery: outside the basemap's coverage)
     if (has > 0.5) albedo = mix(albedo, img, smoothstep(0.015, 0.05, lum(img)));
-    float slope = 1.0 - n.y;
-    albedo = mix(albedo, rockFace(vPos, n, albedo, dist), rockShare(slope, albedo) * 0.9);
+    albedo = rockFace(vPos, n, albedo, dist);
     float lambert = max(dot(n, uSun), 0.0) * sunShadow(vPos, n);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1;
@@ -288,6 +293,8 @@ type Tile = {
   imgState: 'none' | 'loading' | 'done';
   /** when its own imagery landed (it fades in from the coarser one) */
   imgAt: number;
+  retryAt?: number;
+  retries?: number;
   /** the data-source lookups below were made at this epoch */
   srcEpoch: number;
   /** quadrants drawn this frame (see Selection.draw) */
@@ -318,6 +325,7 @@ function bilinear(e: Float32Array, u: number, v: number) {
 }
 
 export type QuadOpts = {
+  stream?: { renderer: THREE.WebGLRenderer; target: () => readonly number[] };
   small: boolean;
   /** Download priority boost for a local box (Scene.viewPriority). */
   priority?: (x0: number, z0: number, x1: number, z1: number) => number;
@@ -345,12 +353,16 @@ export class QuadTerrain {
   private eye: [number, number, number] = [0, 0, 0];
   private readonly n: number;
   private readonly cap: number;
+  private splits = new Set<string>();
+  private masks?: ReturnType<typeof quadrantRanges>;
   private grid: ReturnType<typeof tileGrid>;
   private attrs: { uv: THREE.BufferAttribute; ends: THREE.BufferAttribute; skirt: THREE.BufferAttribute; index: THREE.BufferAttribute };
   private lodK = { value: 1 };
   private texel0 = { value: 1 };
+  private readonly linear: boolean;
   private blankTex: THREE.DataTexture;
   private workers = new Workers();
+  private storeTiles = false;
   private disposed = false;
   /** OpenFreeMap's vector tile URL template (for the water masks) */
   private vectorTiles = tilesUrl();
@@ -358,16 +370,19 @@ export class QuadTerrain {
   private sig = '';
 
   constructor(private shared: Record<string, THREE.IUniform>, private far: FarField, private opts: QuadOpts) {
+    this.storeTiles = !!opts.stream && !buildingJob();
+    this.linear = !!opts.stream?.renderer.extensions.has('OES_texture_float_linear');
     this.n = opts.small ? 32 : 64;
     // ~0.7 MB a tile on the GPU (heights, imagery + mips, mask, mesh). A view
     // uses ~150-200; the cap is a soft limit above that (see evict).
     this.cap = lowMemory ? 220 : 450;
     this.grid = tileGrid(this.n);
+    if (opts.stream) this.masks = quadrantRanges(this.grid);
     this.attrs = {
       uv: new THREE.BufferAttribute(this.grid.uv, 2),
       ends: new THREE.BufferAttribute(this.grid.ends, 4),
       skirt: new THREE.BufferAttribute(this.grid.skirt, 1),
-      index: new THREE.BufferAttribute(this.grid.index, 1),
+      index: new THREE.BufferAttribute(this.masks?.packed ?? this.grid.index, 1),
     };
     this.blankTex = new THREE.DataTexture(new Float32Array(4), 2, 2, THREE.RedFormat, THREE.FloatType);
     this.blankTex.needsUpdate = true;
@@ -378,6 +393,10 @@ export class QuadTerrain {
   /** Drawn tiles by zoom (for the bench / debugging). */
   /** Wanted tiles not in yet, by zoom (for the bench). */
   pendingLevels() { return { ...this.pendingZ }; }
+  private destination?: {lon:number; lat:number; until:number};
+  anticipate(lon:number,lat:number) {
+    if(this.opts.stream) this.destination={lon,lat,until:performance.now()+6000};
+  }
   private pendingZ: Record<number, number> = {};
   drawnLevels() { const m: Record<number, number> = {}; for (const t of this.drawn) m[t.z] = (m[t.z] ?? 0) + 1; return m; }
   /** Wanted tiles not in yet. */
@@ -449,6 +468,9 @@ export class QuadTerrain {
    *  want a few seconds ahead. */
   update(eye: [number, number, number], screenH: number, fovDeg: number, inView: (b: Box) => boolean, velocity: readonly [number, number] = [0, 0]) {
     this.frame++;
+    this.uploads.flush();
+    this.timings.uploadMs=this.uploads.ms;
+    this.timings.uploadBytes=this.uploads.uploaded;
     this.eye = eye;
     this.visible = inView;
     this.k = lodK(screenH, fovDeg, this.px);
@@ -458,6 +480,8 @@ export class QuadTerrain {
     const sel = selectTiles(this, {
       eye, k: this.k, texel0: this.texel0.value, rootZ: ROOT_Z, maxZ: IMG_MAX_Z,
       horizon: horizonM(Math.max(eye[1], 1)) + horizonM(4500 * this.exag),
+      fillMissingRoots: !!this.opts.stream,
+      splits: this.opts.stream ? this.splits : undefined,
       ahead: 16, // the whole chain down to what the view wants, coarse first
     });
     const ahead = LEAD_S * Math.hypot(velocity[0], velocity[1]);
@@ -474,14 +498,32 @@ export class QuadTerrain {
     }
     this.pending = 0;
     this.pendingZ = {};
+    const target = this.opts.stream?.target();
+    const focus = target && this.far.lonLat(target[0],target[2]);
     for (const w of sel.want) {
       const t = this.get(w.z, w.x, w.y, true)!;
       t.wantedAt = now;
       t.prio = w.prio - (w.z > 16 ? 300 : 0); // NAIP last (see IMAGERY)
+      if (focus) {
+        const d = Math.max(Math.abs(xOfLon(focus[0],w.z)-w.x-.5),Math.abs(yOfLat(focus[1],w.z)-w.y-.5));
+        if (d <= .5) t.prio = 1500 - 12*w.z;
+        else if (d < 1.6 && w.z <= 16) t.prio = 1100 - 10*w.z - d;
+      }
       if (t.state === 'new') this.load(t);
       if (t.state !== 'ready' || t.imgState === 'loading') { this.pending++; this.pendingZ[t.z] = (this.pendingZ[t.z] ?? 0) + 1; }
     }
-    if (!this.firstViewReady && (now - this.born > FIRST_MAX_MS || !sel.want.some((w) => {
+    // Only speculate with free network slots, at lower priority than any visible work.
+    if (this.destination && this.destination.until>now && loads.inFlight<12 && loads.queued<4) {
+      const {lon,lat}=this.destination;
+      for(const z of [11,13,15]) {
+        const t=this.get(z,Math.floor(xOfLon(lon,z)),Math.floor(yOfLat(lat,z)),true)!;
+        if (t.wantedAt===now) continue;
+        t.wantedAt=now;
+        t.prio=-100-z;
+        if(t.state==='new') this.load(t);
+      }
+    }
+    if (!focus && !this.firstViewReady && (now - this.born > FIRST_MAX_MS || !sel.want.some((w) => {
       const t = this.get(w.z, w.x, w.y);
       return (w.z <= FIRST_Z && t?.state !== 'ready') || (w.z <= FIRST_IMG_Z && t?.imgState !== 'done');
     }))) this.firstViewReady = true;
@@ -519,6 +561,23 @@ export class QuadTerrain {
     }
     for (const t of this.drawn) if (t.drawnFrame !== this.frame && t.mesh) { t.mesh.visible = false; t.hMesh!.visible = false; }
     this.drawn = next;
+    if (focus) {
+      for (const t of this.tiles.values()) {
+        if (t.wantedAt !== now || t.state !== 'ready') continue;
+        if (t.retryAt && now >= t.retryAt && navigator.onLine) {
+          t.retryAt = undefined;
+          t.imgState = 'none';
+        }
+        if (t.imgState === 'none') this.loadImage(t);
+        if (t.imgState === 'loading') this.pending++;
+      }
+    }
+    if (focus && !this.revealed) {
+      // The displayed first pass already has a local photo. Wait until the
+      // replacement's target has finished blending out its coarse parent.
+      const sample = this.photoAt(...focus,true);
+      this.firstViewReady = this.revealed = sample >= 15 || (sample >= 12 && now-this.born>4000) || now-this.born>7000;
+    }
     this.evict();
     // The ground map redraws when the drawn set, a blend or the eye (morphs) moves.
     const q = Math.max(4, eye[1] * 0.02);
@@ -582,8 +641,49 @@ export class QuadTerrain {
     return { e: out, land, complete };
   }
 
+  cullHeightPass(bounds: readonly [number,number,number] | null) {
+    if (!bounds) return;
+    const [x,z,span] = bounds;
+    for (const tile of this.drawn) {
+      const b = this.box(tile.z,tile.x,tile.y);
+      tile.hMesh!.visible = b.x1>=x && b.x0<=x+span && b.z1>=z && b.z0<=z+span;
+    }
+  }
+
   /** Changes whenever what's drawn changes (for the ground map). */
   signature() { return this.sig; }
+
+  private revealed = false;
+  photoAt(lon: number, lat: number, settled = false) {
+    for (let z=IMG_MAX_Z; z>=ROOT_Z; z--) {
+      const x=xOfLon(lon,z), y=yOfLat(lat,z);
+      const t=this.get(z,Math.floor(x),Math.floor(y));
+      if (t?.drawnFrame !== this.frame || !(t.mask & (1 << ((x%1>=.5?1:0)+(y%1>=.5?2:0))))) continue;
+      if (settled && t.mat?.uniforms.uHasPImg.value && t.mat.uniforms.uImgFade.value > .01) return -1;
+      return this.imgOf(t)?.z ?? -1;
+    }
+    return -1;
+  }
+
+  private uploads = new UploadQueue();
+  private stage(tile:Tile, textures:THREE.Texture[], bytes:number, publish:()=>void) {
+    const stream=this.opts.stream;
+    if (!stream) return publish();
+    this.uploads.add({
+      bytes,
+      priority:()=>this.tiles.get(tile.key)===tile ? tile.prio : null,
+      submit:()=>{
+        for(const texture of textures) stream.renderer.initTexture(texture);
+        publish();
+      },
+      discard:()=>{
+        for (const texture of textures) {
+          (texture.image as ImageBitmap | undefined)?.close?.();
+          texture.dispose();
+        }
+      },
+    });
+  }
 
   private place(t: Tile, scaleKey: string) {
     if (!t.mesh) this.makeMesh(t);
@@ -629,6 +729,10 @@ export class QuadTerrain {
     u.uAppear.value = pe || fe ? t.appear : 0;
     const f = 1 - Math.min(1, (this.now - t.imgAt) / (IMG_FADE_S * 1000));
     u.uImgFade.value = Math.max(u.uAppear.value as number, f * f * (3 - 2 * f));
+    if (this.masks) {
+      const {start,count} = this.masks.ranges[t.mask];
+      t.mesh!.geometry.setDrawRange(start,count);
+    }
     u.uMask.value = t.mask;
     u.uSkirt.value = Math.max(2, (this.texel0.value / 2 ** t.z * TILE_PX * 2) / this.n) * this.exag;
     t.mesh!.visible = true;
@@ -657,12 +761,12 @@ export class QuadTerrain {
       uPWaterT: { value: null }, uPWaterR: { value: new THREE.Vector3(0, 0, 1) }, uHasPWater: { value: 0 },
       uCell: { value: new THREE.Vector2(10, 10) },
     };
-    const mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: tileVS(false), fragmentShader: FS, uniforms });
+    const mat = new THREE.RawShaderMaterial({ defines: this.linear ? {LINEAR_HEIGHT:1} : {}, glslVersion: THREE.GLSL3, vertexShader: tileVS(false), fragmentShader: this.masks ? FS.replace('if (masked(vUV)) discard;', '') : FS, uniforms });
     // A hair behind the coast simulation's water where the two overlap.
     mat.polygonOffset = true;
     mat.polygonOffsetFactor = 1;
     mat.polygonOffsetUnits = 4;
-    const hMat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: tileVS(true), fragmentShader: HEIGHT_FS, uniforms, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
+    const hMat = new THREE.RawShaderMaterial({ defines: this.linear ? {LINEAR_HEIGHT:1} : {}, glslVersion: THREE.GLSL3, vertexShader: tileVS(true), fragmentShader: this.masks ? HEIGHT_FS.replace('if (masked(vUV)) discard;', '') : HEIGHT_FS, uniforms, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
     const g = new THREE.BufferGeometry();
     g.setAttribute('aUV', this.attrs.uv);
     g.setAttribute('aEnds', this.attrs.ends);
@@ -694,46 +798,35 @@ export class QuadTerrain {
       return arr;
     };
     const pos = reuse('aPos', 2), par = reuse('aPar', 2);
+    // Only n+1 distinct rows. Reuse the Mercator inverse across each row,
+    // including skirts and the two endpoints of the parent morph.
+    const rows = Float64Array.from({length:this.n+1}, (_,i)=>pz(i/this.n));
     for (let k = 0; k < count; k++) {
       const u = uv[k * 2], v = uv[k * 2 + 1];
-      pos[k * 2] = px(u); pos[k * 2 + 1] = pz(v);
+      pos[k * 2] = px(u); pos[k * 2 + 1] = rows[v*this.n];
       par[k * 2] = (px(ends[k * 4]) + px(ends[k * 4 + 2])) / 2;
-      par[k * 2 + 1] = (pz(ends[k * 4 + 1]) + pz(ends[k * 4 + 3])) / 2;
+      par[k * 2 + 1] = (rows[ends[k * 4 + 1]*this.n] + rows[ends[k * 4 + 3]*this.n]) / 2;
     }
     t.built = scaleKey;
   }
 
-  private load(t: Tile) {
-    t.state = 'loading';
-    const prio = () => {
-      if (this.disposed || performance.now() - t.wantedAt > 1500) return null;
-      return t.prio;
-    };
-    const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, async () => {
+  readonly timings = {photos:0,hits:0,bytes:0,fetchMs:0,decodeMs:0,uploadMs:0,uploadBytes:0,failed:0};
+  private loadImage(t: Tile) {
+    const prio = () => this.disposed || this.tiles.get(t.key)!==t || performance.now()-t.wantedAt>1500 ? null : t.prio;
+    const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, async signal => {
       // Roads (roads.ts) are painted onto the imagery in the worker.
       const roads = this.roads && t.z >= ROAD_MIN_Z ? await this.vectorTiles : undefined;
-      return (await this.workers.run({ kind: 'image', url, z: t.z, x: t.x, y: t.y, roads, minBytes: t.z > 16 ? NAIP_BLANK_BYTES : 0 })).img ?? null;
-    });
-    const tp: Promise<Float32Array | null> = t.z <= ELEV_MAX_Z
-      ? loads.add(`qt:t:${t.key}`, 's3.amazonaws.com', prio, () => this.workers.run({ kind: 'terrarium', url: TERRAIN(t.z, t.x, t.y) }).then((r) => r.elev ?? null))
-      : Promise.resolve(null);
-    const np: Promise<Float32Array | null> = t.z === NOAA_Z
-      ? loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => {
-        // Decided when it starts, by when the z15 heights are usually in.
-        const up = this.get(ELEV_MAX_Z, t.x >> (t.z - ELEV_MAX_Z), t.y >> (t.z - ELEV_MAX_Z));
-        if (up?.elev && up.minE > NOAA_BELOW_M) return Promise.resolve(null);
-        return dem(this.workers, t);
-      })
-      : Promise.resolve(null);
-    const simNoaa: Promise<Float32Array | null> = t.z === SIM_Z
-      ? tp.then((e) => {
-        if (!e || minOf(e) > NOAA_BELOW_M) return null;
-        return loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => dem(this.workers, t));
-      }).catch(() => null)
-      : Promise.resolve(null);
-    // Imagery on its own track: the shape draws once the heights are in, and
-    // the imagery fades in over the coarser one when it lands. (Its host is
-    // the slowest; the shapes, the first view and splitting don't wait on it.)
+      const result = await this.workers.run({ kind: 'image', cache:this.storeTiles, url, z: t.z, x: t.x, y: t.y, roads, minBytes: t.z > 16 ? NAIP_BLANK_BYTES : 0 }, signal);
+      const timing=result.timing, totals=this.timings;
+      if (timing) {
+        totals.photos++;
+        totals.hits+=Number(timing.hit);
+        totals.bytes+=timing.bytes;
+        totals.fetchMs+=timing.fetchMs;
+        totals.decodeMs+=timing.decodeMs;
+      } else if (!result.img) totals.failed++;
+      return result.img ?? null;
+    }, !!this.opts.stream);
     let ip: Promise<unknown> = Promise.resolve();
     if (t.imgState === 'none' && t.z <= IMG_MAX_Z) {
       t.imgState = 'loading';
@@ -746,13 +839,51 @@ export class QuadTerrain {
           tex.minFilter = THREE.LinearMipmapLinearFilter;
           tex.anisotropy = 4;
           tex.needsUpdate = true;
-          t.img = tex;
-          t.imgAt = performance.now();
-          this.epoch++;
+          this.stage(t,[tex],Math.ceil(ib.width*ib.height*16/3),()=>{
+            t.img = tex;
+            t.imgAt = performance.now();
+            t.imgState = 'done';
+            this.epoch++;
+          });
+          return;
         }
         t.imgState = 'done';
+        if (this.opts.stream && (t.retries ?? 0) < 2) {
+          t.retries = (t.retries ?? 0)+1;
+          t.retryAt = performance.now() + 2000*t.retries;
+        }
       }, (err) => { t.imgState = err instanceof Cancelled ? 'none' : 'done'; });
     }
+    return ip;
+  }
+
+  private load(t: Tile) {
+    t.state = 'loading';
+    const prio = () => {
+      if (this.disposed || performance.now() - t.wantedAt > 1500) return null;
+      return t.prio;
+    };
+    const tp: Promise<Float32Array | null> = t.z <= ELEV_MAX_Z
+      ? loads.add(`qt:t:${t.key}`, 's3.amazonaws.com', prio, signal => this.workers.run({ kind: 'terrarium', url: TERRAIN(t.z, t.x, t.y) }, signal).then((r) => r.elev ?? null), !!this.opts.stream)
+      : Promise.resolve(null);
+    const np: Promise<Float32Array | null> = t.z === NOAA_Z
+      ? loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => {
+        // Decided when it starts, by when the z15 heights are usually in.
+        const up = this.get(ELEV_MAX_Z, t.x >> (t.z - ELEV_MAX_Z), t.y >> (t.z - ELEV_MAX_Z));
+        if (up?.elev && up.minE > NOAA_BELOW_M) return Promise.resolve(null);
+        return dem(this.workers, t);
+      })
+      : Promise.resolve(null);
+    const simNoaa: Promise<Float32Array | null> = t.z === SIM_Z && !this.opts.stream
+      ? tp.then((e) => {
+        if (!e || minOf(e) > NOAA_BELOW_M) return null;
+        return loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => dem(this.workers, t));
+      }).catch(() => null)
+      : Promise.resolve(null);
+    // Imagery on its own track: the shape draws once the heights are in, and
+    // the imagery fades in over the coarser one when it lands. (Its host is
+    // the slowest; the shapes, the first view and splitting don't wait on it.)
+    const ip = this.loadImage(t);
     const wp: Promise<WaterMask | null> = MASK_ZOOMS.includes(t.z)
       ? loads.add(`qt:w:${t.key}`, 'tiles.openfreemap.org', prio, async () => (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z: t.z, x: t.x, y: t.y })).water ?? null)
       : Promise.resolve(null);
@@ -773,7 +904,7 @@ export class QuadTerrain {
         if (gone()) { mask?.image.close(); return; }
         if (t.imgState === 'none') { mask?.image.close(); t.state = 'new'; return; } // imagery cancelled: later
       }
-      if (eb) this.setElev(t, eb);
+      if (eb && !noaa) this.setElev(t, eb);
       if (noaa) this.setElev(t, eb ? fillNaN(noaa, eb) : this.fillFromAbove(t, noaa));
       if (mask) {
         const tex = new THREE.Texture(mask.image);
@@ -785,9 +916,16 @@ export class QuadTerrain {
         t.water = mask;
         t.waterTex = tex;
       }
-      t.state = 'ready';
-      this.epoch++;
-      stats.note('qt-tile');
+      const textures:THREE.Texture[]=[];
+      if(t.elevTex) textures.push(t.elevTex);
+      if(t.waterTex) textures.push(t.waterTex);
+      const publish=()=>{
+        t.state='ready';
+        this.epoch++;
+        stats.note('qt-tile');
+      };
+      if(textures.length) this.stage(t,textures,textures.length*TILE_PX*TILE_PX*4,publish);
+      else publish();
     });
   }
 
@@ -798,7 +936,7 @@ export class QuadTerrain {
     t.elev = e;
     t.minE = lo; t.maxE = hi;
     const tex = new THREE.DataTexture(e, TILE_PX, TILE_PX, THREE.RedFormat, THREE.FloatType);
-    tex.minFilter = tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = tex.magFilter = this.linear ? THREE.LinearFilter : THREE.NearestFilter;
     tex.needsUpdate = true;
     t.elevTex = tex;
   }
@@ -819,8 +957,28 @@ export class QuadTerrain {
 
   /** Over the cap: drop the tiles drawn or wanted longest ago, never one
    *  that's drawn or whose data a drawn tile uses. */
+  private allocation(t: Tile) {
+    const mesh = t.mesh ? this.grid.count*16 : 0;
+    const image = t.img?.image as ImageBitmap | undefined;
+    const photo = image ? image.width*image.height*4 : 0;
+    const mask = t.water ? t.water.ocean.byteLength*4 : 0;
+    const heights = t.elev?.byteLength ?? 0;
+    return {gpu: mesh+Math.ceil(photo*4/3)+mask+heights, ram: mesh+photo+mask*1.5+heights};
+  }
+  usage = {gpu:0,ram:0};
   private evict() {
-    if (this.tiles.size <= this.cap) return;
+    const limit = (lowMemory ? 144 : 300)*1024*1024;
+    let gpu=0,ram=0;
+    if (this.opts.stream) {
+      for (const t of this.tiles.values()) {
+        const b=this.allocation(t);
+        gpu+=b.gpu; ram+=b.ram;
+      }
+      ram+=this.uploads.bytes;
+      this.usage={gpu,ram};
+    }
+    const over = () => gpu>limit || ram>limit;
+    if (this.tiles.size <= this.cap && !over()) return;
     const keep = new Set<Tile>();
     for (const t of this.drawn) {
       keep.add(t);
@@ -828,13 +986,20 @@ export class QuadTerrain {
     }
     // Never what the view used in the last few seconds: over the cap for a
     // while beats fetching the same tiles again and again.
-    const stale = this.now - KEEP_MS;
+    const stale = this.now - (over() ? 0 : KEEP_MS);
     const old = [...this.tiles.values()].filter((t) => !keep.has(t) && t.state !== 'loading' && t.wantedAt < stale).sort((a, b) => a.wantedAt - b.wantedAt);
-    for (const t of old.slice(0, Math.min(16, this.tiles.size - this.cap))) this.drop(t);
+    for (const t of old.slice(0,16)) {
+      if (this.tiles.size<=this.cap && !over()) break;
+      const b=this.allocation(t);
+      gpu-=b.gpu; ram-=b.ram;
+      this.drop(t);
+    }
   }
 
   private drop(t: Tile) {
+    this.epoch++;
     this.tiles.delete(t.key);
+    this.splits.delete(t.key);
     t.elevTex?.dispose();
     t.img?.dispose();
     (t.img?.image as ImageBitmap | undefined)?.close?.();
@@ -923,6 +1088,7 @@ export class QuadTerrain {
   dispose() {
     this.workers.dispose();
     this.disposed = true;
+    this.uploads.clear();
     for (const t of [...this.tiles.values()]) this.drop(t);
     this.blankTex.dispose();
   }

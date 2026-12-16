@@ -55,6 +55,25 @@ export function sunPosition(t: number, lat: number, lon: number): AltAz {
   return equatorialToHorizontal(ra, dec, t, lat, lon);
 }
 
+/** Bracket the next sunrise or sunset, then refine to the first second
+ * across the horizon. A rolling ten-minute search alone drifts as time plays. */
+export function nextSunEvent(from: number, lat: number, lon: number) {
+  const above = (t: number) => sunPosition(t, lat, lon).alt > -0.83;
+  const up = above(from);
+  for (let dt = 600; dt <= 26 * 3600; dt += 600) {
+    let hi = Math.ceil(from + dt);
+    if (above(hi) === up) continue;
+    let lo = hi - 600;
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (above(mid) === up) lo = mid;
+      else hi = mid;
+    }
+    return { from, up, at: hi };
+  }
+  return { from, up, at: null };
+}
+
 export function moonPosition(t: number, lat: number, lon: number): AltAz {
   const { ra, dec } = moonEquatorial(t);
   return equatorialToHorizontal(ra, dec, t, lat, lon);

@@ -8,7 +8,7 @@
 
 import type { Scene } from './scene';
 
-export function attachOrbit(scene: Scene, onChange?: () => void): () => void {
+export function attachOrbit(scene: Pick<Scene, 'canvas' | 'camera' | 'explore' | 'flying' | 'extent' | 'rayToPlane' | 'maxDistance'>, onChange?: () => void): () => void {
   const canvas = scene.canvas;
   const abort = new AbortController();
   const opts = { signal: abort.signal };

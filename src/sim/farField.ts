@@ -44,12 +44,13 @@ const SEA_M = 1.5; // as SEA in the shaders
  *  verdict goes into the heights the rings draw, as isSea in waterMask.ts has
  *  it: low ground in the ocean polygon is sea; mapped land below the sea line
  *  is lifted just above it, dry until a raised sea overtops the levees.
- *  Rivers and lakes keep their heights. */
-export function bakeWater(elev: Float32Array, w: WaterMask) {
+ *  At close zooms, exclude deck returns even above the usual shore cutoff
+ *  inside fully covered ocean pixels. Rivers and lakes keep their heights. */
+export function bakeWater(elev: Float32Array, w: WaterMask, z = 0) {
   const dry = SEA_M + LEVEE_HOLD_M + 0.01;
   for (let i = 0; i < elev.length; i++) {
     const e = elev[i];
-    if (w.ocean[i] >= 128) { if (e <= OCEAN_SHORE_M) elev[i] = Math.min(e, 0); }
+    if (w.ocean[i] >= 128) { if (e <= OCEAN_SHORE_M || (z >= 13 && w.ocean[i] === 255)) elev[i] = Math.min(e, 0); }
     else if (w.lake[i] < 128 && e <= SEA_M) elev[i] = dry;
   }
 }
@@ -83,6 +84,7 @@ uniform float uParGrid;
 // uv → texel centres (as texture() maps them), so a point samples the same
 // value whatever box the tiles sit in.
 float texElev(sampler2D t, ivec2 size, vec2 uv) {
+  if (uFloatLinear) return textureLod(t, uv, 0.0).r;
   vec2 f = clamp(uv * vec2(size) - 0.5, vec2(0.0), vec2(size - 1));
   ivec2 i = ivec2(floor(f));
   vec2 k = fract(f);
@@ -213,10 +215,7 @@ void main() {
   float eFrom = k < 1.0 ? fromElev(vMerc, eOwn) : eOwn;
   float e = mix(eFrom, eOwn, k);
   if (e <= SEA + uRise) {
-    // Distant sea: sky reflection, the sun's glitter and ripples; no waves.
-    float foot = footAt(vPos);
-    vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, uLevel);
+    col = aerialOcean(vPos, V, uLevel, 0.0);
   } else {
     float dx = (re(vUV + vec2(px.x, 0.0)) - re(vUV - vec2(px.x, 0.0))) * uExag / (2.0 * uRingCell.x);
     float dz = (re(vUV + vec2(0.0, px.y)) - re(vUV - vec2(0.0, px.y))) * uExag / (2.0 * uRingCell.y);
@@ -231,8 +230,7 @@ void main() {
       vec3 from = mix(ramp(e), fi.rgb, fi.a * smoothstep(0.015, 0.05, max(fi.r, max(fi.g, fi.b))));
       albedo = mix(from, albedo, k);
     }
-    float slope = 1.0 - n.y;
-    albedo = mix(albedo, rockFace(vPos, n, albedo, dist), rockShare(slope, albedo) * 0.9);
+    albedo = rockFace(vPos, n, albedo, dist);
     float lambert = max(dot(n, uSun), 0.0);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1;
@@ -317,6 +315,7 @@ type Ring = {
   grid: number; // mesh vertices per side
   loadedKey: string;
   key: string;
+  cx: number; cy: number;
   mesh: THREE.Mesh;
   mat: THREE.RawShaderMaterial;
   elevTex: THREE.DataTexture;
@@ -375,8 +374,10 @@ export class FarField {
   private window: [number, number, number, number] = NONE;
   private cache = new Map<string, Promise<CachedTile>>();
   private disposed = false;
-  private scratch = new OffscreenCanvas(T, T);
-  private sctx = this.scratch.getContext('2d', { willReadFrequently: true })!;
+  private born = performance.now();
+  private firstRing = false;
+  // Keep the controls reachable even if a provider is down.
+  get firstViewReady() { return this.firstRing || performance.now() - this.born > 3000; }
   private workers = new Workers(2);
   private vectorTiles = tilesUrl();
 
@@ -385,7 +386,14 @@ export class FarField {
     return this.rings.filter((r) => distance < r.maxD && r.loadedKey !== r.key).length;
   }
 
-  constructor(shared: Record<string, THREE.IUniform>, small: boolean) {
+  constructor(private shared: Record<string, THREE.IUniform>, private small: boolean, lazy = false) {
+    if (!lazy) this.ensureRings();
+  }
+
+  // Streaming still uses this coordinate frame, but has no horizon rings.
+  ensureRings() {
+    if (this.rings.length) return;
+    const {shared,small}=this;
     for (const r of RINGS) {
       const elevTex = new THREE.DataTexture(new Float32Array(4).fill(-50), 2, 2, THREE.RedFormat, THREE.FloatType);
       elevTex.minFilter = elevTex.magFilter = THREE.NearestFilter;
@@ -460,15 +468,41 @@ export class FarField {
       const hMesh = new THREE.Mesh(mesh.geometry, hMat);
       hMesh.frustumCulled = false;
       hMesh.visible = false;
-      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', loadedKey: '', mesh, mat, elevTex, imgTex, lakeTex: null, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1], shown: false, morph: 0, prev: null, par: null, hMesh, hMat, chunks, maxE: 1000 });
+      this.rings.push({ z: r.z, n: r.n, maxD: r.maxD, grid, key: '', cx: 0, cy: 0, loadedKey: '', mesh, mat, elevTex, imgTex, lakeTex: null, box: NONE, loaded: false, abort: null, elev: null, merc: [0, 0, 1, 1], shown: false, morph: 0, prev: null, par: null, hMesh, hMat, chunks, maxE: 1000 });
     }
     // Coarse first, so finer rings overwrite them in the ground map.
     [...this.rings].reverse().forEach((r, i) => { r.hMesh.renderOrder = i; this.heightGroup.add(r.hMesh); });
   }
 
-  /** Changes whenever what the rings draw changes (for the ground map). */
-  signature() {
-    return this.rings.map((r) => (r.shown ? `${r.loadedKey}:${Math.round(r.morph * 20)}` : '-')).join('|') + `|${this.origin.x},${this.origin.y}|${this.rise}`;
+  /** Prepare just the rows intersecting this top-down map. The height meshes
+   * use row-major indices and are separate from the visible chunks. A finer
+   * ring that covers the map overwrites every coarser sample, so neither
+   * their geometry nor their changing blend factors affect this pass. */
+  prepareHeights(bounds: readonly [number, number, number] | null) {
+    if (!bounds) return '';
+    const [x, z, span] = bounds;
+    const [west, north] = this.lonLat(x, z), [east, south] = this.lonLat(x + span, z + span);
+    const top = tileY(Math.min(85.05113, north), 0), bottom = tileY(Math.max(-85.05113, south), 0);
+    let covered = false;
+    let sig = `${this.origin.x},${this.origin.y}|${this.rise}`;
+    for (const r of this.rings) {
+      r.hMesh.visible = r.shown && !covered;
+      if (!r.hMesh.visible) continue;
+      const [w, s, e, n] = r.box;
+      // Allow for float projection and the interpolated latitude at the edge.
+      const margin = 0.001;
+      if (west > w + margin && east < e - margin && south > s + margin && north < n - margin) covered = true;
+      const rows = r.grid - 1, scale = rows / (r.merc[3] - r.merc[1]);
+      const first = Math.max(0, Math.floor((top - r.merc[1]) * scale) - 1);
+      const end = Math.min(rows, Math.ceil((bottom - r.merc[1]) * scale) + 1);
+      if (end <= first) { r.hMesh.visible = false; continue; }
+      r.hMesh.geometry.setDrawRange(first * rows * 6, (end - first) * rows * 6);
+      sig += `|${r.loadedKey}:${Math.round(r.morph * 20)}`;
+      // During a blend the parent's elevation can change even when the
+      // parent mesh itself is entirely hidden.
+      if (r.morph < 1 && r.par) sig += '/' + r.par.loadedKey;
+    }
+    return sig;
   }
 
   /** Whether the sharpest ring is drawn and not still appearing: window
@@ -476,7 +510,7 @@ export class FarField {
    *  coarse rings and lurch when it arrives). */
   get underReady() {
     const r = this.rings[0];
-    return r.shown && (r.morph >= 1 || !!r.prev);
+    return !!r && r.shown && (r.morph >= 1 || !!r.prev);
   }
 
   /** Whether any ring is still blending. */
@@ -514,7 +548,7 @@ export class FarField {
     this.rings.forEach((r, i) => {
       const cx = Math.floor(tileX(lon, r.z)), cy = Math.floor(tileY(Math.max(-84, Math.min(84, lat)), r.z));
       const key = `${r.z}/${cx}/${cy}`;
-      if (key !== r.key) { r.key = key; void this.load(r, cx, cy); }
+      if (key !== r.key) { r.key = key; r.cx = cx; r.cy = cy; void this.load(r, cx, cy); }
       // Coming into range: blend in from the ring outside. Leaving: blend
       // back out to it, then stop drawing.
       const want = r.loaded && distance < r.maxD;
@@ -533,6 +567,7 @@ export class FarField {
       }
       if (r.prev && r.morph >= 1) this.dropPrev(r);
       r.mesh.visible = r.hMesh.visible = r.shown;
+      if (r.shown) this.firstRing = true;
       // Chunks that can't be on screen aren't drawn (curvature allowed for in inView).
       const yTop = Math.max(r.maxE, r.par?.maxE ?? 0, r.prev ? r.maxE : 0) * (this.exag ?? 2) + 50;
       const yBot = -200;
@@ -580,11 +615,14 @@ export class FarField {
    *  ring wants it. */
   private tilePrio(z: number, x: number, y: number): number | null {
     const r = this.rings.find((q) => q.z === z);
-    if (!r || !r.key) return null;
-    const [, cx, cy] = r.key.split('/').map(Number);
+    if (this.disposed || !r || !r.key) return null;
+    const { cx, cy } = r;
     const h = (r.n - 1) / 2;
     const x0 = cx - h, y0 = Math.max(0, Math.min(2 ** r.z - r.n, cy - h));
     if (x < x0 || x >= x0 + r.n || y < y0 || y >= y0 + r.n) return null;
+    // Each ring is atomic. Finish the first drawable surface (even its
+    // offscreen corners) before spending slots on details with no ground.
+    if (!this.firstRing && r === this.rings.find(q => this.lastDistance < q.maxD)) return 600;
     const base = { 13: 330, 11: 300, 8: 220, 5: 160 }[z] ?? 100;
     const inRange = this.lastDistance < r.maxD ? 0 : -150;
     const Z = 2 ** z;
@@ -599,26 +637,28 @@ export class FarField {
     if (p) { this.cache.delete(k); this.cache.set(k, p); return p; } // most recently used last
     const n = 2 ** z;
     const xx = ((x % n) + n) % n;
-    const q = (kind: string, url: string) => loads.add(`ring:${kind}:${k}`, hostOf(url), () => this.tilePrio(z, x, y), () => bitmap(url));
-    const water = loads.add(`ring:w:${k}`, 'tiles.openfreemap.org', () => this.tilePrio(z, x, y), async () => (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z, x: xx, y })).water ?? null).catch(() => null);
-    p = Promise.all([q('t', TERRAIN(z, xx, y)), q('i', IMAGERY(z, xx, y)), water]).then(([eb, img, wm]) => {
-      let elev: Float32Array | null = null;
-      if (eb) {
-        this.sctx.drawImage(eb, 0, 0);
-        const d = this.sctx.getImageData(0, 0, T, T).data;
-        elev = new Float32Array(T * T);
-        for (let i = 0; i < T * T; i++) elev[i] = d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768;
-        eb.close();
-        if (wm) bakeWater(elev, wm);
-      }
+    const priority = () => this.tilePrio(z, x, y);
+    const dem = TERRAIN(z, xx, y), photo = IMAGERY(z, xx, y);
+    const heights = loads.add(`ring:t:${k}`, hostOf(dem), priority, async () =>
+      (await this.workers.run({ kind: 'terrarium', url: dem })).elev ?? null);
+    const image = loads.add(`ring:i:${k}`, hostOf(photo), priority, () => bitmap(photo));
+    const water = loads.add(`ring:w:${k}`, 'tiles.openfreemap.org', priority, async () =>
+      (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z, x: xx, y })).water ?? null).catch(() => null);
+    p = Promise.all([heights, image, water]).then(([elev, img, wm]) => {
+      if (elev && wm) bakeWater(elev, wm, z);
       wm?.image.close();
       return { elev, img, lake: wm && wm.lake.some((v) => v >= 128) ? wm.lake : null };
+    }, err => {
+      // A sibling can finish after cancellation.
+      void image.then(img => img?.close(), () => {});
+      void water.then(wm => wm?.image.close());
+      throw err;
     });
     this.cache.set(k, p);
     p.catch(() => this.cache.get(k) === p && this.cache.delete(k)); // dropped from the queue: fetch again if wanted later
     while (this.cache.size > MAX_CACHE) {
       const old = this.cache.keys().next().value!;
-      void this.cache.get(old)!.then((t) => t.img?.close());
+      void this.cache.get(old)!.then((t) => t.img?.close(), () => {});
       this.cache.delete(old);
     }
     return p;
@@ -680,7 +720,7 @@ export class FarField {
       r.imgTex.dispose();
     }
     r.elevTex = new THREE.DataTexture(elev, size, size, THREE.RedFormat, THREE.FloatType);
-    r.elevTex.minFilter = r.elevTex.magFilter = THREE.NearestFilter;
+    r.elevTex.minFilter = r.elevTex.magFilter = r.mat.uniforms.uFloatLinear.value ? THREE.LinearFilter : THREE.NearestFilter;
     r.elevTex.needsUpdate = true;
     r.imgTex = new THREE.CanvasTexture(can);
     r.imgTex.colorSpace = THREE.NoColorSpace;
@@ -764,6 +804,8 @@ export class FarField {
   dispose() {
     this.disposed = true;
     this.workers.dispose();
+    for (const tile of this.cache.values()) void tile.then(t => t.img?.close(), () => {});
+    this.cache.clear();
     this.blankElev.dispose();
     this.blankImg.dispose();
     for (const r of this.rings) {

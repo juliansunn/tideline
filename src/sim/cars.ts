@@ -146,8 +146,8 @@ const hash = (n: number) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453
 
 /** Junction control on a lane's approach: traffic light (phase 0 or 1 of the junction's cycle) or stop sign. */
 type Stop = { s: number; kind: 'signal' | 'stop'; phase: number; offset: number };
-/** Ground re-reads (Scene.groundAt) per frame, at most (reground). */
-const REGROUND = 2000;
+/** Ground re-reads (Scene.groundAt) per frame, at most (reground): points, and ms. */
+const REGROUND = 2000, REGROUND_MS = 2;
 type Car = { s: number; v: number; h: number; /** last stop sign served (s along the lane) */ done: number; wait: number; brake: boolean };
 type Lane = {
   cls: number;
@@ -165,15 +165,14 @@ type Lane = {
   /** stop lines in order along the lane; the cars on it, in order */
   stops: Stop[]; cars: Car[];
 };
-type RoadTile = { key: string; size: number; lanes: Lane[]; /** middle of its lanes (tile-local) */ mx: number; mz: number };
+type RoadTile = { key: string; size: number; lanes: Lane[]; /** middle of its lanes (tile-local) */ mx: number; mz: number; /** the quarter hour its counts are for (refresh) */ slot: string };
 
 /** Offset a polyline (x, y, z triples) to the right of its direction by d metres. */
-function offsetRight(p: number[], d: number) {
+function offsetRight(p: Float32Array, d: number) {
   const n = p.length / 3, out = new Float32Array(p.length);
   for (let i = 0; i < n; i++) {
     let nx = 0, nz = 0;
-    for (const [a, b] of [[i - 1, i], [i, i + 1]]) {
-      if (a < 0 || b >= n) continue;
+    for (let a = Math.max(0, i - 1), b = a + 1; a <= i && b < n; a++, b++) {
       const dx = p[b * 3] - p[a * 3], dz = p[b * 3 + 2] - p[a * 3 + 2], l = Math.hypot(dx, dz) || 1;
       nx += -dz / l; nz += dx / l;
     }
@@ -185,19 +184,32 @@ function offsetRight(p: number[], d: number) {
 
 type Leg = { road: number; cls: number; hx: number; hz: number };
 type Junction = { legs: Leg[]; /** a main road's axis there (unit) */ ax: number; az: number; signals: boolean; offset: number };
-const vkey = (x: number, z: number) => `${Math.round(x * 10)},${Math.round(z * 10)}`;
+/** A point to 0.1 m as one number (a string each was most of junctionsOf's time). */
+const KZ = 2 ** 22, vkey = (x: number, z: number) => (Math.round(x * 10) + KZ / 2) * KZ + Math.round(z * 10) + KZ / 2;
 /** Main roads (they get lights where they cross): trunk to tertiary, ramps. */
 const MAIN = (c: number) => (c >= 1 && c <= 4) || c === 6;
 
 /** Where roads meet (OpenStreetMap ways sharing a node: same point): three or more legs out of one point. */
 export function junctionsOf(a: Float32Array) {
-  const at = new Map<string, Leg[]>();
+  // How many legs each point has; only those with three or more are looked at again.
+  const count = new Map<number, number>();
+  for (let i = 0; i < a.length; ) {
+    const n = a[i], o = i + ROAD_HEAD;
+    i = o + n * 3;
+    if (n < 2) continue;
+    for (let k = 0; k < n; k++) {
+      const key = vkey(a[o + k * 3], a[o + k * 3 + 2]);
+      count.set(key, (count.get(key) ?? 0) + (k > 0 && k < n - 1 ? 2 : 1));
+    }
+  }
+  const at = new Map<number, Leg[]>();
   for (let i = 0, road = 0; i < a.length; road++) {
     const n = a[i], code = a[i + 1];
     const p = a.subarray(i + ROAD_HEAD, i + ROAD_HEAD + n * 3);
     i += ROAD_HEAD + n * 3;
     for (let k = 0; k < n; k++) {
       const key = vkey(p[k * 3], p[k * 3 + 2]);
+      if (!(count.get(key)! >= 3)) continue;
       let legs = at.get(key);
       for (const o of [k - 1, k + 1]) {
         if (o < 0 || o >= n) continue;
@@ -207,14 +219,14 @@ export function junctionsOf(a: Float32Array) {
       }
     }
   }
-  const out = new Map<string, Junction>();
+  const out = new Map<number, Junction>();
   for (const [key, legs] of at) {
     if (legs.length < 3) continue;
     const main = legs.filter((g) => MAIN(g.cls)).sort((p, q) => p.cls - q.cls);
     // Lights where main roads cross (main legs not all along one line); a main road through a side street has priority.
     const lead = main[0] ?? legs[0];
     const signals = main.some((g) => Math.abs(g.hx * lead.hx + g.hz * lead.hz) < 0.8);
-    const [kx, kz] = key.split(',').map(Number);
+    const kx = Math.floor(key / KZ) - KZ / 2, kz = (key % KZ) - KZ / 2;
     out.set(key, { legs, ax: lead.hx, az: lead.hz, signals, offset: hash(kx * 0.013 + kz * 0.71) * CYCLE });
   }
   return out;
@@ -223,10 +235,16 @@ export function junctionsOf(a: Float32Array) {
 /** What a lane of this class (on this road) meets at a junction: lights, a stop sign or nothing (it has priority, or a freeway). */
 function control(jn: Junction, cls: number, road: number): Stop['kind'] | null {
   if (cls === 0) return null;
-  const others = jn.legs.filter((g) => g.road !== road);
-  if (others.every((g) => g.cls === 0 || g.cls === 6)) return null; // merging on and off freeways
+  // The other roads' legs (a plain loop: this runs for every lane at every junction).
+  let merging = true, best = 0;
+  for (const g of jn.legs) {
+    if (g.road === road) continue;
+    if (g.cls !== 0 && g.cls !== 6) merging = false;
+    if (MAIN(g.cls)) best = 1;
+  }
+  if (merging) return null; // merging on and off freeways
   if (jn.signals) return 'signal';
-  const mine = MAIN(cls) ? 1 : 0, best = Math.max(...others.map((g) => (MAIN(g.cls) ? 1 : 0)));
+  const mine = MAIN(cls) ? 1 : 0;
   if (mine < best) return 'stop';
   // Side streets meeting: half are all-way stops.
   return !mine && hash(jn.offset * 3.7) < 0.5 ? 'stop' : null;
@@ -239,11 +257,13 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
   for (let i = 0, road = 0; i < a.length; road++) {
     const n = a[i], code = a[i + 1], oneway = a[i + 2], w = a[i + 3], bridge = a[i + 4] === 1, seed = a[i + 5], mapped = a[i + 6], busy = a[i + 7];
     i += ROAD_HEAD;
-    const raw = Array.from(a.subarray(i, i + n * 3));
+    const raw = a.slice(i, i + n * 3);
     i += n * 3;
-    const keys = [...Array(n).keys()].map((k) => vkey(raw[k * 3], raw[k * 3 + 2]));
+    const jns: Array<Junction | undefined> = [];
+    for (let k = 0; k < n; k++) jns.push(junctions.get(vkey(raw[k * 3], raw[k * 3 + 2])));
     // Heights the worker couldn't sample: from the nearest that it could (bridges: between the ends).
-    const ok = [...Array(n).keys()].filter((k) => Number.isFinite(raw[k * 3 + 1]));
+    const ok: number[] = [];
+    for (let k = 0; k < n; k++) if (Number.isFinite(raw[k * 3 + 1])) ok.push(k);
     for (let k = 0; k < n; k++) {
       if (Number.isFinite(raw[k * 3 + 1])) continue; // bridges: the deck's height (roadsOf)
       if (bridge && ok.length) {
@@ -254,8 +274,8 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
     const dirs = oneway === 0 ? [1, -1] : [oneway];
     const per = mapped || (oneway === 0 ? LANES_TWOWAY[code] : LANES_ONEWAY[code]);
     for (const dir of dirs) {
-      const line: number[] = [];
-      for (let k = 0; k < n; k++) { const j = dir > 0 ? k : n - 1 - k; line.push(raw[j * 3], raw[j * 3 + 1], raw[j * 3 + 2]); }
+      const line = new Float32Array(n * 3);
+      for (let k = 0; k < n; k++) { const j = dir > 0 ? k : n - 1 - k; line[k * 3] = raw[j * 3]; line[k * 3 + 1] = raw[j * 3 + 1]; line[k * 3 + 2] = raw[j * 3 + 2]; }
       for (let j = 0; j < per; j++) {
         let d = oneway === 0 ? ((j + 0.5) * (w / 2)) / per : -w / 2 + ((j + 0.5) * w) / per;
         if (leftHand) d = -d;
@@ -269,7 +289,7 @@ export function lanesOf(a: Float32Array, leftHand: boolean): Lane[] {
         // Stop lines where this lane runs into a controlled junction (not where it leaves one).
         const stops: Stop[] = [];
         for (let k = 1; k < n; k++) {
-          const jn = junctions.get(keys[dir > 0 ? k : n - 1 - k]);
+          const jn = jns[dir > 0 ? k : n - 1 - k];
           if (!jn) continue;
           const kind = control(jn, code, road);
           if (!kind) continue;
@@ -372,6 +392,8 @@ export class Cars {
   /** refresh(): the clock it last read (s, zone); the local time is re-read only when it moves. */
   private clockAt = NaN;
   private clockTz = '';
+  private hour = 0;
+  private day = 0;
   /** reground(): the tile being re-read and where in it (lane, point). */
   private regrounding: { key: string; lane: number; k: number } | null = null;
   /** update()'s nearest-first order: tile distances, reused. */
@@ -413,34 +435,38 @@ export class Cars {
     return LEFT_HAND.some(([a, b, c, d]) => lon >= a && lon <= c && lat >= b && lat <= d);
   }
 
-  /** Keep a lane set per detail tile (rebuilt tiles with the same roads keep theirs). */
+  /** Keep a lane set per detail tile (rebuilt tiles with the same roads keep
+   *  theirs). One new tile's a frame: a dense one's lanes take tens of ms. */
   private sync(list: ReturnType<Detail['roadTiles']>) {
     const seen = new Set<string>();
+    let built = false;
     for (const r of list) {
       seen.add(r.key);
       const had = this.tiles.get(r.key);
-      if (had && had.size === r.roads.length) continue;
+      if (built || (had && had.size === r.roads.length)) continue;
+      built = true;
       const lanes = lanesOf(r.roads, this.leftHand());
       let mx = 0, mz = 0;
       for (const l of lanes) { mx += (l.x0 + l.x1) / 2; mz += (l.z0 + l.z1) / 2; }
-      this.tiles.set(r.key, { key: r.key, size: r.roads.length, lanes, mx: mx / Math.max(1, lanes.length), mz: mz / Math.max(1, lanes.length) });
-      this.slot = ''; // new lanes need their counts
+      this.tiles.set(r.key, { key: r.key, size: r.roads.length, lanes, mx: mx / Math.max(1, lanes.length), mz: mz / Math.max(1, lanes.length), slot: '' });
     }
     for (const k of this.tiles.keys()) if (!seen.has(k)) this.tiles.delete(k);
   }
 
-  /** Counts and speeds for the local quarter hour; recomputed when it changes. */
+  /** Counts and speeds for the local quarter hour; recomputed when it changes, and for new tiles. */
   private refresh() {
     const { t, tz } = this.clock();
     // Slots are a quarter hour: no need to read the zone's clock more than every 30 s of it.
-    if (this.slot && tz === this.clockTz && Math.abs(t - this.clockAt) < 30) return;
-    this.clockAt = t;
-    this.clockTz = tz;
-    const { hour, day } = localTime(t, tz);
-    const slot = `${day}:${Math.floor(hour * 4)}`;
-    if (slot === this.slot) return;
-    this.slot = slot;
-    for (const tile of this.tiles.values())
+    if (!this.slot || tz !== this.clockTz || Math.abs(t - this.clockAt) >= 30) {
+      this.clockAt = t;
+      this.clockTz = tz;
+      ({ hour: this.hour, day: this.day } = localTime(t, tz));
+      this.slot = `${this.day}:${Math.floor(this.hour * 4)}`;
+    }
+    const { hour, day } = this;
+    for (const tile of this.tiles.values()) {
+      if (tile.slot === this.slot) continue;
+      tile.slot = this.slot;
       for (const l of tile.lanes) {
         const mult = (0.7 + 0.6 * l.seed) * l.busy;
         const d = demand(ROAD_CLASSES[l.cls] as RoadClass, hour, day, mult);
@@ -448,6 +474,7 @@ export class Cars {
         l.n = Math.floor((l.L / d.gap) * DENSITY[l.cls] + hash(l.seed * 17));
         fill(l);
       }
+    }
   }
 
   /** Re-read the drawn ground under lanes near the view, a tile at a time
@@ -472,10 +499,11 @@ export class Cars {
     if (!tile || !r) { this.regrounding = null; return; }
     const sc = this.scene;
     let budget = REGROUND;
+    const until = performance.now() + REGROUND_MS;
     for (; job.lane < tile.lanes.length; job.lane++, job.k = 0) {
       const l = tile.lanes[job.lane], n = l.pts.length / 3;
       for (; job.k < n; job.k++) {
-        if (budget-- <= 0) return;
+        if (budget-- <= 0 || (budget % 16 === 0 && performance.now() > until)) return;
         const k = job.k;
         const g = sc.groundAt(r.ox + l.pts[k * 3] * r.kx, r.oz + l.pts[k * 3 + 2] * r.kz);
         if (g === null || !Number.isFinite(g)) continue;

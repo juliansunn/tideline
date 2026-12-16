@@ -331,3 +331,135 @@ Changes:
 - Photo decode without colour/alpha conversion. (WebCodecs ImageDecoder tried: same pixels, no faster; not kept.)
 
 Still short of the <5 s target: worker time is now buildings (~0.3 s/tile), mesh/atlas and decode, under load.
+
+## Audit 3 follow-up · terrain, lighting and flight · 2026-12-16
+
+The height maps now draw only intersecting grid rows and stop after a finer
+ring covers the entire map. The GPU probe replays both paths on the same
+live terrain and compares every R32F sample. These are triangles per ring
+height pass, excluding the separate window mesh.
+
+| View | Full grid | Cropped window map | Cropped detail map | Different heights |
+|---|---:|---:|---:|---:|
+| SF flight, production smoke | 1,635,342 | 377,118 | 273,896 | 0 / 8,388,608 |
+| Santa Cruz beach, dev smoke | 1,635,342 | 353,612 | 274,918 | 0 / 8,388,608 |
+
+- Terrain and wave depth use hardware float filtering where available.
+  The four-tap fallback remains. Rock noise is skipped on gentle slopes.
+  HiDPI mirrors use CSS dimensions with a mip correction. At 1920 × 1080
+  CSS pixels and 2× DPR, High renders a 1440 × 810 mirror instead of
+  2880 × 1620. The main view keeps its original resolution.
+- Terrain, land and flood uploads use changed rectangles. Seabed smoothing
+  pads edits for the 7 × 7 filter and refreshes the entire grid on tide
+  changes. A single 960 × 640 height tile is 2.46 MB of worker input vs
+  22.12 MB for the whole desktop grid, plus land data only when changed.
+  Aerial uploads use painted canvas slots. All 27 sampled texels matched
+  the canvas in the beach probe.
+- Existing workers decode Terrarium. The initial visible ring has priority
+  and the loading overlay waits up to three seconds for terrain. This changes
+  the meaning of first-view timing compared with previous runs. The desktop
+  cache holds 208 ring tiles, down from 400. All four active rings use 148.
+- Lighting precomputes ray steps and merges pending rebuild requests.
+  Interleaved Node comparison on synthetic 2880 × 1920 elevations, 6 m
+  cells, exaggeration 1.5, sun (-0.55, 0.37, 0.76) gave 350/309/301/309 ms
+  before and 268/198/185/185 ms after with identical bytes. Low sun
+  (0.7, 0.08, -0.3) gave 523/517 vs 560/296 ms, also identical.
+- Flight instruments poll locally. The sunrise/sunset display caches the
+  next crossing and refines the ten-minute search to one second.
+
+Run `node scripts/perf-probe.mjs beach-low --smoke --check-heights --check-textures`
+against dev or add `--production` for port 3005. Smoke waits for the sharp
+ring and samples three seconds. The optional readbacks run after timing.
+Draw counters now include every pass. Older results counting only the final
+tone-map triangle are unsuitable for comparing geometry.
+
+Final production flight, `node scripts/perf-probe.mjs flight-sf --production --check-heights --check-textures`,
+1200 × 750, forced High, Chrome/Metal, 20 s after the capped loading wait.
+Median 33.7 ms (30 FPS), p95 105.2 ms, worst 525.3 ms, 81 frames over
+50 ms, heap 773 MB. First view signal 5.69 s. The 27.4 s wait exceeded
+the 25 s timeout, so this run does not establish town settlement time.
+Both height maps repeated the SF counts above. All 27 photo samples
+matched and no WebGL errors were reported. The probe selects Skylark
+instead of flying with the ride chooser covering the view.
+
+The machine's one-minute load average was 141 just after the flight.
+Treat these wall times as stress measurements. No matched whole-app FPS
+gain, phone result or sub-five-second town load is established by this run.
+
+### Santa Cruz Wharf water check
+
+With the dev server on port 3000, run `node scripts/wharf-check.mjs` in an
+environment with Chrome. Use `--production` for a production server on port
+3005. The check waits for terrain and the wharf building tile, samples a
+41 × 61 grid offshore, and writes overhead, side, end and west views to
+`/tmp/wharf-*.jpg`. The end view faces 328° toward the beach. Inspect the
+pilings and the water beyond the end of the deck for exposed terrain.
+
+On the AWS fallback, the original terrain included returns up to +18 m
+beside the wharf. After applying the ocean mask, all 2,501 offshore samples
+were below zero, with a maximum of −5.53 m before the local datum offset.
+The sloping shelf is an estimate capped at 15 m depth. It affects simulated
+depths where fallback terrain is used. NOAA grids retain their original
+elevations. The coarse startup preview can still use height alone until the
+mapped terrain loads.
+
+### Aerial ocean and descent
+
+Run `node scripts/ocean-check.mjs --production` with Chrome and a production
+server on port 3005. Omit the flag for dev on port 3000. The probe saves
+`/tmp/ocean-after-*.jpg` or, with `--before`, a separate baseline set.
+It samples 60 frames per stationary view at 1024 × 640, fixed High,
+and checks that unused height maps stop updating. The last view returns
+to Santa Cruz Wharf from a regional overview and waits for wave detail.
+
+The original bay shot showed a rectangular lighting change where the wave
+window met the distant sea. The two now use the same aerial lighting once
+waves fade out, with a separate term for nearshore depth. Offshore colour
+and wind texture are procedural. The ocean shader skips the wave and foam
+path at full aerial blend. Sun glitter uses fixed scales in the world so
+the view-dependent pixel footprint only fades detail. The 60 km view can
+still show a sharp imagery resolution boundary on land as tiles load.
+
+The first production pass before the tree and pole culling changes gave
+16.5–16.7 ms median frames in the five aerial shots. The 88 m return drew
+13.13 million triangles per frame across all passes and took 65.7 ms
+median. The dev baseline used different live wind and machine load.
+
+Final production repeat, Chrome/Metal, 60 stationary frames per view
+
+| Eye height and direction | Median ms | p95 ms | Triangles/frame |
+| --- | ---: | ---: | ---: |
+| 3,067 m toward shore | 16.4 | 21.2 | 203,884 |
+| 16,904 m over bay | 18.3 | 55.3 | 178,090 |
+| 3,875 m toward sun | 16.6 | 32.3 | 552,548 |
+| 60,099 m coast | 16.9 | 28.4 | 398,936 |
+| 190,944 m regional | 16.1 | 24.2 | 77,576 |
+| 88 m wharf return | 60.0 | 170.3 | 13,282,664 |
+
+Both height-map checks passed. The wharf and full wave detail returned.
+Streaming state and system load varied between runs. The return still
+misses the frame budget, and the repeat does not establish an overall
+triangle or frame-time improvement from instance culling. Profile the
+main, shadow and reflection draws on the return with matched loaded tiles.
+
+### Wharf reflection cadence and tree detail
+
+Run `node scripts/ocean-check.mjs --production --mirror --trees` for the
+descent plus a stationary versus moving reflection check and an ABBA
+comparison of tree geometry. Add `--wharf-only` for a direct visit, which
+can have different streamed content and frame times.
+
+Chrome/Metal production repeat, fixed High at 1024 × 640. The five aerial
+medians in the order above were 16.9, 16.3, 16.5, 16.6 and 16.8 ms.
+Both height-map checks passed. The wharf return measured 53.4 ms median,
+84.0 ms p95 and 4,302,618 triangles/frame. Water was clear of the raised
+terrain around the wharf. The 60 km land imagery edge remains visible.
+
+The mirror rendered 30 times in 60 stationary frames (52.7 ms mean),
+60 with forced refresh (54.9 ms mean), and 20 in 20 frames while panning.
+The main view still animates waves every frame. With matching instance
+counts and no shadow redraw, the main and mirror tree draws together
+fell from 6,200,547 to 2,383,502 triangles/frame. Full-detail medians
+were 56.1 and 56.7 ms versus 57.1 and 56.9 ms with distance-based detail.
+This saves geometry but shows no consistent frame-time win from trees.
+Profile CPU and GPU time separately before further reducing detail.

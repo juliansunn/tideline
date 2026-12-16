@@ -12,9 +12,10 @@ export type TileJob = {
   /** image: the vector tile URL template to paint roads from (none: no roads) */
   roads?: string;
   /** image: smaller bodies are a service's blank "no imagery" tile (NAIP outside coverage) */
-  minBytes?: number;
+  minBytes?: number; cache?: boolean;
 };
-export type TileResult = { elev?: Float32Array; water?: WaterMask; img?: ImageBitmap; sources?: string[] };
+export type Timing = {fetchMs:number; decodeMs:number; bytes:number; hit:boolean};
+export type TileResult = { timing?: Timing; elev?: Float32Array; water?: WaterMask; img?: ImageBitmap; sources?: string[] };
 export type AnyJob = TileJob | ElevationJob;
 
 async function mainThread(msg: AnyJob): Promise<TileResult> {
@@ -35,7 +36,8 @@ export class Workers {
   private id = 0;
   private waiting = new Map<number, (v: TileResult) => void>();
   constructor(private max = 4) {}
-  run(msg: AnyJob): Promise<TileResult> {
+  run(msg: AnyJob, signal?: AbortSignal): Promise<TileResult> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (typeof Worker === 'undefined') return mainThread(msg); // same code, on this thread
     if (!this.pool.length) for (let i = 0; i < Math.max(Math.min(2, this.max), Math.min(this.max, (navigator.hardwareConcurrency ?? 4) >> 1)); i++) {
       const w = new Worker(new URL('./tileWorker.ts', import.meta.url), { type: 'module' });
@@ -50,7 +52,18 @@ export class Workers {
     }
     const id = ++this.id;
     const w = this.pool[this.next++ % this.pool.length];
-    return new Promise<TileResult>((res) => { this.waiting.set(id, res); w.postMessage({ id, ...msg }); });
+    return new Promise<TileResult>((resolve, reject) => {
+      const abort = () => w.postMessage({id, cancel:true});
+      signal?.addEventListener('abort', abort, {once:true});
+      this.waiting.set(id, result => {
+        signal?.removeEventListener('abort', abort);
+        if (!signal?.aborted) return resolve(result);
+        result.img?.close();
+        result.water?.image.close();
+        reject(signal.reason);
+      });
+      w.postMessage({ id, ...msg });
+    });
   }
   dispose() {
     for (const w of this.pool) w.terminate();

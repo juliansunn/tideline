@@ -64,11 +64,15 @@ export class Reflection {
     return true;
   }
 
-  /** Size the target to a fraction of the drawing buffer. */
+  /** Keep the ladder's density on standard displays. On HiDPI, avoid
+   * paying for device pixels just to blur them away in the mip chain.
+   * Return the mip correction that preserves the original blur footprint. */
   resize(r: THREE.WebGLRenderer, scale: number) {
     const s = r.getDrawingBufferSize(this.size);
-    const w = Math.max(1, Math.round(s.x * scale)), h = Math.max(1, Math.round(s.y * scale));
+    const density = Math.min(scale, scale / r.getPixelRatio(), 1024 / Math.max(1, s.y), 2048 / Math.max(1, s.x));
+    const w = Math.max(1, Math.round(s.x * density)), h = Math.max(1, Math.round(s.y * density));
     if (this.rt.width !== w || this.rt.height !== h) this.rt.setSize(w, h);
+    return Math.log2(density / scale);
   }
 
   dispose() { this.rt.dispose(); }

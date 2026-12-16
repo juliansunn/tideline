@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useRef, useState } from 'react';
 import { Engine, compass, stillWater, type Snapshot } from '@/sim/engine';
 import { autoFrame } from '@/sim/frame';
 import { hasWebGpu } from '@/sim/gpu/detect';
@@ -14,7 +14,7 @@ import { Clouds } from '@/sim/clouds';
 import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
-import { Aircraft, type FlightState } from '@/sim/aircraft';
+import { Aircraft } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
 import { Cars } from '@/sim/cars';
@@ -93,9 +93,10 @@ async function loadWorld(lat: number, lon: number, name: string | undefined, pro
     band, dLon: gridDLon(band), dLat: GRID_DLAT, ci: i, cj: j, navd88: 0,
     res: small ? 2 : 1, imgW: small ? 1024 : 1536, latRef: (j + 0.5) * GRID_DLAT,
   });
+  world.simulationOnly = new URLSearchParams(location.search).get('runtime') === 'stream';
   const [tides, fine] = await Promise.all([tidesAt(lat, lon), small ? false : hasWebGpu(), world.sketch()]);
   const datums = estimateDatums(tides.window);
-  world.start(datums.navd88, !Scene.quadWanted()); // the quadtree's tiles give the heights instead
+  world.start(datums.navd88, false); // Schedule after the water source is attached, even for cached DEMs.
   const bbox = world.bbox();
   const cell = world.cell;
   const extent: [number, number] = [cell[0] * (world.W - 1), cell[1] * (world.H - 1)];
@@ -228,12 +229,16 @@ type Session = {
  *  engine's frame loop (Engine.every / addFrameHook), not from timers. */
 function attachWorld(engine: Engine, world: World, on: {
   tiles: (s: string) => void;
+  conditions: (s: string) => void;
   place: (name: string) => void;
   /** Where the camera looks now, every couple of seconds. */
   moved: (lat: number, lon: number) => void;
 }, layerOn: Record<LayerKey, boolean>): Session {
   const scene = engine.scene, rig = scene.rig;
-  const flyCam = (lat: number, lon: number, kind: string) => rig.start(flyTo(scene, lon, lat, FRAME_M[kind] ?? 3500));
+  const flyCam = (lat: number, lon: number, kind: string) => {
+    scene.quadTerrain?.anticipate(lon,lat);
+    rig.start(flyTo(scene, lon, lat, FRAME_M[kind] ?? 3500));
+  };
   const labels = new Labels(scene, scene.canvas.parentElement ?? document.body, (l) => { on.place(l.name); flyCam(l.lat, l.lon, l.kind); });
   const clouds = new Clouds(scene);
   // Forecast clouds and rain around the view (Open-Meteo grid); toggled with the satellite clouds.
@@ -284,11 +289,12 @@ function attachWorld(engine: Engine, world: World, on: {
     return n === 9 ? '' : `${n}/9 tiles`;
   }
   // Tile arrivals: gathered, then handed to the engine at most every 350 ms.
+  world.takePaintedSlots(); // initial canvas is already bound to the scene
   let pending = { elev: false, image: false };
   const flush = () => {
     if (!pending.elev && !pending.image) return;
     if (pending.elev) engine.terrainChanged();
-    if (pending.image) engine.imageryChanged();
+    if (pending.image) engine.imageryChanged(world.takePaintedSlots());
     pending = { elev: false, image: false };
     scene.setTileReady(world.tileReady());
     on.tiles(progress());
@@ -312,18 +318,21 @@ function attachWorld(engine: Engine, world: World, on: {
   // grid, and takes its heights from the tiles around the camera.
   let heightsFrom: unknown = null;
   const linkHeights = () => {
-    const q = scene.quadTerrain;
+    // Stream uses the original full-resolution DEM and flood window, independent of visual LOD.
+    const q = scene.streaming ? null : scene.quadTerrain;
+    world.simulationOnly = scene.streaming && !!scene.quadTerrain;
     if (q === heightsFrom) return;
     heightsFrom = q;
     world.setSource(q && { ready: (b) => q.simReady(b), want: (b) => q.setSimArea(b), sample: (b, w, h) => q.sampleHeights(b, w, h) });
   };
   linkHeights();
+  if (!heightsFrom) world.schedule();
   offs.push(engine.every(1000, () => {
     linkHeights();
-    if (heightsFrom) on.tiles(progress());
+    if (heightsFrom || scene.streaming) on.tiles(progress());
     // High up, the window stays put and the simulation isn't shown: don't
     // hold its tiles. Coming back down, it asks for them again.
-    if (heightsFrom && scene.camera.distance > Scene.STREAM_MAX) { scene.quadTerrain?.setSimArea([]); return; }
+    if ((heightsFrom || scene.streaming) && scene.camera.distance > Scene.STREAM_MAX) { scene.quadTerrain?.setSimArea([]); return; }
     world.schedule();
   }));
   offs.push(engine.every(250, () => {
@@ -341,7 +350,7 @@ function attachWorld(engine: Engine, world: World, on: {
     engine.shiftWorld(di, dj, world.tileM, world.bbox());
     scene.setTileReady(world.tileReady(), true, [di, dj]);
     engine.terrainChanged();
-    engine.imageryChanged();
+    engine.imageryChanged(world.takePaintedSlots());
     on.tiles(progress());
   }));
   // Tide and forecast follow the camera: re-blend stations every few hundred
@@ -351,6 +360,7 @@ function attachWorld(engine: Engine, world: World, on: {
     return { lat: n - (t[2] / ext[1]) * (n - s), lon: w + (t[0] / ext[0]) * (e - w) };
   };
   let lastTide = geo(), lastFc = geo();
+  let forecastGeneration=0;
   const kmBetween = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) =>
     Math.hypot((a.lat - b.lat) * 111.3, (a.lon - b.lon) * 111.3 * Math.cos((a.lat * Math.PI) / 180));
   offs.push(engine.every(500, async () => {
@@ -366,12 +376,16 @@ function attachWorld(engine: Engine, world: World, on: {
     }
     if (kmBetween(p, lastFc) > 8) {
       lastFc = p;
+      const generation=++forecastGeneration;
+      on.conditions('Forecast pending');
       conditionsAt<{ marine: { hourly: MarineHourLike[] } | null; weather: { hourly: Parameters<Engine['setWeather']>[0] } | null }>(p.lat, p.lon)
         .then((c) => {
+          if (generation!==forecastGeneration) return;
+          on.conditions(c.weather ? '' : 'Forecast unavailable');
           if (c.marine) engine.setForecast(c.marine.hourly);
           if (c.weather) engine.setWeather(c.weather.hourly);
         })
-        .catch(() => {});
+        .catch(() => { if(generation===forecastGeneration) on.conditions('Forecast unavailable'); });
     }
   }));
   offs.push(engine.every(2000, () => {
@@ -425,6 +439,7 @@ function attachWorld(engine: Engine, world: World, on: {
   window.addEventListener('keyup', up);
   window.addEventListener('blur', blur);
   const detach = () => {
+    forecastGeneration++;
     for (const off of offs) off();
     window.removeEventListener('keydown', down);
     window.removeEventListener('keyup', up);
@@ -448,7 +463,28 @@ function attachWorld(engine: Engine, world: World, on: {
 }
 
 /** Instruments, the ride picker, controls help and a touch stick while flying. */
-function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
+// Poll only the mounted instruments. Camera coordinates and sub-display
+// changes must not rebuild the viewer and its panels on every tick.
+function instruments(plane: Aircraft) {
+  const f = plane.state();
+  return {
+    craft: f.craft, onGround: f.onGround, throttle: Math.round(f.throttle * 100),
+    knots: Math.round(f.knots), alt: Math.round(f.altFt), agl: Math.round(f.aglFt),
+    climb: Math.round(f.climbFpm / 50) * 50,
+  };
+}
+
+const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
+  const [f, setFlight] = useState(() => instruments(plane));
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const next = instruments(plane);
+      setFlight(prev => prev.craft === next.craft && prev.onGround === next.onGround &&
+        prev.throttle === next.throttle && prev.knots === next.knots && prev.alt === next.alt &&
+        prev.agl === next.agl && prev.climb === next.climb ? prev : next);
+    }, 120);
+    return () => window.clearInterval(id);
+  }, [plane]);
   const stick = useRef<HTMLDivElement>(null);
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
   // The keys list starts open; folding it is remembered.
@@ -471,6 +507,7 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
   const release = () => { setKnob([0, 0]); plane.stick = { pitch: 0, roll: 0, yaw: 0 }; };
   const pick = (id: CraftId) => {
     plane.setCraft(id);
+    setFlight(instruments(plane));
     setPicking(false);
     try { localStorage.setItem('tl-craft', id); } catch {}
   };
@@ -496,11 +533,11 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
           <img src={`/models/player/thumbs/${spec.id}.png`} alt="" width={48} height={36} />
           <small>{spec.name}</small>
         </button>
-        <div><span>{Math.round(f.knots)}</span><small>kt</small></div>
-        <div><span>{Math.round(f.altFt).toLocaleString()}</span><small>ft alt</small></div>
-        <div><span>{Math.round(f.aglFt).toLocaleString()}</span><small>ft above ground</small></div>
-        <div><span>{f.climbFpm > 0 ? '+' : ''}{Math.round(f.climbFpm / 50) * 50}</span><small>ft/min</small></div>
-        <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>speed</small></div>
+        <div><span>{f.knots}</span><small>kt</small></div>
+        <div><span>{f.alt.toLocaleString()}</span><small>ft alt</small></div>
+        <div><span>{f.agl.toLocaleString()}</span><small>ft above ground</small></div>
+        <div><span>{f.climb > 0 ? '+' : ''}{f.climb}</span><small>ft/min</small></div>
+        <div className="thr"><i style={{ height: `${f.throttle}%` }} /><small>speed</small></div>
       </div>
       {status && <div className="flight-status">{status}</div>}
       <details className="flight-keys" open={keysOpen} onToggle={(e) => {
@@ -519,7 +556,7 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
       </div>
     </div>
   );
-}
+});
 
 /** Sim seconds per real second; down to real time. */
 const SPEEDS = [
@@ -601,13 +638,14 @@ function SeaLevel({ rise, onChange }: { rise: number; onChange: (m: number) => v
 }
 
 /** The 3D world, opened at a point: explore it, change it, fly through it. */
-export default function Viewer({ lat, lon, name }: { lat: number; lon: number; name?: string }) {
+export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(scene: Scene): void; reveal(): void }; lat: number; lon: number; name?: string }) {
   const sceneRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<Engine | null>(null);
   const sessionRef = useRef<Session | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   /** The loading screen stays until the terrain has a first view (Scene.firstViewReady). */
+  const [conditions,setConditions]=useState('Forecast pending');
   const [viewReady, setViewReady] = useState(false);
   const [meta, setMeta] = useState<{ name: string; sources: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -645,24 +683,23 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
-  const [flight, setFlight] = useState<FlightState | null>(null);
+  const [flying, setFlying] = useState(false);
   const toggleFlight = () => {
     const ses = sessionRef.current;
     if (!ses) return;
     const p = ses.plane;
-    if (p.active) { p.stop(); setFlight(null); }
-    else { ses.stopFlight(); p.start(); setFlight(p.state()); setDrawerOpen(false); }
+    if (p.active) { p.stop(); setFlying(false); }
+    else { ses.stopFlight(); p.start(); setFlying(true); setDrawerOpen(false); }
   };
   useEffect(() => {
-    if (!flight) return;
-    const id = window.setInterval(() => { const p = sessionRef.current?.plane; if (p?.active) setFlight(p.state()); }, 120);
+    if (!flying) return;
     const esc = (e: KeyboardEvent) => {
       const p = sessionRef.current?.plane;
-      if (e.code === 'Escape' && p?.active) { p.stop(); setFlight(null); }
+      if (e.code === 'Escape' && p?.active) { p.stop(); setFlying(false); }
     };
     window.addEventListener('keydown', esc);
-    return () => { window.clearInterval(id); window.removeEventListener('keydown', esc); };
-  }, [flight !== null]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => window.removeEventListener('keydown', esc);
+  }, [flying]);
   const [highlight, setHighlight] = useState(false);
   const highlightRef = useRef(highlight);
   highlightRef.current = highlight;
@@ -687,7 +724,8 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const moved = (lat: number, lon: number) => {
     posRef.current = [lat, lon];
     setInArea((a) => { const n = areaAt(lat, lon); return n?.id === a?.id ? a : n; });
-    const href = exploreHref(lat, lon, metaName.current);
+    let href = exploreHref(lat, lon, metaName.current);
+    if (stream) href += (href.includes('?') ? '&' : '?') + 'runtime=stream';
     if (href === lastHref.current) return;
     lastHref.current = href;
     window.history.replaceState(window.history.state, '', href);
@@ -794,7 +832,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
     const isCancelled = () => cancelled;
     (async () => {
       const data = await loadWorld(lat, lon, name, setProgress);
-      if (cancelled || !sceneRef.current || !chartRef.current) return;
+      if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const { region, terrain } = data.info;
       const sources = (tides: string, datums: string) =>
         `Elevation: ${terrain.sources.join('; ')}, AWS Terrain Tiles. Imagery: USGS NAIP and USGS imagery. Tides: ${tides}. Datums: ${datums}.`;
@@ -803,15 +841,16 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
       // Let the loading screen paint before the engine's setup (one long task otherwise).
       await new Promise((r) => setTimeout(r, 0));
-      if (cancelled || !sceneRef.current || !chartRef.current) return;
+      if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const engine = new Engine(sceneRef.current, chartRef.current, {
         info: data.info, elev: data.world.elev, land: data.world.land, tides: data.tides, waves: { error: 'pending' },
         imagery: data.world.canvas, explore: { waveFactor: data.waveFactor },
       }, onSnap);
       engine.scene.datum = data.info.region.datums.navd88; // the quadtree's heights are NAVD88
       engineRef.current = engine;
-      const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); offReady(); } });
-      sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
+      stream?.connect(engine.scene);
+      const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); stream?.reveal(); offReady(); } });
+      sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, conditions:setConditions, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
       // Everything below is optional and arrives after first paint.
@@ -822,14 +861,19 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       conditionsAt<{ marine: { hourly: MarineHourLike[] } | null; weather: { tz?: string; hourly: Parameters<Engine['setWeather']>[0] } | null }>(lat, lon)
         .then((c) => {
           if (cancelled) return;
+          setConditions(c.weather ? '' : 'Forecast unavailable');
           if (c.marine) engine.setForecast(c.marine.hourly);
           if (c.weather) engine.setWeather(c.weather.hourly);
           // The place's time zone, inland too (the tide station lookup only runs near a coast).
           if (c.weather?.tz && c.weather.tz !== 'GMT') engine.setPlace({ time_zone: c.weather.tz });
         })
-        .catch((err: Error) => console.warn('forecast unavailable:', err.message));
+        .catch((err: Error) => {
+          if (!cancelled) setConditions('Forecast unavailable');
+          console.warn('forecast unavailable:',err.message);
+        });
     })().catch((err: Error) => {
       console.error(err);
+      if (!cancelled) stream?.reveal();
       if (!cancelled) setError(`Couldn't build this place: ${err.message}`);
     });
     const onKey = (e: KeyboardEvent) => {
@@ -863,7 +907,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const playing = s?.mode === 'playing';
   const wave = s?.wave;
   const coastal = !!s?.coastal;
-  const flying = flight !== null;
   const seaPresets = s ? [
     { label: 'Flat calm', apply: () => engine()?.setSim({ waves: { h: 0.4, period: 9, from: wave!.from } }) },
     { label: 'Big winter swell', apply: () => engine()?.setSim({ waves: { h: 6, period: 18, from: 290 } }) },
@@ -893,7 +936,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </div>
       )}
 
-      {flight && sessionRef.current && <FlightHud f={flight} plane={sessionRef.current.plane} />}
+      {flying && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
 
       <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
@@ -910,6 +953,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
               <span ref={headingRef} className="compass-deg" />
               {inArea && <span className="built" title={`Built area: ${inArea.name}`}>Built</span>}
               {s?.simulated && <span className="badge sim">WHAT-IF</span>}
+              {stream && conditions && !s?.simulated && <span className="loading">{conditions}</span>}
               {loading && <span className="loading" title="Loading map detail">{tiles}</span>}
             </span>
           </div>
@@ -1212,7 +1256,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </div>
       )}
 
-      <div className={`overlay${s && viewReady ? ' done' : ''}`}>
+      <div className={`overlay${(stream || (s && viewReady)) && !error ? ' done' : ''}`}>
         <p>{error ?? progress}</p>
         {error && <a className="back" href={exploreHref(DEFAULT_SPOT.lat, DEFAULT_SPOT.lon, DEFAULT_SPOT.name)}>Go to {DEFAULT_SPOT.name} instead →</a>}
       </div>

@@ -3,7 +3,7 @@
 //   in  {type:'grid', grid}                         on load and terrain change
 //   in  {type:'bake', id, level, swells}            swells: (null | {period, from})[]
 //   out {kind:'waves', id, fields: (Float32Array | null)[], gpu, ms}   gpu: baked with WebGPU
-//   in  {type:'terrain', ver, elev, map, land, core, guardBelow, width, height, mhhw, cell, waveFactor}   keeps a copy of the heights;
+//   in  {type:'terrain', ver, elev, patch, map, core, guardBelow, width, height, mhhw, cell, waveFactor}   keeps a copy of the heights;
 //                                                   after the first, also re-derives the wave grid
 //   in  {type:'rise', seaBelow, mhhw, guardBelow}    re-derives seeds and the high-tide reach (sea level what-if)
 //   in  {type:'flood', id, ver, level, runup, maxSwash}
@@ -12,6 +12,7 @@
 //   out {kind:'focus', id, focus | null}      also sets the local runup used by later floods
 //   in  {type:'light', id, width, height, cell, exag, sun, elev?}   elev defaults to the kept copy
 //   out {kind:'light', id, map}
+import { applyHeights } from './textureEdits';
 import { findOceanSeeds, flood, markIntertidal, reachMask, type FloodGuard, type FloodScratch, type RunupField } from './flood';
 import { runupField, surfFocus, type FocusSwell } from './focus';
 import { bakeLight } from './lighting';
@@ -60,7 +61,7 @@ async function bake(id: number, level: number, swells: SwellIn[], g: WaveGrid) {
 }
 
 let grid: WaveGrid | null = null;
-let terrain: { ver: number; elev: Float32Array; width: number; height: number; seeds: Int32Array; reach: Uint8Array; guard: FloodGuard } | null = null;
+let terrain: { ver: number; map: Uint8Array | null; elev: Float32Array; width: number; height: number; seeds: Int32Array; reach: Uint8Array; guard: FloodGuard } | null = null;
 const scratch: FloodScratch = {};
 const ctx = self as unknown as { onmessage: (e: MessageEvent) => void; postMessage: (m: unknown, t: Transferable[]) => void };
 ctx.onmessage = (e: MessageEvent) => {
@@ -82,17 +83,22 @@ ctx.onmessage = (e: MessageEvent) => {
     const g = grid;
     bakeChain = bakeChain.then(() => bake(msg.id, msg.level, msg.swells, g));
   } else if (msg.type === 'terrain') {
-    const { elev, width, height, cell, waveFactor } = msg as { elev: Float32Array; width: number; height: number; cell: [number, number]; waveFactor: number };
+    const { width, height, cell, waveFactor } = msg;
+    const elev: Float32Array = msg.patch || !msg.elev ? terrain!.elev : msg.elev;
+    if (msg.patch) applyHeights(elev, width, msg.patch, msg.elev);
+    // Undefined reuses the last version. Null explicitly clears the map.
+    const map = msg.map === undefined ? terrain!.map : msg.map;
+    const core = msg.core === undefined ? terrain!.guard?.core : msg.core;
     // Changed heights: a new wave grid from them (in place of a 'grid' message).
     if (terrain) {
-      grid = downsample(elev, width, height, cell, waveFactor, msg.map as Uint8Array | null);
+      grid = downsample(elev, width, height, cell, waveFactor, map);
       lastFields = [null, null, null];
       fieldsGrid = null;
       runup = null;
     }
-    const guard: FloodGuard = msg.land && msg.core ? { land: msg.land, core: msg.core, below: msg.guardBelow } : null;
+    const guard: FloodGuard = map && core ? { land: map, core, below: msg.guardBelow } : null;
     const seeds = findOceanSeeds(elev, width, height, msg.seaBelow, guard);
-    terrain = { ver: msg.ver, elev, width, height, seeds, guard, reach: reachMask(elev, width, height, seeds, msg.mhhw, guard) };
+    terrain = { ver: msg.ver, map, elev, width, height, seeds, guard, reach: reachMask(elev, width, height, seeds, msg.mhhw, guard) };
   } else if (msg.type === 'rise' && terrain) {
     const { elev, width, height } = terrain;
     if (terrain.guard) terrain.guard.below = msg.guardBelow;

@@ -37,3 +37,27 @@ describe('terrain lighting', () => {
     expect(vis(20)).toBeGreaterThan(0.9); // west of it: lit
   });
 });
+
+test('precomputed light rays match direct sampling at grid edges and across the step change', () => {
+  const width = 97, height = 83;
+  const elev = Float32Array.from({ length: width * height }, (_, i) =>
+    30 * Math.sin((i % width) * 0.1) + 60 * Math.cos(Math.floor(i / width) * 0.13));
+  for (const [sx, sz] of [[-0.8, 0.6], [0.8, -0.6], [0, -1], [1, 0]]) {
+    const map = bakeLight(elev, width, height, [6, 9], 1, [sx, 0.08, sz], 1);
+    let differences = 0;
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      let occlusion = 0;
+      for (let d = 6; d < 4000; d += d < 200 ? 6 : 12) {
+        const px = x + sx / 6 * d, py = y + sz / 9 * d;
+        if (px < 0 || py < 0 || px > width - 1 || py > height - 1) break;
+        const obstruction = elev[Math.round(py) * width + Math.round(px)] - (elev[i] + 0.08 * d);
+        occlusion = Math.max(occlusion, obstruction / (0.06 * d + 3));
+      }
+      const s = Math.min(1, occlusion);
+      const value = Math.round(Math.fround(1 - s * s * (3 - 2 * s)) * 255);
+      if (value !== map.data[2 * i]) differences++;
+    }
+    expect(differences).toBe(0);
+  }
+});

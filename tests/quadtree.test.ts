@@ -163,3 +163,29 @@ describe('land and water', () => {
     expect(isSea(-4, 0, 0, 1.5, 2)).toBe(true); // ...and are overtopped by a big one
   });
 });
+
+it('preserves every triangle exactly once across complementary draw masks', async () => {
+  const { quadrantRanges } = await import('../src/sim/terrain/tiles');
+  const grid=tileGrid(32);
+  const {packed,ranges}=quadrantRanges(grid);
+  function triangles(indices: Uint16Array|Uint32Array) {
+    const result=[];
+    for(let i=0;i<indices.length;i+=3) result.push(indices.slice(i,i+3).join(','));
+    return result.sort();
+  }
+  const original=triangles(grid.index);
+  const draw=(mask:number)=>triangles(packed.subarray(ranges[mask].start,ranges[mask].start+ranges[mask].count));
+  for(let mask=0;mask<8;mask++) expect([...draw(mask),...draw(15-mask)].sort()).toEqual(original);
+});
+
+it('can draw loaded descendants if a root request fails without overdrawing a ready ancestor',()=>{
+  const ready=new Set(['1/0/0','2/2/0']);
+  const src:TileSource={
+    box:()=>({x0:0,x1:1,y0:0,y1:1,z0:0,z1:1}),
+    visible:()=>true,ready:(z,x,y)=>ready.has([z,x,y].join('/'))
+  };
+  const select=()=>selectTiles(src,{eye:[0,0,0],k:1,texel0:4,rootZ:0,maxZ:2,horizon:10,fillMissingRoots:true});
+  expect(select().draw).toEqual([[1,0,0,15],[2,2,0,15]]);
+  ready.add('0/0/0');
+  expect(select().draw).toEqual([[1,0,0,15],[0,0,0,14]]);
+});

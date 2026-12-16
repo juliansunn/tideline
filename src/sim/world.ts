@@ -50,6 +50,23 @@ export class World {
   readonly iw: number;
   readonly ih: number;
   readonly elev: Float32Array;
+  // Share decoded mask pixels between flooding and the fallback DEM.
+  private masks = new Map<string, Promise<WaterMask | null>>();
+  private waterTile = (z: number, x: number, y: number) => {
+    const id = `${z}/${x}/${y}`;
+    const cached = this.masks.get(id);
+    if (cached) return cached;
+    if (!this.landFrom) return Promise.resolve(null);
+    const pending = this.landFrom(z, x, y).catch(() => null).then(mask => {
+      mask?.image.close();
+      if (!mask && this.masks.get(id) === pending) this.masks.delete(id);
+      return mask;
+    });
+    this.masks.set(id, pending);
+    if (this.masks.size > 64) this.masks.delete(this.masks.keys().next().value!);
+    return pending;
+  };
+
   /** The water map's verdict per cell (MAP_* in flood.ts: 1 land, 2 the sea,
    *  3 a river, lake or slough; 0 not known). Land keeps sunken ground behind
    *  levees from flooding (flood.ts FloodGuard); inland water keeps the swell out. */
@@ -62,8 +79,16 @@ export class World {
   onChange: (what: { elev: boolean; image: boolean }) => void = () => {};
   sources = new Set<string>();
   private ctx: CanvasRenderingContext2D;
+  // Bit per painted slot, north-west first. Consumed once per viewer flush.
+  private painted = 0;
+  takePaintedSlots() {
+    const slots = this.painted;
+    this.painted = 0;
+    return slots;
+  }
   private full = new Map<Key, Float32Array>();
   private imgs = new Map<Key, ImageBitmap | null>();
+  simulationOnly = false;
   private coarse = new Map<Key, Float32Array>();
   private coarseImg = new Map<Key, ImageBitmap | null>();
   private failed = new Set<string>();
@@ -179,11 +204,13 @@ export class World {
   /** Coarse terrain resolves the promise; the coarse image paints when it lands. */
   private async loadCoarse(i: number, j: number) {
     const k = key(i, j);
+    this.trim(this.coarse);
+    this.trim(this.coarseImg);
     if (this.coarse.has(k)) return;
-    if (!this.coarseImg.has(k) && !this.src) {
+    if (!this.simulationOnly && !this.coarseImg.has(k) && !this.src) {
       this.coarseImg.set(k, null);
       void this.image(i, j, true).then((img) => {
-        if (!img || this.disposed) return;
+        if (!img || this.disposed) { img?.close(); return; }
         this.coarseImg.set(k, img);
         let any = false;
         for (let dj = -1; dj <= 1; dj++)
@@ -223,14 +250,16 @@ export class World {
         } else {
           // No NOAA coverage here: global ~15 m heights instead.
           const { dLon, dLat } = this.opts;
-          const g = await terrariumGrid([i * dLon, j * dLat, (i + 1) * dLon, (j + 1) * dLat], TILE.w, TILE.h);
+          const g = await terrariumGrid([i * dLon, j * dLat, (i + 1) * dLon, (j + 1) * dLat], TILE.w, TILE.h, LAND_Z, this.landFrom ? this.waterTile : undefined);
           if (!g) throw new Error('no terrain');
           this.sources.add('AWS Terrain Tiles');
           this.full.set(k, g);
         }
         this.trim(this.full);
       } else {
-        this.imgs.set(k, await this.image(i, j));
+        const img = await this.image(i,j);
+        if (this.disposed) { img?.close(); return; }
+        this.imgs.set(k, img);
         this.trim(this.imgs);
       }
     } catch {
@@ -272,7 +301,9 @@ export class World {
     for (let dj = -2; dj <= 2; dj++)
       for (let di = -2; di <= 2; di++) want.push([this.ci + di, this.cj + dj, Math.max(Math.abs(di), Math.abs(dj)) * 10 + Math.abs(di) + Math.abs(dj) - (di || dj ? 6 * (this.bias?.(di, dj) ?? 0) : 0)]);
     want.sort((a, b) => a[2] - b[2]);
-    this.queue = want.flatMap(([i, j]) => ['t' + key(i, j), 'i' + key(i, j)]);
+    this.queue = this.simulationOnly
+      ? want.filter(([i,j])=>Math.abs(i-this.ci)<=1 && Math.abs(j-this.cj)<=1).map(([i,j])=>'t'+key(i,j))
+      : want.flatMap(([i, j]) => ['t' + key(i, j), 'i' + key(i, j)]);
     this.pump();
   }
 
@@ -281,7 +312,7 @@ export class World {
     const k = key(i, j);
     if (!this.landFrom || this.landTiles.has(k)) return;
     this.landTiles.set(k, null);
-    const g = await landGrid(this.box(i, j), this.tw, this.th, LAND_Z, this.landFrom).catch(() => null);
+    const g = await landGrid(this.box(i, j), this.tw, this.th, LAND_Z, this.waterTile).catch(() => null);
     if (this.disposed) return;
     if (!g) return; // none to be had: heights alone decide here
     this.landTiles.set(k, g);
@@ -345,6 +376,7 @@ export class World {
     this.cj += dj;
     shiftGrid(this.elev, this.W, this.H, 1, di * this.tw, -dj * this.th, -30);
     shiftGrid(this.land, this.W, this.H, 1, di * this.tw, -dj * this.th, 0);
+    this.painted = 0x1ff; // every slot moved
     this.ctx.drawImage(this.canvas, -di * this.iw, dj * this.ih);
     for (let y = -1; y <= 1; y++)
       for (let x = -1; x <= 1; x++) {
@@ -415,13 +447,17 @@ export class World {
     if (image) {
       const img = this.imgs.get(k);
       const x = col * this.iw, y = row * this.ih;
-      if (img) this.ctx.drawImage(img, x, y, this.iw, this.ih);
+      if (img) {
+        this.ctx.drawImage(img, x, y, this.iw, this.ih);
+        this.painted |= 1 << (row * 3 + col);
+      }
       else {
         const c = this.coarseFor(i, j, this.coarseImg);
         if (c) {
           const [bi, bj, bm] = c;
           const sx = ((i - (bi - 1)) * bm.width) / 3, sy = ((bj + 1 - j) * bm.height) / 3;
           this.ctx.drawImage(bm, sx, sy, bm.width / 3, bm.height / 3, x, y, this.iw, this.ih);
+          this.painted |= 1 << (row * 3 + col);
         }
       }
     }
@@ -473,7 +509,7 @@ export class World {
     for (let row = 0; row < 3; row++)
       for (let col = 0; col < 3; col++) {
         const k = key(this.ci - 1 + col, this.cj + 1 - row);
-        out.push(this.src ? (this.sampled.get(k)?.complete ? 1 : 0) : this.full.has(k) && this.imgs.has(k) ? 1 : 0);
+        out.push(this.src ? (this.sampled.get(k)?.complete ? 1 : 0) : this.full.has(k) && (this.simulationOnly || this.imgs.has(k)) ? 1 : 0);
       }
     return out;
   }
@@ -493,5 +529,6 @@ export class World {
     this.disposed = true;
     this.queue = [];
     this.workers.dispose();
+    for (const m of [this.imgs,this.coarseImg]) { for (const img of m.values()) img?.close(); m.clear(); }
   }
 }

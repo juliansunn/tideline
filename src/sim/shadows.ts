@@ -143,6 +143,7 @@ export class SunShadow {
       const w = m.matrixWorld.elements;
       key = mix(mix(mix(mix(mix(key, m.id), w[12] * 10), w[13] * 10), w[14] * 10), w[0] * 1e3 + w[2] * 1e4);
       key = mix(key, (g as THREE.InstancedBufferGeometry).instanceCount ?? 0);
+      key = mix(key, g.drawRange.start); // tree level changed
       const u = (m.material as THREE.RawShaderMaterial).uniforms;
       if (u?.uFade) key = mix(key, u.uFade.value * 100);
       if (u?.uFadeR) key = mix(mix(key, u.uFadeR.value.x), u.uFadeR.value.y);

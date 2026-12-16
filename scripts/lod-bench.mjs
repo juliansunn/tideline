@@ -91,7 +91,7 @@ async function run(browser, r) {
   if (CPU > 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
   if (PROFILE) { await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', { interval: 500 }); await cdp.send('Profiler.start'); }
   const t0 = Date.now();
-  await page.goto(BASE + '/explore/' + r.at + `?terrain=${TERRAIN}&debug`, { timeout: 120000 });
+  await page.goto(BASE + '/explore/' + r.at + `?terrain=${TERRAIN}&debug${argv.includes('--stream') ? '&runtime=stream' : ''}`, { timeout: 120000 });
   // The first view: when the loading screen lifts (the quadtree waits for its coarse levels).
   await page.waitForFunction(() => window.__tideline?.scene?.farField && window.__tlStats && window.__tideline.scene.firstViewReady, null, { timeout: 120000 });
   const firstView = (Date.now() - t0) / 1000;

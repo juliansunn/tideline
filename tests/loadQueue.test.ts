@@ -44,3 +44,30 @@ describe('LoadQueue', () => {
     expect(started.sort()).toEqual(['a1', 'b1']);
   });
 });
+
+it('coalesces active work, frees the slot after a synchronous failure', async () => {
+  const q = new LoadQueue(1,1);
+  const gate = Promise.withResolvers<number>();
+  const a = q.add('same','host',()=>3,()=>gate.promise);
+  await tick();
+  expect(q.add('same','host',()=>3,async()=>9)).toBe(a);
+  gate.resolve(4);
+  await expect(a).resolves.toBe(4);
+  await expect(q.add('fail','host',()=>3,()=>{throw Error('failed')})).rejects.toThrow('failed');
+  expect(q.inFlight).toBe(0);
+});
+
+it('cancels an obsolete active request and permits an immediate reversal', async () => {
+  const q = new LoadQueue(1,1);
+  let wanted=true;
+  const a=q.add('focus','host',()=>wanted?3:null,signal=>new Promise((_,reject)=>{
+    signal.addEventListener('abort',()=>reject(signal.reason));
+  }),true);
+  await tick();
+  wanted=false;
+  q.pump();
+  const b=q.add('focus','host',()=>5,async()=>42,true);
+  await expect(a).rejects.toBeInstanceOf(Cancelled);
+  await expect(b).resolves.toBe(42);
+  expect(q.dropped).toBe(1);
+});

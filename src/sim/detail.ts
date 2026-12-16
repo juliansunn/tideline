@@ -9,7 +9,7 @@
 // first; trees only on the tiles next to the camera target.
 
 import * as THREE from 'three';
-import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { COMMON } from './shaders';
 import { overtureTile } from './overture';
 import { fetchCanopy } from './canopy';
@@ -17,7 +17,7 @@ import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type Buil
 import type { Scene } from './scene';
 import { stats } from './stats';
 import { Cancelled, hostOf, loads } from './loadQueue';
-import { GROUND_MAP_GLSL } from './groundMap';
+import { DETAIL_MAX, GROUND_MAP_GLSL } from './groundMap';
 import { budget, lowMemory } from './budget';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 
@@ -40,7 +40,7 @@ const THIN_RAMP = 0.1;
 /** Seconds a new tile takes to rise in. */
 const FADE_S = 1.0;
 /** Shown below DETAIL_MAX camera distance (settling into the ground photo over the last DETAIL_FADE m). */
-export const DETAIL_MAX = 5000;
+export { DETAIL_MAX };
 const DETAIL_FADE = 2000;
 const D = Math.PI / 180;
 
@@ -531,7 +531,25 @@ const shapes = () => (treeShapes ??= (() => {
     lumpy(new THREE.IcosahedronGeometry(0.2, 1), 0.15, 2).translate(0.17, 0.55, 0.08),
     lumpy(new THREE.IcosahedronGeometry(0.19, 1), 0.15, 3).translate(-0.12, 0.6, -0.16),
   ]);
-  return [mergeTree(trunk, tiers), mergeTree(trunk, lobes)];
+  // Preserve all three tiers and lobes at distance. Share one index buffer
+  // and one set of instance attributes across both levels of each tree.
+  const stem = new THREE.CylinderGeometry(0.035, 0.055, 0.35, 3, 1, true).translate(0, 0.175, 0);
+  const farTiers = mergeGeoms([
+    new THREE.ConeGeometry(0.36, 0.5, 6, 1, true).translate(0, 0.45, 0),
+    new THREE.ConeGeometry(0.28, 0.42, 6, 1, true).translate(0, 0.68, 0),
+    new THREE.ConeGeometry(0.18, 0.34, 6, 1, true).translate(0, 0.88, 0),
+  ]);
+  const farLobes = mergeGeoms([
+    new THREE.IcosahedronGeometry(0.35).scale(1, 0.8, 1).translate(0, 0.62, 0),
+    new THREE.IcosahedronGeometry(0.22).translate(0.17, 0.55, 0.08),
+    new THREE.IcosahedronGeometry(0.21).translate(-0.12, 0.6, -0.16),
+  ]);
+  return [tiers, lobes].map((crown, i) => {
+    const full = mergeTree(trunk, crown);
+    const shape = mergeGeometries([full, mergeTree(stem, i ? farLobes : farTiers)]);
+    shape.userData.fullIndices = full.index!.count;
+    return shape;
+  });
 })());
 
 const NO_MAP = { uGround: { value: null }, uGOn: { value: 0 }, uGSize: { value: 2 } };
@@ -611,7 +629,7 @@ export class Detail {
     if (ring == null || !far) return null;
     const [ax, az] = far.toLocal(lonOf(x), latOf(y)), [bx, bz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
     // The block around the eye goes ahead of distant terrain: its vector tiles are small and they're what you look at.
-    return 200 - 25 * ring + (ring <= 1 ? 150 : 0) + this.scene.viewPriority(ax, az, bx, bz, 600);
+    return (this.scene.streaming && ring <= 1 ? 740 : 200) - 25 * ring + (ring <= 1 ? 150 : 0) + this.scene.viewPriority(ax, az, bx, bz, 600);
   }
   /** Fetch through the shared queue. */
   private queued<T>(kind: string, x: number, y: number, url: string, get: () => Promise<T>, host = hostOf(url), bias = 0) {
@@ -842,7 +860,8 @@ export class Detail {
       const b = out.buildings;
       g.setAttribute('position', new THREE.BufferAttribute(b.position, 3));
       g.setAttribute('normal', new THREE.BufferAttribute(b.normal, 3, true));
-      g.setAttribute('color', new THREE.Float16BufferAttribute(b.color, 3));
+      // (three's Float16BufferAttribute would copy the array first)
+      g.setAttribute('color', Object.assign(new THREE.BufferAttribute(b.color, 3), { isFloat16BufferAttribute: true }));
       g.setAttribute('facade', new THREE.BufferAttribute(b.facade, 2));
       g.setAttribute('aGround', new THREE.BufferAttribute(b.aGround, 1));
       g.setAttribute('aAnchor', new THREE.BufferAttribute(b.aAnchor, 2));
@@ -884,6 +903,7 @@ export class Detail {
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
+      mesh.userData.pole = true;
       group.add(mesh);
     }
     if (out.lamps) {
@@ -922,10 +942,29 @@ export class Detail {
       gpuOnly(g, tileSphere);
       g.instanceCount = n;
       g.userData.full = n;
+      g.userData.fullIndices = shape.userData.fullIndices;
+      g.setDrawRange(0, g.userData.fullIndices);
+      // Waterfront tiles often extend far past the actual canopy.
+      const bounds = new THREE.Box2();
+      const point = new THREE.Vector2();
+      for (let i = 0; i < n; i++) bounds.expandByPoint(point.set(t.aInst[i * 4], t.aInst[i * 4 + 2]));
+      g.userData.canopy = bounds;
       const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide, this.treeR);
       treeMats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
+      // The mirror is downsampled and blurred by several mip levels.
+      // Keep nearby silhouettes, restore the main range before any other pass.
+      const full = g.userData.fullIndices;
+      const mirror = this.scene.shared.uReflPass;
+      let swapped = false;
+      mesh.onBeforeRender = () => {
+        swapped = mirror.value === 1 && g.drawRange.start === 0 && g.userData.coarseMirror;
+        if (swapped) g.setDrawRange(full, g.index!.count - full);
+      };
+      mesh.onAfterRender = () => {
+        if (swapped) g.setDrawRange(0, full);
+      };
       mesh.userData.caster = 'tile';
       group.add(mesh);
     });
@@ -1022,26 +1061,42 @@ export class Detail {
       const [px, pz] = far.toLocal(lon0, lat0);
       // Off screen: not drawn (still kept, and fading in as if it were).
       const [qx, qz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
-      const top = (Math.max(...t.probe) + 250) * s.exag;
+      const highest = Math.max(...t.probe);
+      const top = (highest + 250) * s.exag;
       // Wholly past the fade: nothing of it would show.
       const ey = s.eyePos();
       const near = Math.hypot(Math.max(Math.min(px, qx) - ey.x, 0, ey.x - Math.max(px, qx)), Math.max(Math.min(pz, qz) - ey.z, 0, ey.z - Math.max(pz, qz)));
       t.group.visible = near < this.buildR.value.y && s.inView(px - 20, -50, pz - 20, qx + 20, top, qz + 20);
       const night = (s.shared.uNight.value as number) > 0.02;
+      // TREE_VS fades ranks *below* share. At or above share they already
+      // have zero size. Horizontal range also bounds the mirrored eye's
+      // distance. Leave a margin at the tile edge for placement rounding.
+      const range = Math.max(1, near - 20);
+      // Retain the altitude estimate and its margin for high passes over
+      // hills where the sparse height probes can miss a summit.
+      const above = Math.max(0, ey.y - highest * s.exag);
+      const share = Math.min(1, Math.max(THIN_MIN, s.thinD / range),
+        Math.max(THIN_MIN, s.thinD / Math.max(1, Math.hypot(near, above))) + THIN_RAMP);
       for (const c of t.group.children) {
+        const g = (c as THREE.Mesh).geometry as THREE.InstancedBufferGeometry;
         if (c.userData.lamp) c.visible = night;
-        else if ((c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry) c.visible = near < this.treeR.value.y;
-      }
-      // Draw only the share of trees the nearest point of the tile keeps (TREE_VS).
-      if (t.group.visible && t.trees) {
-        const e = s.eyePos();
-        const dx = Math.max(Math.min(px, qx) - e.x, 0, e.x - Math.max(px, qx)), dz = Math.max(Math.min(pz, qz) - e.z, 0, e.z - Math.max(pz, qz));
-        const dy = Math.max(0, e.y - Math.max(...t.probe) * s.exag);
-        const share = Math.min(1, Math.max(THIN_MIN, s.thinD / Math.max(1, Math.hypot(dx, dz, dy))) + THIN_RAMP);
-        t.group.traverse((o) => {
-          const g = (o as THREE.Mesh).geometry as THREE.InstancedBufferGeometry | undefined;
-          if (g?.isInstancedBufferGeometry && g.userData.full) g.instanceCount = Math.min(g.userData.full, Math.ceil(g.userData.full * share));
-        });
+        else if (c.userData.pole) c.visible = range < POLE_FAR && near < this.treeR.value.y;
+        else if (g?.isInstancedBufferGeometry) {
+          c.visible = near < this.treeR.value.y;
+          if (!g.userData.full || !c.visible) continue;
+          const bounds = g.userData.canopy as THREE.Box2;
+          const sx = far.scale.x / t.scale[0], sz = far.scale.y / t.scale[1];
+          const dx = Math.max(px + bounds.min.x * sx - ey.x, 0, ey.x - px - bounds.max.x * sx);
+          const dz = Math.max(pz + bounds.min.y * sz - ey.z, 0, ey.z - pz - bounds.max.y * sz);
+          const distance = Math.max(1, Math.hypot(dx, dz) - 1);
+          g.instanceCount = Math.ceil(g.userData.full * Math.min(share, Math.max(THIN_MIN, s.thinD / distance)));
+          // Hysteresis around 1.5 m per pixel avoids toggling in a hover.
+          const footprint = distance * s.shared.uPixelAngle.value;
+          g.userData.coarseMirror = footprint > (g.userData.coarseMirror ? 0.45 : 0.55);
+          const coarse = footprint > (g.drawRange.start ? 1.3 : 1.6);
+          const count = g.userData.fullIndices;
+          g.setDrawRange(coarse ? count : 0, coarse ? g.index!.count - count : count);
+        }
       }
       t.group.position.set(px, 0, pz);
       t.group.scale.set(far.scale.x / t.scale[0], 1, far.scale.y / t.scale[1]);
@@ -1178,7 +1233,7 @@ export class Detail {
         t.treeFade = old.trees && !(replaced && t.trees) ? old.treeFade : 0;
         if (replaced && t.trees && old.trees && old.group.visible && old.treeFade > 0) {
           // Cross-fade rather than all vanishing and regrowing: the old trees shrink as the new grow.
-          for (const c of old.group.children) c.visible = (c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry && !c.userData.lamp;
+          for (const c of old.group.children) c.visible = !!(c as THREE.Mesh).geometry?.userData.full;
           for (const m of old.mats) m.uniforms.uFade.value = 0;
           this.leaving.push({ k, t: old, f: old.treeFade });
           stats.note('detail-rebuild', 0);

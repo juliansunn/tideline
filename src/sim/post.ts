@@ -107,6 +107,13 @@ export class Post {
     this.scene.add(this.quad);
   }
 
+  warm() {
+    for (const material of [this.down, this.up, this.final]) {
+      const mesh = new THREE.Mesh(this.quad.geometry, material);
+      void this.r.compileAsync(mesh, this.cam, this.scene).catch(() => undefined);
+    }
+  }
+
   /** Multisampling of the HDR target (antialiasing); 0 = none. */
   get samples() { return this.hdr.samples; }
   set samples(n: number) {

@@ -1,7 +1,9 @@
+import { streamStartup } from '../stream/startup';
 // The viewer's state and frame loop: tide clock, wave clock, flooding,
 // runup, the "what if" sandbox and HUD text. UI-agnostic: React renders the
 // snapshot this emits and calls its setters.
 
+import { packHeights, type Rect } from './textureEdits';
 import { TideChart } from './chart';
 import { changedRows, erodeLand, MAP_OCEAN, findOceanSeeds, flood, guardBelow, INTERTIDAL, markIntertidal, SHORE_BUFFER_M, reachMask, MAX_SWASH_M, WATER, type FloodGuard, type FloodScratch } from './flood';
 import { shiftGrid } from './shift';
@@ -12,7 +14,7 @@ import { attachOrbit } from './orbit';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
 import { Scene, type Quality } from './scene';
 import { moonPhase } from './astro';
-import { CLEAR, blendWind, litShare, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
+import { CLEAR, blendWind, litShare, moonPhaseName, moonPosition, nextSunEvent, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import { Governor } from './governor';
 import { Jobs } from './jobs';
@@ -57,8 +59,8 @@ export type QualityMode = 'auto' | 0 | 1 | 2;
  *  size (share of the drawing buffer, 0 off) / every rfN frames; aa: MSAA on. */
 type Rung = { dpr: number; waterGrid: number; thinD: number; sh: number; shN: number; rf: number; rfN: number; aa: boolean; bloom: boolean };
 const LADDER: Rung[] = [
-  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 1, rf: 0.75, rfN: 1, aa: true, bloom: true },
-  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 2, rf: 0.75, rfN: 1, aa: true, bloom: true },
+  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 1, rf: 0.75, rfN: 2, aa: true, bloom: true },
+  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 2, rf: 0.75, rfN: 2, aa: true, bloom: true },
   { dpr: 1.0, waterGrid: 400, thinD: 850, sh: 1024, shN: 2, rf: 0.5, rfN: 2, aa: true, bloom: true },
   { dpr: 1.0, waterGrid: 380, thinD: 800, sh: 1024, shN: 3, rf: 0.5, rfN: 2, aa: true, bloom: true },
   { dpr: 0.88, waterGrid: 340, thinD: 750, sh: 1024, shN: 3, rf: 0.4, rfN: 2, aa: true, bloom: true },
@@ -230,6 +232,7 @@ export class Engine {
   private lat: number;
   private lon: number;
   private lightPending = false;
+  private lightQueued = false;
   private litKey: [number, number, number] = [0, 1, 0];
   private qualityMode: QualityMode = 'auto';
   private qualityLevel = 0;
@@ -346,12 +349,13 @@ export class Engine {
     }
     this.updateSky();
     this.requestLight();
-    // Link the shaders off the first frame's critical path, then start.
-    scene.precompile().then(() => {
+    const start = () => {
       if (this.disposed) return;
       this.prev = performance.now();
       this.raf = requestAnimationFrame(this.frame);
-    });
+    };
+    if (scene.streaming) this.cleanups.push(streamStartup(scene, start));
+    else void scene.precompile().then(start);
   }
 
   private disposed = false;
@@ -404,15 +408,15 @@ export class Engine {
     this.updateSky();
   }
 
-  imageryChanged() {
-    this.scene.imageryChanged();
+  imageryChanged(slots: number) {
+    this.scene.imageryChanged(slots);
   }
 
   /** The elevation array changed in place: re-derive everything built on it. */
   terrainChanged() {
     const { width, height, cell_m } = this.info.terrain;
     this.refreshLand();
-    this.scene.elevChanged();
+    const edit = this.scene.elevChanged();
     // With a worker, it re-derives the wave grid from the heights it's sent
     // (postTerrain); same size, so this.waveGrid's dimensions stay right.
     if (!this.worker) this.waveGrid = downsample(this.elev, width, height, cell_m, this.waveFactor, this.land);
@@ -420,11 +424,12 @@ export class Engine {
     this.bakeId++;
     this.bakePending = false;
     this.bakedKey = '';
+    // Invalidate the old result, but let it finish before queuing another
+    // expensive lighting job behind the worker's floods and wave bakes.
     this.lightId++;
-    this.lightPending = false;
     if (this.worker) {
       // The worker re-derives seeds, the high-tide reach and the flood.
-      this.postTerrain();
+      this.postTerrain(edit);
       this.updateFlood(true);
     } else {
       this.seeds = findOceanSeeds(this.elev, width, height, this.seaBelow, this.guard);
@@ -863,8 +868,7 @@ export class Engine {
           this.requestBake();
         } else if (m.kind === 'light') {
           if (m.id === this.lightId) this.scene.setLight(m.map as LightMap);
-          this.lightPending = false;
-          this.requestLight(false);
+          this.finishLight();
         }
       };
       this.worker.onerror = (err) => {
@@ -873,12 +877,11 @@ export class Engine {
         this.workerHasTerrain = false;
         this.fields = [null, null, null];
         this.floodPending = false;
+        this.lightPending = this.lightQueued = false;
         this.terrainChanged();
         this.bakePending = false;
         this.bakedKey = '';
         this.requestBake();
-        this.lightPending = false;
-        this.requestLight();
       };
     } catch {
       this.worker = null;
@@ -939,9 +942,16 @@ export class Engine {
     this.scene.setFocus(focus, (h) => surfRange(h / 0.3048));
   }
 
+  private finishLight() {
+    this.lightPending = false;
+    const force = this.lightQueued;
+    this.lightQueued = false;
+    if (!this.disposed) this.requestLight(force);
+  }
+
   /** Re-bake shadows for the current key light (sun or moon). Keeps at most one bake in flight. */
   private requestLight(force = true) {
-    if (this.lightPending) return;
+    if (this.lightPending) { this.lightQueued ||= force; return; }
     const k = this.scene.sky.key;
     const d = k[0] * this.litKey[0] + k[1] * this.litKey[1] + k[2] * this.litKey[2];
     if (!force && d > Math.cos((1.5 * Math.PI) / 180)) return;
@@ -954,8 +964,8 @@ export class Engine {
     if (this.worker) this.worker.postMessage({ type: 'light', id, ...args, elev: this.workerHasTerrain ? undefined : this.elev });
     else
       this.lightTimer = window.setTimeout(() => {
-        this.scene.setLight(bakeLight(args.elev, width, height, cell_m, args.exag, sun));
-        this.lightPending = false;
+        if (id === this.lightId) this.scene.setLight(bakeLight(args.elev, width, height, cell_m, args.exag, sun));
+        this.finishLight();
       }, 0);
   }
 
@@ -1025,15 +1035,16 @@ export class Engine {
     }
   }
 
+  private sunEvent: ReturnType<typeof nextSunEvent> | null = null;
   private sunText(): string {
-    const { hm } = this.fmt;
-    const alt = (t: number) => sunPosition(t, this.lat, this.lon).alt;
-    const up = alt(this.t) > -0.83;
-    for (let dt = 600; dt <= 26 * 3600; dt += 600) {
-      const a = alt(this.t + dt);
-      if (up ? a <= -0.83 : a > -0.83) return `${up ? 'Sunset' : 'Sunrise'} ${hm.format(new Date((this.t + dt) * 1000))}`;
+    // The engine's sun coordinates are fixed. Reuse the event while
+    // playing forward, and format in the latest station time zone.
+    let e = this.sunEvent;
+    if (!e || this.t < e.from || this.t >= (e.at ?? e.from + 600)) {
+      this.sunEvent = e = nextSunEvent(this.t, this.lat, this.lon);
     }
-    return up ? 'Sun up all day' : 'Sun down all day';
+    if (e.at === null) return e.up ? 'Sun up all day' : 'Sun down all day';
+    return `${e.up ? 'Sunset' : 'Sunrise'} ${this.fmt.hm.format(e.at * 1000)}`;
   }
 
   private recomputeRunup() {
@@ -1041,17 +1052,24 @@ export class Engine {
     this.runup = live.length ? stockdon(combinedHs(live) * this.shelter, peakPeriod(live), this.slope).r2 : 0;
   }
 
-  /** Give the worker a copy of the heights (it floods and bakes light from it). */
-  private postTerrain() {
+  private workerLandVer = -1;
+  /** Start with a full grid. Subsequent edits use the same bounds as the
+   * GPU upload. A land-only change needs no new elevation samples. */
+  private postTerrain(edit?: Rect | null) {
     if (!this.worker) return;
-    const { width, height } = this.info.terrain;
-    const elev = this.elev.slice();
-    const g = this.guard;
-    this.terrainVer++;
-    // Fresh copies, so moved rather than copied again.
-    const map = this.land?.slice() ?? null, land = g?.land.slice() ?? null, core = g?.core.slice() ?? null;
-    const moved = [elev, map, land, core].filter((a) => a !== null).map((a) => a.buffer);
-    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, map, land, core, guardBelow: g?.below ?? 0, width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, moved);
+    const { width, height, cell_m } = this.info.terrain;
+    const patch = edit && (edit.x1 - edit.x0) * (edit.y1 - edit.y0) < width * height ? edit : null;
+    const elev = patch ? packHeights(this.elev, width, patch) : edit === null ? null : this.elev.slice();
+    const newLand = this.workerLandVer !== this.landVer || !this.workerHasTerrain;
+    // The flood guard and wave grid read the same land map.
+    const map = newLand ? this.land?.slice() ?? null : undefined;
+    const core = newLand ? this.landCore?.slice() ?? null : undefined;
+    const moved = [elev, map, core].filter(a => a != null).map(a => a.buffer);
+    this.worker.postMessage({
+      type: 'terrain', ver: ++this.terrainVer, elev, patch, map, core, guardBelow: this.guard?.below ?? 0,
+      width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: cell_m, waveFactor: this.waveFactor,
+    }, moved);
+    this.workerLandVer = this.landVer;
     this.workerHasTerrain = true;
   }
 
@@ -1272,7 +1290,13 @@ export class Engine {
    *  the view settles back once the ground falls away. */
   private followGround(dt: number) {
     const scene = this.scene, cam = scene.camera, exag = scene.exag;
-    const at = (x: number, z: number) => Math.max(scene.groundAt(x, z) ?? 0, this.level);
+    // A continental parent can be hundreds of metres too high on a coast.
+    // Fixed-altitude mode would retain that error for the entire visit.
+    // Use the simulation DEM (initially the local sketch) inside its window.
+    const at = (x: number, z: number) => {
+      const dem = scene.streaming && scene.quadTerrain ? scene.elevationAtWorld(x, z) : null;
+      return Math.max(dem ?? scene.groundAt(x, z) ?? 0, this.level);
+    };
     const ease = (cur: number | null, want: number, tau: number) => (cur === null || dt <= 0 ? want : cur + (want - cur) * (1 - Math.exp(-dt / tau)));
     const [tx, , tz] = cam.target;
     const r = Math.min(cam.distance * 0.15, 4000);
