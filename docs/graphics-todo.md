@@ -57,26 +57,36 @@ targets and [benchmark notes](bench/README.md) for results.
   measured MSAA on/off at the same resolution. See the [Tahoe run](bench/clouds.md#streamed-lake-tahoe).
   The timings varied too much to change the antialiasing defaults.
 
+## Tile transitions and GPU timing on `visual/gpu-timing`
+
+- [x] Blend cliff lighting during tile arrivals and shade nearby trees
+  as their crowns grow. See [motion checks](bench/clouds.md#cliff-and-canopy-transitions).
+- [x] Isolate MSAA and mirror depth work on desktop with GPU timers.
+  [Tahoe results](bench/clouds.md#tahoe-gpu-timing) show no consistent
+  win from dropping the final depth resolve. Live MSAA stays unchanged.
+- [x] Match the five-level bloom chain and final colour pass in WebGPU
+  against WebGL2. See [HDR parity](webgpu-renderer.md).
+
 ## Next steps in priority order
 
 1. [ ] Repeat the matched cases on a physical phone and an idle desktop.
    Targets remain 60 fps desktop, 30 fps phone and full detail within 5 s.
-2. [ ] Profile the mirror depth copy on mobile GPUs. Check cliffs and trees in
-   motion at tile transitions. Keep the current cloud sample caps for now.
+2. [ ] Profile the mirror depth copy on mobile GPUs. Check real tile swaps
+   in a streamed flight over forested cliffs. Keep the current cloud sample caps for now.
 3. [ ] The [surf benchmark](bench/README.md) attributes 12–14 ms to
-   antialiasing at 2× High. Isolate GPU cost from frame delivery and
-   streaming before changing `post.ts`. The temporal
+   antialiasing at 2× High. Repeat the isolated GPU comparison at
+   the surf camera before changing `post.ts`. The temporal
    prototype improved most synthetic edges but slightly worsened the
    fastest upscaled pan. Test depth history, camera cuts, world shifts and
    motion masks for water, rain and clouds before enabling it live.
-4. [ ] Extend [WebGPU parity testing](webgpu-renderer.md) to sky, water and
-   the HDR chain. Only the final color pass has matched WebGL2 so far.
+4. [ ] Extend [WebGPU parity testing](webgpu-renderer.md) to sky and water
+   feeding the HDR chain.
    Compare frame time and upload stalls before deciding on migration.
 
 ## Reproduce locally
 
 Run from the repository root with Node 24, Chrome and dependencies installed.
-The last five checks run independently of the Next development server.
+The last six checks run independently of the Next development server.
 
 ```sh
 npm run typecheck
@@ -84,6 +94,7 @@ npm test -- --maxWorkers=2
 node scripts/cloud-check.mjs /tmp/layer.png
 node scripts/cloud-check.mjs /tmp/volume.png --volume
 node scripts/material-check.mjs /tmp/buildings.png
+node scripts/cliff-check.mjs check-out/cliff
 node scripts/temporal-check.mjs
 node --experimental-transform-types scripts/webgpu-post.mjs
 ```

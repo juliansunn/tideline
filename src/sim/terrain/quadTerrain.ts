@@ -230,6 +230,13 @@ in vec2 vUV;
 in vec3 vPos;
 in float vH;
 uniform vec2 uCell;      // local metres per height texel, east and south
+uniform float uAppear;
+uniform sampler2D uParT;
+uniform vec3 uParR;
+uniform float uFrom;
+uniform sampler2D uFromT;
+uniform vec3 uFromR;
+uniform vec3 uFromA;
 uniform sampler2D uImgT;
 uniform vec3 uImgR;
 uniform float uHasImg;
@@ -257,6 +264,24 @@ vec3 ramp(float e) {
   return mix(vec3(0.40, 0.46, 0.32), vec3(0.52, 0.48, 0.40), clamp((e - 50.0) / 900.0, 0.0, 1.0));
 }
 float lum(vec3 c) { return max(c.r, max(c.g, c.b)); }
+vec3 landNormal(sampler2D heights, vec2 uv, vec2 cell) {
+  float s = 1.0 / ${TILE_PX.toFixed(1)};
+  float dx = (texE(heights, uv + vec2(s, 0.0)) - texE(heights, uv - vec2(s, 0.0))) * uExag / (2.0 * cell.x);
+  float dz = (texE(heights, uv + vec2(0.0, s)) - texE(heights, uv - vec2(0.0, s))) * uExag / (2.0 * cell.y);
+  return normalize(vec3(-dx, 1.0, -dz));
+}
+vec3 arrivingNormal(vec2 uv) {
+  vec3 n = landNormal(uElevT, uv, uCell);
+  // Match the previous tile's lighting and rock coverage while the mesh
+  // grows in. No extra height reads on settled or shared-height tiles.
+  if (uAppear <= 0.0) return n;
+  vec3 rect = uFrom > 0.5 ? vec3(uFromR.xy + uFromA.xy * uFromR.z, uFromA.z * uFromR.z) : uParR;
+  if (rect.z == uElevR.z) return n;
+  vec2 oldUV = rect.xy + vUV * rect.z;
+  vec2 cell = uCell * (uElevR.z / rect.z);
+  vec3 old = uFrom > 0.5 ? landNormal(uFromT, oldUV, cell) : landNormal(uParT, oldUV, cell);
+  return normalize(mix(n, old, uAppear));
+}
 void main() {
   if (masked(vUV)) discard;
   vec3 view = uEye - vPos;
@@ -274,10 +299,7 @@ void main() {
     vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
     col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, e);
   } else {
-    float s = 1.0 / ${TILE_PX.toFixed(1)};
-    float dx = (texE(uElevT, euv + vec2(s, 0.0)) - texE(uElevT, euv - vec2(s, 0.0))) * uExag / (2.0 * uCell.x);
-    float dz = (texE(uElevT, euv + vec2(0.0, s)) - texE(uElevT, euv - vec2(0.0, s))) * uExag / (2.0 * uCell.y);
-    vec3 n = normalize(vec3(-dx, 1.0, -dz));
+    vec3 n = arrivingNormal(euv);
     vec3 albedo = ramp(e);
     vec3 img = vec3(0.0);
     float has = 0.0;
