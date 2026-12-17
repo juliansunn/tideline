@@ -149,7 +149,7 @@ example ≤2 ms of uploads and ≤1 ms of decode-to-GPU per frame).
 LOD choices are hard-coded distances, each on its own curve:
 
 - `STREAM_MAX` 25 km, `NEAR_MAX` 45 km
-- `WAVES_NEAR`/`WAVES_FAR` 700 m–1.6 km
+- `WAVES_NEAR`/`WAVES_FAR` 400 m–1 km
 - `TILE_NEAR_M`/`TILE_FAR_M`
 - ring `maxD`, `thinD`, close-up "where magnified"
 

@@ -479,6 +479,26 @@ gradient. Same page, shaders swapped back and forth, median ms before / after:
 | Wharf, @2x, runtime=stream | 94-101 | 87-90 |
 | 6 m surf at the beach, @2x | 157-170 | 149-163 |
 
-In big surf nearly every pixel still runs waves() (about 50 ms) and foam
-(about 20 ms): that is the next target. Absolute times move between runs, so
-compare within a row only.
+Absolute times move between runs, so compare within a row only.
+
+### Big surf and the near edge of the wave mesh (2026-12-16)
+
+Breakers now interpolate the mesh's wave surface too, except where waves are
+short of grid cells and at the waterline. 6 m swell, @2x, fixed High, current
+viewer, per-pixel waves versus interpolated, median ms:
+
+| View | Before | After |
+| --- | --- | --- |
+| At the beach (eye 53 m) | 64, 105-115 | 77-86 |
+| Off the wharf | 105-114 | 97-103 |
+| Above the bay (eye 720 m) | 127-146 | 120-131 |
+
+Waves now fade out between 400 and 1,000 m up (was 700 to 1,600). Turning
+them off altogether took 720 m from 121-144 to 85-100 ms, and 1,400 m from
+114-120 to 92-95 ms. At 720 m they are still partly on. With the water hidden, the town
+is about 60 ms of the 720 m view: that is the next target.
+
+The mesh was laid out on the flat sea, so tall crests near a low eye lifted
+its near edge into view (a dark wedge, up to 7.7% of the screen).
+`gridBottom()` in scene.ts starts it closer. 96 checks, four views in both
+viewers: nothing missing.

@@ -139,7 +139,8 @@ vec2 seaSink(vec2 xz) {
   if (depth <= 0.0) return vec2(0.0);
   float a = 0.0;
   for (int i = 0; i < 3; i++) a += min(0.45 * depth, 1.2 * uSwell[i].x) * uSwell[i].w;
-  if (a <= 0.0) return vec2(0.0);
+  // (No waves, calm or high up: still under the flat water, and stray ground
+  // still pushed down, or it shows through as shards.)
   float edgeK = uWaterEdge > 0.0 ? smoothstep(0.0, uWaterEdge, inside) : 1.0;
   return vec2((1.5 * a * uWaveExag + min(depth, 0.5)) * edgeK, smoothstep(0.5, 2.0, depth) * edgeK);
 }

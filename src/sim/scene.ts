@@ -54,6 +54,18 @@ function gridBlock(cols: number, i0: number, i1: number, j0: number, j1: number)
   return g;
 }
 
+/** Where the water's screen-projected grid starts, as NDC below the centre
+ *  (the top and sides have 12% to spare). It's laid out on the flat sea, so
+ *  crests that reach well up toward a low eye lift its near edge into view:
+ *  start it at the flat point under what the screen's bottom edge sees at
+ *  crest height. pitch: down from the horizon (rad); height, crest: scene units. */
+export function gridBottom(pitch: number, tanHalf: number, height: number, crest: number) {
+  const edge = pitch + Math.atan(tanHalf); // the bottom edge's angle below the horizon
+  if (crest <= 0 || height <= 0 || edge <= 0 || edge >= Math.PI / 2) return 1.12;
+  const flat = Math.atan((Math.tan(edge) * height) / Math.max(height - crest, 0.3 * height));
+  return THREE.MathUtils.clamp((1.05 * Math.tan(flat - pitch)) / tanHalf, 1.12, 3);
+}
+
 function gridGeometry(cols: number, rows: number): THREE.BufferGeometry {
   const uv = new Float32Array(cols * rows * 2);
   for (let y = 0; y < rows; y++)
@@ -359,8 +371,8 @@ export class Scene {
   /** Explore: waves are for when you're near the water. Full below
    *  WAVES_NEAR (m above ground or sea), gone by WAVES_FAR; flying higher,
    *  the sea is a calm, cheap surface (a coarse grid, no bakes). */
-  static readonly WAVES_NEAR = 700;
-  static readonly WAVES_FAR = 1600;
+  static readonly WAVES_NEAR = 400;
+  static readonly WAVES_FAR = 1000;
   /** Seconds a window tile takes to blend in (and the window as a whole). */
   static readonly TILE_FADE_S = 1.5;
   /** A window tile this far from the eye (m, 3D) fades over TILE_FADE_FAR_S. */
@@ -550,6 +562,7 @@ export class Scene {
       uChop: { value: 0.1 },
       uGridAngle: { value: 0.01 },
       uGridAspect: { value: 1 },
+      uGridBottom: { value: 1.12 },
       uPixelAngle: { value: 0.001 },
       uRelief: { value: 0 },
       uBase: { value: 0 },
@@ -1449,8 +1462,6 @@ export class Scene {
     u.uBase.value = (this.minElev - 12) * this.exag;
     this.invViewProj.multiplyMatrices(this.view.matrixWorld, this.view.projectionMatrixInverse);
     const tanHalf = Math.tan((this.view.fov * Math.PI) / 360);
-    u.uGridAngle.value = (2 * tanHalf * 1.12) / this.gridRows;
-    u.uGridAspect.value = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight);
     u.uPixelAngle.value = (2 * tanHalf) / Math.max(1, this.canvas.clientHeight);
     const offs = [u.uWaveOff.value, u.uWavePOff.value] as THREE.Vector2[][];
     [[u.uWave0, u.uWave1, u.uWave2], [u.uWaveP0, u.uWaveP1, u.uWaveP2]].forEach((slots, k) =>
@@ -1478,6 +1489,13 @@ export class Scene {
       this.meshes.water.geometry = wantGeom;
       this.gridRows = flat ? FLAT_WATER : this.quality.waterGrid;
     }
+    // The water grid, once the waves' reach this frame is known.
+    const crest = this.swells.reduce((a, s) => a + (s ? 0.8 * s.h : 0), 0) * this.waveFade * this.waveExag * this.exag;
+    const pitch = -Math.asin(THREE.MathUtils.clamp(this.view.getWorldDirection(this.tmpV).y, -1, 1));
+    const bottom = gridBottom(pitch, tanHalf, eye[1] - this.level * this.exag, crest), span = 1.12 + bottom;
+    u.uGridBottom.value = bottom;
+    u.uGridAngle.value = (tanHalf * span) / this.gridRows;
+    u.uGridAspect.value = ((this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight)) * 2.24) / span;
     for (let i = 0; i < 3; i++) {
       const s = this.swells[i];
       if (s && this.waveFade > 0) {

@@ -503,6 +503,7 @@ const float TAU = 6.2831853;
 // Waves at least this many water-grid cells long are smooth enough to
 // interpolate between its vertices.
 const float FINE_CELLS = 8.0;
+const float FINE_CELLS_SURF = 24.0;
 
 vec4 waveTexel(sampler2D s, vec2 uv, vec2 off) {
   uv += off;
@@ -612,7 +613,8 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   float br = smoothstep(0.62, 0.95, ratio);       // breaking now
   float sb = smoothstep(0.9, 1.5, hReal / hb);    // inside the surf zone: bore
   float plunge = br * (1.0 - sb);
-  if (ratio > 0.4 || hReal > 0.6 * hb) s.fine = 1.0; // breaking, or about to
+  // Breaking, or about to: the whitewater's edges need more cells to carry them.
+  if (L < spacing * FINE_CELLS_SURF && (ratio > 0.4 || hReal > 0.6 * hb)) s.fine = 1.0;
   float wx = uWaveExag * lod * wt;
   float av = capped * wx * uExag;
   // Cells per wavelength along the travel direction: how much shape the mesh can carry.
@@ -989,17 +991,20 @@ in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 uniform mat4 uInvViewProj;
+uniform float uGridBottom; // how far down the screen the grid starts (Scene.gridBottom)
 out vec2 vUV;
 out vec3 vPos;
 // The surface here, for the pixels between (WATER_FS).
 out vec4 vTx; // tx, crest
 out vec4 vTz; // tz, steep
-out float vFine;
+out vec4 vSurf; // foam, surf, spray, lip
+out vec2 vFine; // fine, off
 void main() {
+  vSurf = vec4(0.0);
   vTx = vec4(1.0, 0.0, 0.0, 0.0);
   vTz = vec4(0.0, 0.0, 1.0, 0.0);
-  vFine = 1.0;
-  vec2 ndc = (aUV * 2.0 - 1.0) * 1.12;
+  vFine = vec2(1.0, 0.0);
+  vec2 ndc = vec2((aUV.x * 2.0 - 1.0) * 1.12, mix(-uGridBottom, 1.12, aUV.y));
   vec4 a = uInvViewProj * vec4(ndc, -1.0, 1.0);
   vec4 b = uInvViewProj * vec4(ndc, 1.0, 1.0);
   a.xyz /= a.w;
@@ -1024,7 +1029,8 @@ void main() {
       pos += s.disp * windowEdgeK(pos.xz);
       vTx = vec4(s.tx, s.crest);
       vTz = vec4(s.tz, s.steep);
-      vFine = depth < 3.0 ? 1.0 : s.fine;
+      vSurf = vec4(s.foam, s.surf, s.spray, s.lip);
+      vFine = vec2(depth < 0.5 ? 1.0 : s.fine, s.off);
     }
   }
   vUV = uv;
@@ -1037,7 +1043,8 @@ in vec2 vUV;
 in vec3 vPos;
 in vec4 vTx;
 in vec4 vTz;
-in float vFine;
+in vec4 vSurf;
+in vec2 vFine;
 uniform sampler2D uMask;
 uniform float uChop;
 out highp vec4 fragColor;
@@ -1065,15 +1072,15 @@ void main() {
       return;
     }
   }
-  // Open-water swell is smooth over a grid cell, so the vertices' surface is
-  // interpolated: working it out again per pixel was the biggest cost of the
-  // frame. Breakers, shallows and waves only a few cells long still are.
+  // The surface is band-limited to the grid (see addSwell), so the vertices'
+  // is interpolated: working it out again per pixel was the biggest cost of
+  // the frame. The waterline and waves only a few cells long still are.
   Surf s;
-  if (vFine > 0.0) {
+  if (vFine.x > 0.0) {
     // Same spacing as the vertices, so shading matches the geometry.
     s = waves(vUV, xz, depth, gridAt(vec3(xz.x, uLevel * uExag, xz.y)));
   } else {
-    s = Surf(vec3(0.0), vTx.xyz, vTz.xyz, vTx.w, 0.0, 0.0, vTz.w, 0.0, 0.0, 0.0, 0.0);
+    s = Surf(vec3(0.0), vTx.xyz, vTz.xyz, vTx.w, vSurf.x, vSurf.y, vTz.w, vSurf.w, vFine.y, vSurf.z, 0.0);
   }
   vec3 n = normalize(cross(s.tz, s.tx));
   // Underside of an overturning lip: face the viewer. (Not gl_FrontFacing: the
@@ -1148,8 +1155,8 @@ void main() {
     // noises cross) rather than thresholded blobs. Far off, where a pixel
     // spans the net, it averages to a uniform grey-white.
     vec2 fq = xz * 0.22 + drift * uTime * 0.6;
-    float web = pow(1.0 - abs(vnoise(fq) - vnoise(fq * 1.7 + vec2(4.1, 1.3) - drift.yx * uTime * 0.4)), 5.0);
-    web = mix(web, 0.45, smoothstep(0.2, 1.0, foot)); // its lines are ~0.3 m: gone before they alias
+    float web = 0.45; // its lines are ~0.3 m: gone before they alias
+    if (foot < 1.0) web = mix(pow(1.0 - abs(vnoise(fq) - vnoise(fq * 1.7 + vec2(4.1, 1.3) - drift.yx * uTime * 0.4)), 5.0), web, smoothstep(0.2, 1.0, foot));
     float body_ = smoothstep(0.2, 0.65, s.foam * (0.55 + 0.6 * tex));
     float solid = smoothstep(0.55, 0.95, s.foam);
     float whitewater = body_ * mix(0.25 + 0.75 * web, 1.0, solid);
@@ -1158,8 +1165,8 @@ void main() {
     // percent of the sea in a strong breeze), not blotches; far off, a faint whitening.
     vec2 wd = length(uWind) > 0.1 ? normalize(uWind) : vec2(1.0, 0.0);
     vec2 wq = vec2(dot(xz, wd), dot(xz, vec2(-wd.y, wd.x)));
-    float capN = 0.6 * vnoise(wq * vec2(0.22, 0.65) - vec2(uTime * 0.5, 0.0)) + 0.4 * vnoise(wq * vec2(0.55, 1.5) + vec2(3.1, 7.7));
-    capN = mix(capN, 0.5, smoothstep(1.0, 4.0, foot));
+    float capN = 0.5;
+    if (windCaps > 0.0 && foot < 4.0) capN = mix(0.6 * vnoise(wq * vec2(0.22, 0.65) - vec2(uTime * 0.5, 0.0)) + 0.4 * vnoise(wq * vec2(0.55, 1.5) + vec2(3.1, 7.7)), 0.5, smoothstep(1.0, 4.0, foot));
     float windCap = windCaps * smoothstep(0.3, 0.9, crest) * (smoothstep(0.8 - 0.08 * windCaps, 0.92, capN) + 0.12 * smoothstep(1.0, 4.0, foot));
     float whitecap = max(smoothstep(0.075, 0.11, s.steep) * smoothstep(0.7, 0.95, fineN), windCap) * 0.85;
     float shore = 1.0 - smoothstep(0.0, 0.15 + 0.6 * s.surf, depth);
@@ -1169,7 +1176,7 @@ void main() {
     vec3 foamCol = vec3(0.95, 0.97, 0.98) * (uAmbient * 0.95 + uSunColor * (0.5 + 0.45 * ndl)) + vec3(0.04, 0.06, 0.07) * crest;
     col = mix(col, foamCol, foam);
     // Offshore spray: a thin, streaky veil trailing the lips downwind.
-    veil = s.spray * smoothstep(0.25, 0.75, 0.6 * fine + 0.5 * vnoise(xz * 0.6 + uWind * uTime * 0.25)) * 0.7;
+    if (s.spray > 0.0) veil = s.spray * smoothstep(0.25, 0.75, 0.6 * fine + 0.5 * vnoise(xz * 0.6 + uWind * uTime * 0.25)) * 0.7;
     col = mix(col, foamCol * 1.05, veil);
   }
 
