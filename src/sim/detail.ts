@@ -9,7 +9,7 @@
 // first; trees only on the tiles next to the camera target.
 
 import * as THREE from 'three';
-import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { COMMON } from './shaders';
 import { overtureTile } from './overture';
 import { fetchCanopy } from './canopy';
@@ -17,16 +17,21 @@ import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type Buil
 import type { Scene } from './scene';
 import { stats } from './stats';
 import { Cancelled, hostOf, loads } from './loadQueue';
-import { GROUND_MAP_GLSL } from './groundMap';
-import { budget } from './budget';
+import { DETAIL_MAX, GROUND_MAP_GLSL } from './groundMap';
+import { budget, lowMemory } from './budget';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 
 const Z = 14;
 const MAX_TILES = budget.detailTiles;
+/** Past the block, tiles in view out to this ring get the big and tall buildings
+ *  only (lite: no trees, lamps, photos), so a city stays a city towards the haze. */
+const FAR_RING = budget.farRing;
 /** Tiles out to this many from the centre one (7×7 at most). */
 const MAX_RING = budget.detailRing;
 /** Trees out to this many tiles from the centre one (fewer than buildings: there are many more of them). */
 const TREE_RING = Math.min(2, MAX_RING);
+/** Seconds a smaller block must hold before it shrinks (Detail.ringFor). */
+const RING_HOLD = 3;
 /** Trees thin out past scene.thinD (m, set by the quality governor) to at most THIN_MIN of them
  *  (each grown so the canopy keeps its cover: see TREE_VS). */
 const THIN_MIN = 0.2;
@@ -35,7 +40,7 @@ const THIN_RAMP = 0.1;
 /** Seconds a new tile takes to rise in. */
 const FADE_S = 1.0;
 /** Shown below DETAIL_MAX camera distance (settling into the ground photo over the last DETAIL_FADE m). */
-export const DETAIL_MAX = 5000;
+export { DETAIL_MAX };
 const DETAIL_FADE = 2000;
 const D = Math.PI / 180;
 
@@ -44,25 +49,40 @@ const tileY = (lat: number) => Math.floor(((1 - Math.log(Math.tan(lat * D) + 1 /
 const lonOf = (x: number) => (x / 2 ** Z) * 360 - 180;
 const latOf = (y: number) => Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / 2 ** Z))) / D;
 
-// One worker builds tiles in turn (they arrive a few at a time); in place
-// where workers aren't available.
-let worker: Worker | null | undefined;
+// A few workers build tiles side by side (each tile is ~0.2-3 s of decoding,
+// masking and meshing: one alone left a city queued for most of a minute);
+// each new build goes to the one with the least in hand. In place where
+// workers aren't available.
+const POOL = Math.max(1, Math.min(lowMemory ? 2 : 3, Math.floor((typeof navigator !== 'undefined' ? navigator.hardwareConcurrency ?? 4 : 4) / 3)));
+let pool: Array<{ w: Worker; busy: number }> | null | undefined;
 let nextId = 0;
-const waiting = new Map<number, { ok: (o: BuildOutput) => void; fail: (e: Error) => void }>();
+const waiting = new Map<number, { ok: (o: BuildOutput) => void; fail: (e: Error) => void; slot: { busy: number } }>();
 function buildOffThread(input: BuildInput): Promise<BuildOutput> {
-  if (worker === undefined) {
+  if (pool === undefined) {
     try {
-      worker = new Worker(new URL('./detailWorker.ts', import.meta.url), { type: 'module' });
-      worker.onmessage = (e: MessageEvent<{ id: number; out?: BuildOutput; error?: string }>) => {
-        const w = waiting.get(e.data.id);
-        waiting.delete(e.data.id);
-        if (e.data.out) w?.ok(e.data.out); else w?.fail(new Error(e.data.error));
-      };
-    } catch { worker = null; }
+      pool = Array.from({ length: POOL }, () => {
+        const slot = { w: new Worker(new URL('./detailWorker.ts', import.meta.url), { type: 'module' }), busy: 0 };
+        slot.w.onmessage = (e: MessageEvent<{ id: number; out?: BuildOutput; error?: string }>) => {
+          const w = waiting.get(e.data.id);
+          waiting.delete(e.data.id);
+          if (w) w.slot.busy--;
+          if (e.data.out) w?.ok(e.data.out); else w?.fail(new Error(e.data.error));
+        };
+        // A worker that dies (or fails to load) fails its builds, which retry, instead of leaving them waiting for good.
+        const dead = (e: Event) => {
+          for (const [id, w] of waiting) if (w.slot === slot) { waiting.delete(id); slot.busy--; w.fail(new Error('detail worker: ' + ((e as ErrorEvent).message || e.type))); }
+        };
+        slot.w.onerror = dead;
+        slot.w.onmessageerror = dead;
+        return slot;
+      });
+    } catch { pool = null; }
   }
-  if (!worker) return Promise.all([input.roofJpg, input.atlasJpg].map((b) => (b ? decodeImage(b).catch(() => null) : null))).then(([roofImg, atlasImg]) => buildTile({ ...input, roofJpg: null, atlasJpg: null, roofImg, atlasImg }));
+  if (!pool) return Promise.all([input.roofJpg, input.atlasJpg].map((b) => (b ? decodeImage(b).catch(() => null) : null))).then(([roofImg, atlasImg]) => buildTile({ ...input, roofJpg: null, atlasJpg: null, roofImg, atlasImg }));
   const id = nextId++;
-  return new Promise((ok, fail) => { waiting.set(id, { ok, fail }); worker!.postMessage({ id, input }, [input.roofJpg, input.atlasJpg].filter((b): b is ArrayBuffer => !!b)); });
+  const slot = pool.reduce((a, b) => (b.busy < a.busy ? b : a));
+  slot.busy++;
+  return new Promise((ok, fail) => { waiting.set(id, { ok, fail, slot }); slot.w.postMessage({ id, input }, [input.roofJpg, input.atlasJpg].filter((b): b is ArrayBuffer => !!b)); });
 }
 
 /** USGS aerial photo of a z14 tile (US only; ~1.9 m/px), for roof colours. */
@@ -91,6 +111,8 @@ const imageOrNull = (url: string, ms: number) =>
   });
 /** How long a tile waits for its aerial photos before building without them (they're added when they land). */
 const PHOTO_WAIT_MS = 900;
+/** ...or this long, when it won't come that soon (one in the browser's cache still makes it). */
+const PHOTO_GRACE_MS = 40;
 /** First retry of a failed download (doubling each time, to RETRY_MAX_MS). */
 const RETRY_MS = 8000;
 const RETRY_MAX_MS = 300_000;
@@ -119,6 +141,7 @@ uniform mat4 viewMatrix;
 uniform mat4 modelMatrix;
 uniform vec2 uFadeR;
 uniform float uFade;
+uniform vec2 uQ; // position, facade: shorts to metres (1 when floats)
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
@@ -148,16 +171,17 @@ void main() {
   if (aSize < 0.0) { keep = step(0.02, keep); vLook = 1.0; } // bridges: shown or not (their decks have their own heights)
   if (keep <= 0.02) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   keep = keep * keep * (3.0 - 2.0 * keep);
-  vec4 w = modelMatrix * vec4(position.x, 0.0, position.z, 1.0);
+  vec3 P = position * uQ.x;
+  vec4 w = modelMatrix * vec4(P.x, 0.0, P.z, 1.0);
   // Bridges (aSize < 0): each vertex at its own deck height, never under the drawn ground.
   if (aSize < 0.0) g = max(aGround, mapGround(w.xz, -1.0e4) + 0.25);
-  w.y = g * uExag + position.y * (aSize < 0.0 ? 1.0 : keep);
+  w.y = g * uExag + P.y * (aSize < 0.0 ? 1.0 : keep);
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
   vPos = w.xyz;
   vN = normal;
   vCol = color;
-  vFacade = facade;
+  vFacade = facade * uQ.y;
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
 
@@ -211,14 +235,54 @@ void main() {
     far = texture(uRoofTex, vRoofUv).rgb;
     albedo = ph;
   }
+  float sh = sunShadow(vPos, n);
   vec3 glowC = vec3(0.0);
-  if (vFacade.x >= 0.0 && vFacade.y > 0.6) {
-    vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
+  vec3 spec = vec3(0.0);
+  float day = smoothstep(-0.08, 0.04, uSunDisc.y);
+  float wet = uRain * day;
+  albedo *= 1.0 - wet * (0.09 + 0.18 * max(n.y, 0.0));
+  if (wet > 0.0 && n.y > 0.45) {
+    // The smoother water film on a roof reflects more sky at grazing angles.
+    vec3 V = normalize(uEye - vPos);
+    vec3 R = reflect(-V, n);
+    float grazing = 1.0 - clamp(dot(n, V), 0.0, 1.0);
+    vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
+    spec = wet * n.y * sky * (0.05 + 0.34 * grazing * grazing * grazing);
+  }
+  // Compute derivatives before clipping the lowest row at the foundation.
+  vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
+  vec2 px = max(fwidth(cell), vec2(0.0001));
+  if (vFacade.x >= 0.0 && cell.y >= 0.0) {
     vec2 f = fract(cell);
-    float win = step(0.18, f.x) * step(f.x, 0.82) * step(0.25, f.y) * step(f.y, 0.85);
-    float aa = clamp(1.5 - 2.0 * max(fwidth(cell.x), fwidth(cell.y)), 0.0, 1.0);
+    vec2 edge = vec2(0.32, 0.30) - abs(f - vec2(0.5, 0.55));
+    vec2 coverage = clamp(edge / px + 0.5, 0.0, 1.0);
+    float win = coverage.x * coverage.y;
+    float aa = clamp(1.5 - 2.0 * max(px.x, px.y), 0.0, 1.0);
     win = mix(0.35, win, aa);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
+    if (day * aa * win > 0.0) {
+      // A narrow reveal around each pane. Fade before the frame breaks into dots.
+      float close = 1.0 - smoothstep(0.04, 0.14, max(px.x, px.y));
+      vec2 inset = clamp((edge - 0.025) / px + 0.5, 0.0, 1.0);
+      float mullion = clamp((0.012 - abs(f.x - 0.5)) / px.x + 0.5, 0.0, 1.0);
+      float glass = mix(win, inset.x * inset.y * (1.0 - mullion), close);
+      albedo *= 1.0 - day * close * (win - glass) * 0.62;
+      // Interior brightness is fixed to the room. Reflect the sky above
+      // the horizon and a much dimmer street below it, without another pass.
+      vec3 V = normalize(uEye - vPos);
+      vec3 R = reflect(-V, n);
+      float grazing = 1.0 - clamp(dot(n, V), 0.0, 1.0);
+      float fresnel = grazing * grazing * grazing * grazing * grazing;
+      float shade = hash(floor(cell) + vSeed * 91.7);
+      // Roller blinds vary in height and vanish with the frame.
+      float blind = smoothstep(0.70 - 0.32 * shade, 0.74 - 0.32 * shade, f.y) * close;
+      vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
+      vec3 env = mix(uAmbient * 0.4, sky, smoothstep(-0.12, 0.12, R.y));
+      float glint = pow(max(dot(R, uSunDisc), 0.0), 128.0) * sh * (1.0 - uCloud);
+      float k = glass * day * aa;
+      albedo = mix(albedo, vec3(0.06 + 0.09 * shade + 0.10 * blind * shade), k);
+      spec = k * (env * (0.32 + 0.50 * fresnel) + uSunColor * glint * 0.65);
+    }
     if (uNight > 0.01) {
       float share = uLit * mix(0.3, 1.7, fract(vSeed * 7.13)) * step(0.15, fract(vSeed * 3.71));
       float roomW = 1.0 + floor(fract(vSeed * 5.31) * 3.0);
@@ -232,7 +296,7 @@ void main() {
       glowC = mix(farGlow, nearGlow, aa) * uNight * 0.9;
     }
   }
-  vec3 col = mix(farLook(far), litColor(albedo, n, sunShadow(vPos, n)), vLook) + glowC;
+  vec3 col = mix(farLook(far), litColor(albedo, n, sh) + spec, vLook) + glowC;
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
@@ -507,13 +571,36 @@ const shapes = () => (treeShapes ??= (() => {
     lumpy(new THREE.IcosahedronGeometry(0.2, 1), 0.15, 2).translate(0.17, 0.55, 0.08),
     lumpy(new THREE.IcosahedronGeometry(0.19, 1), 0.15, 3).translate(-0.12, 0.6, -0.16),
   ]);
-  return [mergeTree(trunk, tiers), mergeTree(trunk, lobes)];
+  // Preserve all three tiers and lobes at distance. Share one index buffer
+  // and one set of instance attributes across both levels of each tree.
+  const stem = new THREE.CylinderGeometry(0.035, 0.055, 0.35, 3, 1, true).translate(0, 0.175, 0);
+  const farTiers = mergeGeoms([
+    new THREE.ConeGeometry(0.36, 0.5, 6, 1, true).translate(0, 0.45, 0),
+    new THREE.ConeGeometry(0.28, 0.42, 6, 1, true).translate(0, 0.68, 0),
+    new THREE.ConeGeometry(0.18, 0.34, 6, 1, true).translate(0, 0.88, 0),
+  ]);
+  const farLobes = mergeGeoms([
+    new THREE.IcosahedronGeometry(0.35).scale(1, 0.8, 1).translate(0, 0.62, 0),
+    new THREE.IcosahedronGeometry(0.22).translate(0.17, 0.55, 0.08),
+    new THREE.IcosahedronGeometry(0.21).translate(-0.12, 0.6, -0.16),
+  ]);
+  return [tiers, lobes].map((crown, i) => {
+    const full = mergeTree(trunk, crown);
+    const shape = mergeGeometries([full, mergeTree(stem, i ? farLobes : farTiers)]);
+    shape.userData.fullIndices = full.index!.count;
+    return shape;
+  });
 })());
 
 const NO_MAP = { uGround: { value: null }, uGOn: { value: 0 }, uGSize: { value: 2 } };
 
 type Tile = {
   group: THREE.Group;
+  /** the buildings' mesh, and a hash of its shape (detailBuild Buildings.shape) */
+  bldg?: { mesh: THREE.Mesh; shape: number };
+  /** the ground grid it was built on, and at what exaggeration */
+  ground?: Float32Array;
+  exag?: number;
   /** drivable roads (detailBuild.ts roadsOf), for the traffic layer */
   roads?: Float32Array | null;
   /** metres per degree when built (the local frame can be re-centred) */
@@ -534,6 +621,10 @@ type Tile = {
   tex: THREE.DataTexture | null;
   /** data it was built without (failed, or the photos not in yet): rebuilt when they arrive */
   missing: Missing[];
+  /** built lite (far ring): big and tall buildings only */
+  lite: boolean;
+  /** its load timeline (stats.tiles) */
+  log?: (typeof stats.tiles)[number];
 };
 
 export class Detail {
@@ -546,6 +637,9 @@ export class Detail {
   private byKind: Record<Kind, Map<string, Promise<unknown>>> = { osm: this.bufs, overture: this.extra, canopy: this.canopy, photo: this.photos, naip: this.photosHi };
   /** `kind:x/y` downloads that came in (data or a definite "none") */
   private ok = new Set<string>();
+  /** when each download started (ms), and how long each kind has been taking lately */
+  private started = new Map<string, number>();
+  private latency: Partial<Record<Kind, number>> = {};
   /** failures in a row per `kind:x/y`, for the retry backoff */
   private fails = new Map<string, number>();
   /** a tile whose build failed waits until then (ms) before trying again */
@@ -565,6 +659,7 @@ export class Detail {
   private wantRing = new Map<string, number>();
   constructor(private scene: Scene, private url: Promise<string>) {
     stats.busy.detail = () => (this.enabled ? this.pending.size + this.missing + this.arrivals.length : 0);
+    stats.detailParts = () => ({ pending: this.pending.size, missing: this.missing, arrivals: this.arrivals.length, pendingKeys: [...this.pending].join('|') });
   }
 
   /** Download priority of a tile's data (loadQueue.ts); null once not wanted. */
@@ -574,7 +669,7 @@ export class Detail {
     if (ring == null || !far) return null;
     const [ax, az] = far.toLocal(lonOf(x), latOf(y)), [bx, bz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
     // The block around the eye goes ahead of distant terrain: its vector tiles are small and they're what you look at.
-    return 200 - 25 * ring + (ring <= 1 ? 150 : 0) + this.scene.viewPriority(ax, az, bx, bz, 600);
+    return (this.scene.streaming && ring <= 1 ? 740 : 200) - 25 * ring + (ring <= 1 ? 150 : 0) + this.scene.viewPriority(ax, az, bx, bz, 600);
   }
   /** Fetch through the shared queue. */
   private queued<T>(kind: string, x: number, y: number, url: string, get: () => Promise<T>, host = hostOf(url), bias = 0) {
@@ -603,7 +698,14 @@ export class Detail {
       const q = get();
       p = q;
       m.set(k, q);
-      q.then(() => { this.ok.add(id); this.fails.delete(id); }, (e) => {
+      const t0 = performance.now();
+      this.started.set(id, t0);
+      const took = () => { const dt = performance.now() - t0, l = this.latency[kind]; this.latency[kind] = l === undefined ? dt : l * 0.7 + dt * 0.3; };
+      q.then(() => {
+        this.ok.add(id); this.fails.delete(id);
+        took();
+      }, (e) => {
+        if (!(e instanceof Cancelled)) took();
         const forget = () => { if (m.get(k) === q) m.delete(k); };
         if (e instanceof Cancelled) { forget(); return; } // dropped from the queue: fetch again when wanted
         const n = (this.fails.get(id) ?? 0) + 1;
@@ -658,6 +760,30 @@ export class Detail {
    *  eased towards their targets so a bigger or smaller block is no jump. */
   private buildR = { value: new THREE.Vector2(1500, 2000) };
   private treeR = { value: new THREE.Vector2(1000, 1500) };
+  /** The block's radius (tiles): out to the farthest ground in view (the top
+   *  of the screen; looking across, that's the haze: the whole block). Grows
+   *  at once; shrinks only once the smaller size has held for RING_HOLD s, so
+   *  tilting down and back doesn't drop buildings that were just on screen. */
+  private ringFor(tileM: number, now: number) {
+    const s = this.scene, cam = s.viewCamera, d = s.viewRange, pitch = s.camera.pitch;
+    const half = (cam.fov * Math.PI) / 360;
+    const down = pitch - half; // the top edge's angle below the horizon
+    let want = MAX_RING;
+    if (down > 0.03) {
+      const h = d * Math.sin(pitch), behind = d * Math.cos(pitch);
+      const far = h / Math.tan(down); // eye → ground at the top edge, horizontally
+      const side = Math.hypot(far, h) * Math.tan(half) * cam.aspect;
+      const need = Math.max(far - behind, side, d * 1.3) * 1.15 + tileM * 0.5;
+      want = Math.max(1, Math.min(MAX_RING, Math.ceil(need / tileM)));
+    }
+    if (want >= this.ringR) { this.ringR = want; this.ringLow = 0; }
+    else if (!this.ringLow) this.ringLow = now;
+    else if (now - this.ringLow > RING_HOLD) { this.ringR = want; this.ringLow = 0; }
+    return this.ringR;
+  }
+  private ringR = 0;
+  private ringLow = 0;
+
   private easeR(u: { value: THREE.Vector2 }, end: number, width: number, dt: number) {
     const v = u.value, step = 1500 * dt;
     const e = v.y + Math.max(-step, Math.min(step, end - v.y));
@@ -690,27 +816,50 @@ export class Detail {
     return g;
   }
 
-  private async build(x: number, y: number, withTrees: boolean, hi: boolean): Promise<Tile | null> {
+  private async build(x: number, y: number, withTrees: boolean, hi: boolean, lite = false, log?: (typeof stats.tiles)[number]): Promise<Tile | null> {
     // The photos (rendered exports: seconds when warm, tens of seconds cold)
     // are started first but only waited for briefly. Buildings and trees go
     // up from the vector tiles and canopy as soon as those are in; roofs'
     // colours and texture and photo-placed trees follow in a rebuild when the
     // photos land. (Waiting for them was why a warm town like Santa Cruz
     // looked complete at once and a new one stayed bare for half a minute.)
-    const photoP = this.request('photo', x, y) as Promise<ArrayBuffer | null>;
+    // No ground there yet: nothing to stand on, try again later (before taking a slot's worth of waiting).
+    const sig = this.groundSig(x, y);
+    if (sig.includes('-')) { if (log) log.end = 'noGround'; return null; }
+    const photoP = lite ? Promise.resolve(null) : (this.request('photo', x, y) as Promise<ArrayBuffer | null>);
     const sharpP = hi ? (this.request('naip', x, y) as Promise<ArrayBuffer | null>) : null;
     const missing: Missing[] = [];
     const stillWanted = () => { if (!this.wantRing.has(`${x}/${y}`)) throw new Cancelled(); }; // flown past: free the slot
     const orMissing = <T>(kind: Kind, p: Promise<T> | null) => (p ? p.catch(() => { missing.push(kind); return null; }) : null);
-    const [buf, extraBuf, cover] = await Promise.all([
-      this.fetchTile(x, y), // without the map's own tile there's nothing to build: a failure retries the tile
-      orMissing('overture', this.request('overture', x, y) as Promise<ArrayBuffer | null>),
-      withTrees ? orMissing('canopy', this.request('canopy', x, y) as Promise<Uint8Array | null>) : null,
+    const t0 = performance.now();
+    const timed = <T,>(name: string, p: Promise<T> | null) => p && p.finally(() => { if (log) (log.kinds ??= {})[name] = Math.round(performance.now() - t0); });
+    // Tree cover is extra like the photos (its server can be slow or down for
+    // minutes, and every tile waiting on it held every build slot): started now,
+    // waited for after the map data only as long as it's likely to come.
+    const coverP = withTrees ? timed('canopy', orMissing('canopy', this.request('canopy', x, y) as Promise<Uint8Array | null>)) : null;
+    const [buf, extraBuf] = await Promise.all([
+      timed('osm', this.fetchTile(x, y)), // without the map's own tile there's nothing to build: a failure retries the tile
+      lite ? null : timed('overture', orMissing('overture', this.request('overture', x, y) as Promise<ArrayBuffer | null>)),
     ]);
     stillWanted();
-    const [photo, sharp] = await Promise.all([within(photoP, PHOTO_WAIT_MS), within(sharpP, PHOTO_WAIT_MS)]);
+    if (log) log.data = performance.now();
+    timed('photo', photoP)?.catch(() => {}); timed('naip', sharpP)?.catch(() => {});
+    // Wait for a photo only when it should land within PHOTO_WAIT_MS (going by how
+    // long they've been taking): a wait that won't be rewarded holds a build slot,
+    // and a cold town's photos take seconds. Otherwise build now, rebuild when it lands.
+    const grace = (kind: Kind) => {
+      if (this.ok.has(`${kind}:${x}/${y}`)) return PHOTO_WAIT_MS; // already in
+      const est = this.latency[kind], since = this.started.get(`${kind}:${x}/${y}`);
+      if (est === undefined || since === undefined) return PHOTO_WAIT_MS;
+      const left = est - (performance.now() - since);
+      return left > 0 && left <= PHOTO_WAIT_MS ? PHOTO_WAIT_MS : PHOTO_GRACE_MS;
+    };
+    const [photo, sharp, coverIn] = await Promise.all([within(photoP, grace('photo')), within(sharpP, grace('naip')), within(coverP, grace('canopy'))]);
+    const cover = coverIn ?? null;
+    if (coverIn === undefined && !missing.includes('canopy')) missing.push('canopy');
     stillWanted();
-    if (photo === undefined || (photo === null && !this.ok.has(`photo:${x}/${y}`))) missing.push('photo');
+    if (log) log.photos = performance.now();
+    if (!lite && (photo === undefined || (photo === null && !this.ok.has(`photo:${x}/${y}`)))) missing.push('photo');
     if (hi && (sharp === undefined || (sharp === null && !this.ok.has(`naip:${x}/${y}`)))) missing.push('naip');
     const far = this.scene.farField;
     if (!far) return null;
@@ -718,24 +867,30 @@ export class Detail {
     const sx = far.scale.x, sy = far.scale.y;
     const group = new THREE.Group();
     const mats: THREE.RawShaderMaterial[] = [];
-    const sig = this.groundSig(x, y);
-    if (sig.includes('-')) return null; // no ground there yet: try again later
     const probe: number[] = [];
     for (const fy of [0.1, 0.5, 0.9]) for (const fx of [0.1, 0.5, 0.9]) {
       const [lx, lz] = far.toLocal(lonOf(x + fx), latOf(y + fy));
       probe.push(this.scene.groundAt(lx, lz) ?? 0);
     }
     const treeMats: THREE.RawShaderMaterial[] = [];
-    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, treeFade: 0, used: this.frame, mats, treeMats, photoHi: hi, tex: null, missing };
+    const tile: Tile = { group, scale: [sx, sy], sig, trees: withTrees, probe, fade: 0, treeFade: 0, used: this.frame, mats, treeMats, photoHi: hi, tex: null, missing, lite };
     if (!buf && !extraBuf && !(withTrees && cover)) return tile;
     // Parsing, triangulating and placing run in a worker; the ground it needs
     // is sampled here on a grid. Where it isn't drawn yet, buildings and trees
     // are left out: built again once it is (they'd be lost for good otherwise).
-    const ground = this.groundGrid(x, y);
+    // When the drawn ground follows the ground map on the GPU, the heights baked
+    // in are only a fallback: a rebuild for the photo keeps the grid the tile was
+    // built on, so its shape is unchanged and only roof colours go up (commit).
+    const prev = this.tiles.get(`${x}/${y}`);
+    const reuse = !!prev && !prev.lite && !lite && !!prev.ground && prev.exag === this.scene.exag && !prev.missing.includes('ground') && !!this.scene.groundMap?.on;
+    const ground = reuse ? prev!.ground!.slice() : this.groundGrid(x, y);
     if (ground.some(Number.isNaN)) missing.push('ground');
+    tile.ground = ground.slice();
+    tile.exag = this.scene.exag;
     // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
-    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
+    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, lite, roofDetail: hi, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
     if (!this.scene.farField) return null;
+    if (log) { log.buildMs = out.ms; log.stages = out.stages; }
     tile.roads = out.roads;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
     const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;
@@ -744,13 +899,14 @@ export class Detail {
       const g = new THREE.BufferGeometry();
       const b = out.buildings;
       g.setAttribute('position', new THREE.BufferAttribute(b.position, 3));
-      g.setAttribute('normal', new THREE.BufferAttribute(b.normal, 3));
-      g.setAttribute('color', new THREE.BufferAttribute(b.color, 3));
+      g.setAttribute('normal', new THREE.BufferAttribute(b.normal, 3, true));
+      // (three's Float16BufferAttribute would copy the array first)
+      g.setAttribute('color', Object.assign(new THREE.BufferAttribute(b.color, 3), { isFloat16BufferAttribute: true }));
       g.setAttribute('facade', new THREE.BufferAttribute(b.facade, 2));
       g.setAttribute('aGround', new THREE.BufferAttribute(b.aGround, 1));
       g.setAttribute('aAnchor', new THREE.BufferAttribute(b.aAnchor, 2));
       g.setAttribute('aSize', new THREE.BufferAttribute(b.aSize, 1));
-      g.setAttribute('aRoofUv', new THREE.BufferAttribute(b.roofUv, 2));
+      g.setAttribute('aRoofUv', new THREE.BufferAttribute(b.roofUv, 2, true));
       gpuOnly(g, tileSphere);
       const m = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide, this.buildR);
       const a = out.roofAtlas;
@@ -765,12 +921,14 @@ export class Detail {
         tile.tex = gpuOnlyTex(tex); // up to 16 MB: don't keep a CPU copy per tile
       }
       m.uniforms.uRoofTex = { value: tile.tex };
+      m.uniforms.uQ = { value: new THREE.Vector2(b.q[0], b.q[1]) };
       m.uniforms.uRoofOn = { value: tile.tex ? 1 : 0 };
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
-      mesh.userData.caster = true; // sun shadows (shadows.ts)
+      mesh.userData.caster = 'tile'; // sun shadows (shadows.ts); bounds about the ground
       group.add(mesh);
+      tile.bldg = { mesh, shape: b.shape };
     }
     if (out.lamps && out.lampArm) {
       const shape = poleShape();
@@ -785,6 +943,7 @@ export class Detail {
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
+      mesh.userData.pole = true;
       group.add(mesh);
     }
     if (out.lamps) {
@@ -823,11 +982,30 @@ export class Detail {
       gpuOnly(g, tileSphere);
       g.instanceCount = n;
       g.userData.full = n;
+      g.userData.fullIndices = shape.userData.fullIndices;
+      g.setDrawRange(0, g.userData.fullIndices);
+      // Waterfront tiles often extend far past the actual canopy.
+      const bounds = new THREE.Box2();
+      const point = new THREE.Vector2();
+      for (let i = 0; i < n; i++) bounds.expandByPoint(point.set(t.aInst[i * 4], t.aInst[i * 4 + 2]));
+      g.userData.canopy = bounds;
       const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide, this.treeR);
       treeMats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
-      mesh.userData.caster = true;
+      // The mirror is downsampled and blurred by several mip levels.
+      // Keep nearby silhouettes, restore the main range before any other pass.
+      const full = g.userData.fullIndices;
+      const mirror = this.scene.shared.uReflPass;
+      let swapped = false;
+      mesh.onBeforeRender = () => {
+        swapped = mirror.value === 1 && g.drawRange.start === 0 && g.userData.coarseMirror;
+        if (swapped) g.setDrawRange(full, g.index!.count - full);
+      };
+      mesh.onAfterRender = () => {
+        if (swapped) g.setDrawRange(0, full);
+      };
+      mesh.userData.caster = 'tile';
       group.add(mesh);
     });
     return tile;
@@ -870,6 +1048,8 @@ export class Detail {
     // Tile key → whether it gets trees, nearest first. The block grows with
     // the camera distance: looking across, buildings go out to the haze.
     const want = new Map<string, boolean>();
+    /** far-ring tiles in view (lite unless already built in full), nearest first */
+    const farWant: string[] = [];
     if (show <= 0) this.wantRing.clear();
     if (show > 0) {
       // Centred a little ahead when moving: the tiles you're heading for load first.
@@ -877,12 +1057,25 @@ export class Detail {
       const [lon, lat] = far.lonLat(lx, lz);
       const cx = tileX(lon), cy = tileY(lat);
       const tileM = (40_075_016 * Math.cos(lat * D)) / 2 ** Z;
-      // Looking across (not down), the ground shows far: the whole block.
-      const r = s.camera.pitch < 0.5 ? MAX_RING : Math.max(1, Math.min(MAX_RING, Math.ceil((d * 1.3) / tileM)));
+      const r = this.ringFor(tileM, now);
       const tr = Math.min(TREE_RING, r);
       // The block is centred on the tile ahead of the eye, so everything
       // within about r tiles of the eye is in it: fade out just inside that.
-      this.easeR(this.buildR, r * tileM - 200, 0.5 * tileM, dt);
+      // Far ring: tiles past the block, out to FAR_RING, whose box is in view.
+      if (FAR_RING > r) {
+        const ey = s.eyePos();
+        for (let ring = r + 1; ring <= FAR_RING; ring++)
+          for (let dy = -ring; dy <= ring; dy++) for (let dx = -ring; dx <= ring; dx++) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+            const x = cx + dx, y = cy + dy;
+            const [px, pz] = far.toLocal(lonOf(x), latOf(y)), [qx, qz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
+            const near = Math.hypot(Math.max(Math.min(px, qx) - ey.x, 0, ey.x - Math.max(px, qx)), Math.max(Math.min(pz, qz) - ey.z, 0, ey.z - Math.max(pz, qz)));
+            if (near > FAR_RING * tileM) continue;
+            if (!s.inView(Math.min(px, qx), -50, Math.min(pz, qz), Math.max(px, qx), 600 * s.exag, Math.max(pz, qz))) continue;
+            farWant.push(`${x}/${y}`);
+          }
+      }
+      this.easeR(this.buildR, (farWant.length ? FAR_RING : r) * tileM - 200, 0.5 * tileM, dt);
       this.easeR(this.treeR, tr * tileM - 200, 0.6 * tileM, dt);
       const offs: Array<[number, number]> = [];
       for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) offs.push([dx, dy]);
@@ -892,12 +1085,14 @@ export class Detail {
         want.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)) <= tr);
         this.wantRing.set(`${cx + dx}/${cy + dy}`, Math.max(Math.abs(dx), Math.abs(dy)));
       }
+      for (const k of farWant) this.wantRing.set(k, FAR_RING);
       // The ground map covers every tile in the block.
       const [gx, gz] = far.toLocal(lonOf(cx + 0.5), latOf(cy + 0.5));
       s.groundMap?.place(gx, gz, (2 * r + 1.25) * tileM);
     }
+    const farSet = new Set(farWant);
     for (const [k, t] of this.tiles) {
-      const on = want.has(k);
+      const on = want.has(k) || farSet.has(k);
       t.group.visible = on;
       if (!on) continue;
       t.used = this.frame;
@@ -906,26 +1101,42 @@ export class Detail {
       const [px, pz] = far.toLocal(lon0, lat0);
       // Off screen: not drawn (still kept, and fading in as if it were).
       const [qx, qz] = far.toLocal(lonOf(x + 1), latOf(y + 1));
-      const top = (Math.max(...t.probe) + 250) * s.exag;
+      const highest = Math.max(...t.probe);
+      const top = (highest + 250) * s.exag;
       // Wholly past the fade: nothing of it would show.
       const ey = s.eyePos();
       const near = Math.hypot(Math.max(Math.min(px, qx) - ey.x, 0, ey.x - Math.max(px, qx)), Math.max(Math.min(pz, qz) - ey.z, 0, ey.z - Math.max(pz, qz)));
       t.group.visible = near < this.buildR.value.y && s.inView(px - 20, -50, pz - 20, qx + 20, top, qz + 20);
       const night = (s.shared.uNight.value as number) > 0.02;
+      // TREE_VS fades ranks *below* share. At or above share they already
+      // have zero size. Horizontal range also bounds the mirrored eye's
+      // distance. Leave a margin at the tile edge for placement rounding.
+      const range = Math.max(1, near - 20);
+      // Retain the altitude estimate and its margin for high passes over
+      // hills where the sparse height probes can miss a summit.
+      const above = Math.max(0, ey.y - highest * s.exag);
+      const share = Math.min(1, Math.max(THIN_MIN, s.thinD / range),
+        Math.max(THIN_MIN, s.thinD / Math.max(1, Math.hypot(near, above))) + THIN_RAMP);
       for (const c of t.group.children) {
+        const g = (c as THREE.Mesh).geometry as THREE.InstancedBufferGeometry;
         if (c.userData.lamp) c.visible = night;
-        else if ((c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry) c.visible = near < this.treeR.value.y;
-      }
-      // Draw only the share of trees the nearest point of the tile keeps (TREE_VS).
-      if (t.group.visible && t.trees) {
-        const e = s.eyePos();
-        const dx = Math.max(Math.min(px, qx) - e.x, 0, e.x - Math.max(px, qx)), dz = Math.max(Math.min(pz, qz) - e.z, 0, e.z - Math.max(pz, qz));
-        const dy = Math.max(0, e.y - Math.max(...t.probe) * s.exag);
-        const share = Math.min(1, Math.max(THIN_MIN, s.thinD / Math.max(1, Math.hypot(dx, dz, dy))) + THIN_RAMP);
-        t.group.traverse((o) => {
-          const g = (o as THREE.Mesh).geometry as THREE.InstancedBufferGeometry | undefined;
-          if (g?.isInstancedBufferGeometry && g.userData.full) g.instanceCount = Math.min(g.userData.full, Math.ceil(g.userData.full * share));
-        });
+        else if (c.userData.pole) c.visible = range < POLE_FAR && near < this.treeR.value.y;
+        else if (g?.isInstancedBufferGeometry) {
+          c.visible = near < this.treeR.value.y;
+          if (!g.userData.full || !c.visible) continue;
+          const bounds = g.userData.canopy as THREE.Box2;
+          const sx = far.scale.x / t.scale[0], sz = far.scale.y / t.scale[1];
+          const dx = Math.max(px + bounds.min.x * sx - ey.x, 0, ey.x - px - bounds.max.x * sx);
+          const dz = Math.max(pz + bounds.min.y * sz - ey.z, 0, ey.z - pz - bounds.max.y * sz);
+          const distance = Math.max(1, Math.hypot(dx, dz) - 1);
+          g.instanceCount = Math.ceil(g.userData.full * Math.min(share, Math.max(THIN_MIN, s.thinD / distance)));
+          // Hysteresis around 1.5 m per pixel avoids toggling in a hover.
+          const footprint = distance * s.shared.uPixelAngle.value;
+          g.userData.coarseMirror = footprint > (g.userData.coarseMirror ? 0.45 : 0.55);
+          const coarse = footprint > (g.drawRange.start ? 1.3 : 1.6);
+          const count = g.userData.fullIndices;
+          g.setDrawRange(coarse ? count : 0, coarse ? g.index!.count - count : count);
+        }
       }
       t.group.position.set(px, 0, pz);
       t.group.scale.set(far.scale.x / t.scale[0], 1, far.scale.y / t.scale[1]);
@@ -952,8 +1163,17 @@ export class Detail {
     // a sharper ring loaded).
     let missing = 0;
     const hiAt = (k: string) => (this.wantRing.get(k) ?? 9) <= 1;
+    // Downloads start for every wanted tile at once (the queue orders them,
+    // nearest first); only building is limited to a few at a time. Holding a
+    // build slot through its downloads left most of a town waiting to start them.
+    if (this.frame % 10 === 0) {
+      for (const [k, trees] of want) if (!this.tiles.has(k)) this.prefetch(k, trees, hiAt(k), false);
+      if (!missing) for (const k of farWant) if (!this.tiles.has(k)) this.prefetch(k, false, false, true);
+    }
     for (const [k, trees] of want) if (!this.tiles.has(k)) { missing++; this.load(k, false, trees, hiAt(k)); }
     this.missing = missing;
+    // Far tiles once the block is in (they share the download queue).
+    if (!missing) for (const k of farWant) if (!this.tiles.has(k)) this.load(k, false, false, false, true);
     if (this.frame % 15 === 0)
       for (const [k, trees] of want) {
         const t = this.tiles.get(k);
@@ -964,25 +1184,40 @@ export class Detail {
         const followsGround = !!this.scene.groundMap?.on;
         // Near tiles built with the coarse photo get the sharp one (roofs).
         // Built without some of its data (photos not in yet, a failed download): again once it can be had.
-        const fill = t.missing.some((kind) => (kind !== 'canopy' || trees) && this.canFill(kind, k));
-        if (fill || (trees && !t.trees) || (hiAt(k) && !t.photoHi) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees, hiAt(k) || t.photoHi);
+        const fill = !t.lite && t.missing.some((kind) => (kind !== 'canopy' || trees) && this.canFill(kind, k));
+        if (t.lite || fill || (trees && !t.trees) || (hiAt(k) && !t.photoHi) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees, hiAt(k) || t.photoHi);
       }
     if (this.tiles.size > MAX_TILES) {
       const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - MAX_TILES);
-      for (const [k] of old) if (!want.has(k)) this.drop(k);
+      for (const [k] of old) if (!want.has(k) && !farSet.has(k)) this.drop(k);
     }
   }
 
-  private load(k: string, replace: boolean, trees: boolean, hi: boolean) {
-    if (this.pending.has(k) || this.pending.size >= 5 || this.arrivals.some((a) => a.k === k) || (this.retryAt.get(k) ?? 0) > performance.now()) return;
+  /** Starts (or joins: they're cached) a tile's downloads, without building it. */
+  private prefetch(k: string, trees: boolean, hi: boolean, lite: boolean) {
+    const [x, y] = k.split('/').map(Number);
+    const kinds: Kind[] = lite ? ['osm'] : ['osm', 'overture', 'photo'];
+    if (!lite && trees) kinds.push('canopy');
+    if (hi) kinds.push('naip');
+    for (const kind of kinds) this.request(kind, x, y)?.catch(() => {});
+  }
+
+  private load(k: string, replace: boolean, trees: boolean, hi: boolean, lite = false) {
+    if (this.pending.has(k) || this.pending.size >= 5 + POOL || this.groundSig(...(k.split('/').map(Number) as [number, number])).includes('-') || this.arrivals.some((a) => a.k === k) || (this.retryAt.get(k) ?? 0) > performance.now()) return;
     this.pending.add(k);
     const [x, y] = k.split('/').map(Number);
-    this.build(x, y, trees, hi).then((t) => {
+    const log = { k, lite, replace, asked: performance.now() } as (typeof stats.tiles)[number];
+    stats.tiles.push(log);
+    if (stats.tiles.length > 2000) stats.tiles.splice(0, 500);
+    this.build(x, y, trees, hi, lite, log).then((t) => {
       if (!t) return;
+      log.built = performance.now();
+      t.log = log;
       this.arrivals = this.arrivals.filter((a) => (a.k === k ? (this.free(a.t), false) : true)); // a newer build of it supersedes
       this.arrivals.push({ k, t, replace });
       this.retryAt.delete(k);
     }).catch((e) => {
+      log.end = e instanceof Cancelled ? 'cancelled' : 'failed';
       if (e instanceof Cancelled) return;
       if (!this.retryAt.has(k)) console.warn('detail tile failed (will retry)', k, e);
       this.retryAt.set(k, performance.now() + RETRY_MS);
@@ -996,6 +1231,38 @@ export class Detail {
     for (let i = 1; i < this.arrivals.length; i++)
       if ((this.wantRing.get(this.arrivals[i].k) ?? 99) < (this.wantRing.get(this.arrivals[best].k) ?? 99)) best = i;
     const { k, t, replace } = this.arrivals.splice(best, 1)[0];
+    // A rebuild that changed only the roofs' colours and texture (the photo came
+    // in): keep the buildings already on the GPU and send just those two.
+    const prev = this.tiles.get(k);
+    if (replace && prev?.bldg && t.bldg && prev.bldg.shape === t.bldg.shape) {
+      const og = prev.bldg.mesh.geometry, ng = t.bldg.mesh.geometry;
+      if (og.getAttribute('position').count === ng.getAttribute('position').count) {
+        for (const name of ['color', 'aRoofUv']) {
+          const oa = og.getAttribute(name) as THREE.BufferAttribute, na = ng.getAttribute(name) as THREE.BufferAttribute;
+          (oa as { array: unknown }).array = na.array;
+          oa.needsUpdate = true;
+        }
+        t.bldg.mesh.geometry = og;
+        prev.bldg.mesh.geometry = ng; // never uploaded: freed with the old tile
+        if (t.log) t.log.patched = true;
+      }
+    }
+    if (t.log) {
+      t.log.shown = performance.now();
+      // What this tile uploads on its first frame (by mesh name / kind).
+      const by: Record<string, number> = {};
+      const seen = new Set<unknown>();
+      t.group.traverse((o) => {
+        const g = (o as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
+        if (!g || seen.has(g)) return;
+        seen.add(g);
+        let n = g.index?.array ? g.index.array.byteLength : 0;
+        for (const a of Object.values(g.attributes)) n += ((a as THREE.BufferAttribute).array as ArrayLike<number> | null)?.length ? (a as THREE.BufferAttribute).array.byteLength : 0; // (null: on the GPU already)
+        const key = o.name || (g instanceof THREE.InstancedBufferGeometry ? 'inst:' : 'mesh:') + Object.keys(g.attributes).slice(0, 4).join(',') + (g.index ? '+idx' : '');
+        by[key] = (by[key] ?? 0) + n;
+      });
+      t.log.bytes = by;
+    }
     {
       const old = this.tiles.get(k);
       if (old) {
@@ -1006,7 +1273,7 @@ export class Detail {
         t.treeFade = old.trees && !(replaced && t.trees) ? old.treeFade : 0;
         if (replaced && t.trees && old.trees && old.group.visible && old.treeFade > 0) {
           // Cross-fade rather than all vanishing and regrowing: the old trees shrink as the new grow.
-          for (const c of old.group.children) c.visible = (c as THREE.Mesh).geometry instanceof THREE.InstancedBufferGeometry && !c.userData.lamp;
+          for (const c of old.group.children) c.visible = !!(c as THREE.Mesh).geometry?.userData.full;
           for (const m of old.mats) m.uniforms.uFade.value = 0;
           this.leaving.push({ k, t: old, f: old.treeFade });
           stats.note('detail-rebuild', 0);
@@ -1022,6 +1289,7 @@ export class Detail {
       } else stats.note('detail-new');
       this.tiles.set(k, t);
       this.scene.layers.add(t.group);
+      this.scene.warmCasters(t.group);
     }
   }
 

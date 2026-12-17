@@ -39,26 +39,49 @@ export function bakeLight(
   const rise = sun[1] / hl; // metres up per metre along
   const step = Math.min(cx, cz);
   const maxDist = 4000;
-  const vis = new Float32Array(w * h);
+  // All cells march the same ray. Precompute the linear index offsets
+  // and how many steps fit before the ray leaves each column and row.
+  const distances: number[] = [];
+  for (let d = step; d < maxDist; d += step * (d < 200 ? 1 : 2)) {
+    if (Math.abs(dirX * d) > w - 1 || Math.abs(dirZ * d) > h - 1) break;
+    distances.push(d);
+  }
+  const limit = (size: number, dir: number) => {
+    const count = new Int32Array(size);
+    for (let i = 0; i < size; i++) {
+      let k = 0;
+      while (k < distances.length) {
+        const p = i + dir * distances[k];
+        if (p < 0 || p > size - 1) break;
+        k++;
+      }
+      count[i] = k;
+    }
+    return count;
+  };
+  const nx = limit(w, dirX), ny = limit(h, dirZ);
+  const offsets = Int32Array.from(distances, d => Math.round(dirZ * d) * w + Math.round(dirX * d));
+  const rises = Float64Array.from(distances, d => d * rise);
+  const softness = Float64Array.from(distances, d => d * 0.06 + 3);
+  const out = new Uint8Array(w * h * 2);
   for (let y = 0; y < h; y++)
     for (let x = 0; x < w; x++) {
-      const z0 = z[y * w + x];
+      const index = y * w + x, z0 = z[index];
+      const end = Math.min(nx[x], ny[y]);
       let occl = 0;
-      for (let d = step; d < maxDist; d += step * (d < 200 ? 1 : 2)) {
-        const ray = z0 + d * rise;
+      for (let k = 0; k < end; k++) {
+        const ray = z0 + rises[k];
         if (ray > zmax) break;
-        const fx = x + dirX * d;
-        const fy = y + dirZ * d;
-        if (fx < 0 || fy < 0 || fx > w - 1 || fy > h - 1) break;
-        const t = z[Math.round(fy) * w + Math.round(fx)];
-        const o = (t - ray) / (d * 0.06 + 3);
+        const diff = z[index + offsets[k]] - ray;
+        if (diff <= 0) continue;
+        const o = diff / softness[k];
         if (o > occl) {
           occl = o;
           if (occl >= 1) break;
         }
       }
-      const s = Math.min(1, Math.max(0, occl));
-      vis[y * w + x] = 1 - s * s * (3 - 2 * s);
+      const s = Math.min(1, occl);
+      out[index * 2] = Math.round(Math.fround(1 - s * s * (3 - 2 * s)) * 255);
     }
 
   // Ambient occlusion from a summed-area table.
@@ -77,14 +100,12 @@ export function bakeLight(
     return s / ((x1 - x0) * (y1 - y0));
   };
   const radii = [3, 10, 30];
-  const out = new Uint8Array(w * h * 2);
   for (let y = 0; y < h; y++)
     for (let x = 0; x < w; x++) {
       const c = y * w + x;
       let occ = 0;
       for (const r of radii) occ += Math.max(0, mean(x, y, r) - z[c]) / (r * step);
       const ao = Math.min(1, Math.max(0.3, 1 - occ * 1.2));
-      out[c * 2] = Math.round(vis[c] * 255);
       out[c * 2 + 1] = Math.round(ao * 255);
     }
   return { data: out, width: w, height: h };

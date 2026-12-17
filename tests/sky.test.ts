@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { moonEquatorial, moonPosition, skyState, sunEquatorial, sunPosition, toWorld, weatherAt, CLEAR } from '../src/sim/sky';
+import { moonEquatorial, moonPosition, nextSunEvent, skyState, sunEquatorial, sunPosition, toWorld, weatherAt, CLEAR } from '../src/sim/sky';
 
 const RAD = Math.PI / 180;
 const sep = (a: { ra: number; dec: number }, b: { ra: number; dec: number }) =>
@@ -53,4 +53,16 @@ describe('sky state and weather', () => {
     expect(w.windMs).toBeCloseTo(6, 6);
     expect(w.windFrom).toBeCloseTo(0, 6);
   });
+});
+
+test('sunset stays fixed during playback and flips to sunrise after crossing', () => {
+  const t = Date.UTC(2026, 5, 21, 20) / 1000;
+  const event = (at: number) => nextSunEvent(at, 36.96, -122.02);
+  const sunset = event(t).at!;
+  expect(sunset).toBeGreaterThan(t);
+  expect(event(t + 233.2).at).toBe(sunset);
+  expect(event(sunset - 1).up).toBe(true);
+  expect(event(sunset).up).toBe(false);
+  expect(event(sunset).at).toBeGreaterThan(sunset);
+  expect(nextSunEvent(t, 89, 0).at).toBeNull();
 });

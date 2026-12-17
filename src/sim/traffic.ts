@@ -254,7 +254,19 @@ type Track = {
   /** Last frame's drawn position (local metres, height in metres), for the correction. */
   px: number; pz: number; py: number; drawn: boolean;
   seen: number;
+  /** Cached per track: the ground under it (m) and when it was read (ms); its lights' blink phase. */
+  g?: number; gAt?: number; phase?: number;
 };
+
+/** Parsed colours by CSS string (liveries are few): no parsing per plane per frame. */
+const colours = new Map<string, THREE.Color>();
+const colourOf = (s: string) => {
+  let c = colours.get(s);
+  if (!c) colours.set(s, (c = new THREE.Color(s)));
+  return c;
+};
+/** How often (ms) a plane's ground is re-read. */
+const GROUND_EVERY = 1000;
 
 export class Traffic {
   private planes = new Map<string, Track>();
@@ -439,13 +451,13 @@ export class Traffic {
     for (const m of this.planeMeshes.values()) m.visible = show;
     if (!show) { this.card.hide(); return; }
     (this.mat.uniforms.uClock.value as number) = nowMs / 1000;
-    this.lightMat.uniforms.uPx.value = this.scene.canvas.width / Math.max(1, this.scene.canvas.clientWidth);
+    this.lightMat.uniforms.uPx.value = this.scene.canvas.width / Math.max(1, this.scene.cssW);
     this.lightN = 0;
     void this.poll(nowMs);
     const now = Date.now() / 1000;
     for (const [id, p] of this.planes) if (now - p.seen > PLANE_TTL) this.planes.delete(id);
     this.placePlanes(dt, now);
-    this.shipMesh.count = this.place(this.ships, this.shipMesh, MAX_SHIPS, dt, now, MIN_SHIP, false);
+    this.shipMesh.count = this.place(this.ships.values(), this.shipMesh, MAX_SHIPS, dt, now, MIN_SHIP, false);
     const lg = this.lights.geometry;
     lg.setDrawRange(0, this.lightN);
     for (const k of ['position', 'color', 'kind']) {
@@ -459,20 +471,23 @@ export class Traffic {
 
   /** Planes go to their family's mesh. */
   private placePlanes(dt: number, now: number) {
-    const n = new Map<Family, number>();
-    for (const t of this.planes.values()) t.visible = false;
-    for (const [f, mesh] of this.planeMeshes) {
-      const sub = new Map<string, Track>();
-      for (const [id, t] of this.planes) if (t.family === f) sub.set(id, t);
-      n.set(f, (mesh.count = this.place(sub, mesh, MAX_PER_FAMILY[f], dt, now, this.highlight ? MIN_PLANE_HI : MIN_PLANE, true)));
+    const by = this.byFamily;
+    for (const list of by.values()) list.length = 0;
+    for (const t of this.planes.values()) {
+      t.visible = false;
+      let list = by.get(t.family);
+      if (!list) by.set(t.family, (list = []));
+      list.push(t);
     }
-    return n;
+    for (const [f, mesh] of this.planeMeshes) mesh.count = this.place(by.get(f) ?? [], mesh, MAX_PER_FAMILY[f], dt, now, this.highlight ? MIN_PLANE_HI : MIN_PLANE, true);
   }
+  /** placePlanes' per-family lists, reused. */
+  private byFamily = new Map<Family, Track[]>();
 
   /** The plane nearest a screen point (CSS px), within PICK_PX. */
   pick(cx: number, cy: number): string | null {
-    const cam = this.scene.viewCamera, canvas = this.scene.canvas, eye = this.scene.shared.uEye.value as THREE.Vector3;
-    const w = canvas.clientWidth, h = canvas.clientHeight;
+    const cam = this.scene.viewCamera, eye = this.scene.shared.uEye.value as THREE.Vector3;
+    const w = this.scene.cssW, h = this.scene.cssH;
     let best: string | null = null, bestD = PICK_PX;
     for (const [id, t] of this.planes) {
       if (!t.visible) continue;
@@ -485,7 +500,7 @@ export class Traffic {
   }
 
   /** Where a track is on screen (CSS px), or null behind the camera. */
-  screenOf(t: Track, cam = this.scene.viewCamera, eye = this.scene.shared.uEye.value as THREE.Vector3, w = this.scene.canvas.clientWidth, h = this.scene.canvas.clientHeight): [number, number] | null {
+  screenOf(t: Track, cam = this.scene.viewCamera, eye = this.scene.shared.uEye.value as THREE.Vector3, w = this.scene.cssW, h = this.scene.cssH): [number, number] | null {
     const dx = t.wx - eye.x, dz = t.wz - eye.z;
     this.v.set(t.wx, t.wy - (dx * dx + dz * dz) / (2 * EARTH_R), t.wz).project(cam);
     if (this.v.z > 1 || this.v.z < -1) return null;
@@ -496,18 +511,23 @@ export class Traffic {
     return this.planes.get(id);
   }
 
-  private place(map: Map<string, Track>, mesh: THREE.InstancedMesh, max: number, dt: number, now: number, minSize: number, air: boolean) {
+  private place(tracks: Iterable<Track>, mesh: THREE.InstancedMesh, max: number, dt: number, now: number, minSize: number, air: boolean) {
     const sc = this.scene, far = sc.farField!, exag = sc.exag, eye = sc.shared.uEye.value as THREE.Vector3;
     const fade = Math.exp(-dt / EASE);
+    const ms = performance.now();
     let n = 0;
-    for (const t of map.values()) {
+    for (const t of tracks) {
       if (n >= max) break;
       const age = Math.max(0, Math.min(air ? 30 : 600, now - t.t));
       const [lat, lon] = advance(t.lat, t.lon, t.vN, t.vE, age);
       t.ox *= fade; t.oz *= fade; t.oy *= fade;
       const [lx, lz] = far.toLocal(lon, lat);
       const x = lx + t.ox, z = lz + t.oz;
-      const g = Math.max(sc.groundAt(x, z) ?? 0, sc.level);
+      // Ships ride the sea; planes need the ground below, re-read about once a second.
+      // (Every frame for planes on or near the ground: a cached height there shows as hops.)
+      const low = t.alt === null || t.alt < (t.g ?? 0) + 600;
+      if (air && (low || t.gAt === undefined || ms - t.gAt > GROUND_EVERY)) { t.g = sc.groundAt(x, z) ?? 0; t.gAt = ms; }
+      const g = Math.max(air ? t.g ?? 0 : 0, sc.level);
       let y: number;
       if (!air) y = sc.level;
       else if (t.alt === null) y = g + 2;
@@ -531,21 +551,21 @@ export class Traffic {
       this.q.setFromEuler(this.e);
       this.s.setScalar(size);
       mesh.setMatrixAt(n, this.m.compose(this.v, this.q, this.s));
-      if (air) this.c.set(t.colour); else shipColour(t.kind, this.c);
-      mesh.setColorAt(n, this.c);
+      mesh.setColorAt(n, air ? colourOf(t.colour) : shipColour(t.kind, this.c));
       const body = mesh.geometry.attributes.iBody as THREE.InstancedBufferAttribute, belly = mesh.geometry.attributes.iBelly as THREE.InstancedBufferAttribute;
-      const b = t.body ? this.c2.set(t.body) : BODY;
+      const b = t.body ? colourOf(t.body) : BODY;
       body.setXYZ(n, b.r, b.g, b.b);
       const moving = air && (t.alt !== null || speed > 1);
-      const e = t.belly ? this.c2.set(t.belly) : BELLY;
+      const e = t.belly ? colourOf(t.belly) : BELLY;
       belly.setXYZW(n, e.r, e.g, e.b, moving ? 1 : 0);
       if (air) this.addLights(t, this.m, moving, t.alt !== null);
       n++;
     }
-    mesh.instanceMatrix.needsUpdate = true;
-    mesh.instanceColor!.needsUpdate = true;
-    mesh.geometry.attributes.iBody.needsUpdate = true;
-    mesh.geometry.attributes.iBelly.needsUpdate = true;
+    // Upload only the instances drawn.
+    for (const a of [mesh.instanceMatrix, mesh.instanceColor!, mesh.geometry.attributes.iBody as THREE.BufferAttribute, mesh.geometry.attributes.iBelly as THREE.BufferAttribute]) {
+      a.clearUpdateRanges();
+      if (n) { a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
+    }
     return n;
   }
 
@@ -555,9 +575,12 @@ export class Traffic {
     const sp = this.spots.get(t.family);
     if (!sp) return;
     const g = this.lights.geometry, P = g.attributes.position.array as Float32Array, C = g.attributes.color.array as Float32Array, K = g.attributes.kind.array as Float32Array;
-    let h = 0;
-    for (const ch of t.info?.id ?? '') h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-    const phase = (h % 1000) / 1000;
+    if (t.phase === undefined) {
+      let h = 0;
+      for (const ch of t.info?.id ?? '') h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+      t.phase = (h % 1000) / 1000;
+    }
+    const phase = t.phase;
     const put = (x: number, y: number, z: number, r: number, gg: number, b: number, type: number) => {
       const i = this.lightN++;
       this.l.set(x, y, z).applyMatrix4(m);
@@ -632,8 +655,17 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, parent?:
 
 /** Hover tip, the selected plane's ring and its card. DOM over the canvas,
  *  placed every frame; all text goes in as textContent. */
+/** Write a transform only when it changed (a style write per frame invalidates style). */
+function setTransform(e: HTMLElement, v: string) {
+  if (e.dataset.tf !== v) { e.style.transform = v; e.dataset.tf = v; }
+}
+
 class PlaneCard {
   private root: HTMLElement;
+  private sizes: ResizeObserver;
+  private rootSize: [number, number] = [0, 0];
+  private cardSize: [number, number] = [0, 0];
+  private cursor = '';
   private tip: HTMLDivElement;
   private ring: HTMLDivElement;
   private card: HTMLDivElement;
@@ -651,19 +683,21 @@ class PlaneCard {
     this.tip = el('div', 'tl-plane-tip', this.root);
     this.ring = el('div', 'tl-plane-ring', this.root);
     this.card = el('div', 'tl-plane-card', this.root);
+    this.sizes = new ResizeObserver(() => {
+      this.rootSize = [this.root.clientWidth, this.root.clientHeight];
+      this.cardSize = [this.card.offsetWidth, this.card.offsetHeight];
+    });
+    this.sizes.observe(this.root);
+    this.sizes.observe(this.card);
+    this.rootSize = [this.root.clientWidth, this.root.clientHeight];
     this.tip.hidden = this.ring.hidden = this.card.hidden = true;
     const c = scene.canvas, o = { signal: this.off.signal };
     c.addEventListener('pointermove', (e) => { this.pointer = e.pointerType === 'mouse' ? [e.clientX, e.clientY] : null; }, o);
     c.addEventListener('pointerleave', () => { this.pointer = null; }, o);
     c.addEventListener('pointerdown', (e) => { this.down = [e.clientX, e.clientY, performance.now()]; }, o);
-    c.addEventListener('pointerup', (e) => {
-      const d = this.down;
-      this.down = null;
-      if (!d) return;
-      const moved = Math.hypot(e.clientX - d[0], e.clientY - d[1]);
-      if (moved > 6 && this.following) { this.following = false; this.fill(true); } // a drag: the view is yours again
-    }, o);
-    // Taps (orbit.ts): a plane under the finger takes the tap, before the
+    c.addEventListener('pointerup', () => { this.down = null; }, o);
+    c.addEventListener('pan', () => { if (this.following) { this.following = false; this.scene.followY = null; this.fill(true); } }, o); // a drag: the view is yours again
+    // Taps (nav.ts): a plane under the finger takes the tap, before the
     // ground probe sees it (a capture listener on the target runs first).
     c.addEventListener('tap', (e) => {
       const { x, y } = (e as CustomEvent<{ x: number; y: number }>).detail;
@@ -706,13 +740,15 @@ class PlaneCard {
     const tr = this.traffic;
     // Hover (mouse only): the nearest plane under the pointer.
     this.hover = this.pointer && !this.down ? tr.pick(this.pointer[0], this.pointer[1]) : null;
-    this.scene.canvas.style.cursor = this.hover ? 'pointer' : '';
+    const cursor = this.hover ? 'pointer' : '';
+    if (cursor !== this.cursor) this.scene.canvas.style.cursor = this.cursor = cursor;
     const h = this.hover && this.hover !== this.selected ? tr.track(this.hover) : null;
     const hp = h?.visible ? tr.screenOf(h) : null;
     if (h?.info && hp) {
       const p = h.info, k = aircraftKind(p.type, p.cat), al = airlineOf(p.call);
-      this.tip.textContent = [p.call || p.reg || p.id.toUpperCase(), al?.name, k.name].filter(Boolean).join(' · ');
-      this.tip.style.transform = `translate(${Math.round(hp[0] + 14)}px, ${Math.round(hp[1] - 30)}px)`;
+      const text = [p.call || p.reg || p.id.toUpperCase(), al?.name, k.name].filter(Boolean).join(' · ');
+      if (text !== this.tip.textContent) this.tip.textContent = text;
+      setTransform(this.tip, `translate(${Math.round(hp[0] + 14)}px, ${Math.round(hp[1] - 30)}px)`);
       this.tip.hidden = false;
     } else this.tip.hidden = true;
 
@@ -728,14 +764,14 @@ class PlaneCard {
     const p = t.visible ? tr.screenOf(t) : null;
     this.ring.hidden = !p;
     if (p) {
-      this.ring.style.transform = `translate(${Math.round(p[0])}px, ${Math.round(p[1])}px)`;
-      // The card sits beside the plane, kept on screen.
-      const W = this.root.clientWidth, H = this.root.clientHeight, cw = this.card.offsetWidth || 280, ch = this.card.offsetHeight || 200;
+      setTransform(this.ring, `translate(${Math.round(p[0])}px, ${Math.round(p[1])}px)`);
+      // The card sits beside the plane, kept on screen (sizes from the observer: no layout read per frame).
+      const [W, H] = this.rootSize, cw = this.cardSize[0] || 280, ch = this.cardSize[1] || 200;
       let x = p[0] + 28, y = p[1] - ch / 2;
       if (x + cw > W - 12) x = p[0] - 28 - cw;
       x = Math.max(12, Math.min(W - cw - 12, x));
       y = Math.max(70, Math.min(H - ch - 90, y));
-      this.card.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+      setTransform(this.card, `translate(${Math.round(x)}px, ${Math.round(y)}px)`);
     }
     this.card.hidden = false;
     if (performance.now() - this.lastFill > 500) this.fill(false);
@@ -820,6 +856,7 @@ class PlaneCard {
 
   dispose() {
     this.off.abort();
+    this.sizes.disconnect();
     this.scene.followY = null;
     this.tip.remove();
     this.ring.remove();

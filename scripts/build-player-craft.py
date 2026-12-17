@@ -8,6 +8,8 @@
 #   flapL / flapR  flaps about the fore-aft axis at the body (wings)
 #   glow   lit from inside (lights)
 #   tail   sways side to side behind its front (tails)
+#   rotor<X>  spins about the vertical through its own centre (one material per rotor: A, B, ...)
+#   trotor spins about the side axis through its centre (a tail rotor)
 # Painted parts also carry a per-vertex colour ("Col"), multiplied by the material's.
 # The viewer spins or flaps each kind about the centre / root of its parts.
 #   /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/build-player-craft.py [-- name ...]
@@ -685,7 +687,66 @@ def dragon():
         p.append(paint(membrane('membrane', tuple(el), [sh + S(0, 0.25, 0.05), sh.lerp(wr, 0.5) + S(0, 0.45, 0.1), wr], kind + '_ffffff', nt=3), lambda co, n: skin_col(co, n, sh)))
     return p
 
-CRAFT = {'skylark': skylark, 'pelican': pelican, 'biplane': biplane, 'swift': swift, 'saucer': saucer, 'roc': roc, 'unicorn': unicorn, 'dragon': dragon}
+# ---------------------------------------------------------------- hovering
+
+def chopper():
+    """Light helicopter: red, glass bubble, skids. Main rotor (rotorA) and tail rotor (trotor) spin."""
+    R, D, W, K = 'c_d8402f', 'c_2b2d31', 'c_f4f3ee', 'rotorA_303236'
+    p = [loft('cabin', [(2.05, 0.12, 0.15, 0.25), (1.75, 0.62, 0.6, 0.3), (1.0, 0.82, 0.78, 0.35), (-0.2, 0.84, 0.8, 0.4), (-1.2, 0.6, 0.62, 0.5), (-1.9, 0.3, 0.32, 0.62)], R, ring=20)]
+    p.append(loft('bubble', [(2.12, 0.1, 0.1, 0.4), (1.85, 0.6, 0.58, 0.55), (1.3, 0.8, 0.78, 0.62), (0.55, 0.8, 0.74, 0.7), (0.2, 0.55, 0.42, 0.95)], 'glass_3a5470', ring=18))
+    p.append(loft('stripe', [(1.0, 0.83, 0.12, 0.05), (-0.2, 0.85, 0.12, 0.08), (-1.2, 0.61, 0.12, 0.2)], W, ring=20))
+    p.append(loft('boom', [(-1.7, 0.28, 0.3, 0.62), (-6.3, 0.09, 0.11, 0.8)], R, ring=14))
+    p += fin(R, -5.65, 0.95, 0.5, 1.15, 30, 0.75, t=0.12)
+    p += wings(W, -5.0, 0.6, 0.42, 0.95, 0, 0, 0.72, t=0.1)
+    p.append(rod(D, (0, 0.1, 1.15), (0, 0.1, 1.72), 0.1))
+    p.append(ball(K, (0, 0.1, 1.8), 0.18, seg=12))
+    for s in (1, -1):
+        p.append(box(K, (0.3, 4.6, 0.05), (0, 0.1 + s * 2.42, 1.82)))
+    p.append(box('trotor_303236', (0.04, 0.16, 1.5), (0.24, -6.0, 0.85)))
+    p.append(box('trotor_303236', (0.04, 1.5, 0.16), (0.24, -6.0, 0.85)))
+    for s in (1, -1):
+        for y in (0.75, -0.75):
+            p.append(rod(D, (s * 0.45, y, -0.1), (s * 0.92, y, -0.74), 0.05))
+        p.append(rod(D, (s * 0.92, 1.55, -0.78), (s * 0.92, -1.4, -0.78), 0.065))
+        p.append(rod(D, (s * 0.92, 1.55, -0.78), (s * 0.92, 1.9, -0.6), 0.065))
+    p.append(ball('glow_ff3b3b', (0, -6.28, 1.0), 0.08, seg=8))
+    return p
+
+def airtaxi():
+    """Electric air taxi (lift + cruise): white with teal, high wing on two booms, four
+    lift rotors (rotorA-D, each its own centre) and a pusher propeller."""
+    W, T, D = 'c_f4f5f7', 'c_1fa5a0', 'c_2b2d31'
+    secs = [(3.8, 0.05, 0.05, 0.1), (3.4, 0.55, 0.55, 0.15), (2.4, 0.8, 0.78, 0.25), (0.5, 0.85, 0.82, 0.3), (-1.5, 0.7, 0.68, 0.35), (-3.2, 0.35, 0.4, 0.5), (-4.0, 0.16, 0.2, 0.6)]
+    p = [loft('fuselage', secs, W, ring=22)]
+    p.append(loft('belly', [(y, rx * 1.01, rz * 0.5, zc - rz * 0.5) for (y, rx, rz, zc) in secs[1:6]], T, ring=22))
+    p.append(loft('canopy', [(3.45, 0.1, 0.08, 0.45), (3.0, 0.56, 0.42, 0.6), (2.0, 0.72, 0.5, 0.76), (1.0, 0.62, 0.4, 0.86), (0.4, 0.2, 0.1, 0.9)], 'glass_22324a', ring=16))
+    p += wings(W, 0.9, 1.3, 0.85, 6.0, 0, 2, 1.05, x0=0.4, t=0.12)
+    p.append(rod(W, (0, 0.6, 0.75), (0, 0.6, 1.05), 0.35))
+    rotors = ['rotorA_2b2d31', 'rotorB_2b2d32', 'rotorC_2b2d33', 'rotorD_2b2d34']
+    k = 0
+    for s in (1, -1):
+        x = s * 2.8
+        p.append(loft('boom', [(2.85, 0.04, 0.04, 0.95, x), (2.45, 0.17, 0.17, 0.95, x), (-3.4, 0.15, 0.15, 1.0, x), (-3.85, 0.04, 0.04, 1.0, x)], W, ring=12))
+        for y in (2.3, -3.25):
+            z = 1.0
+            p.append(rod(D, (x, y, z), (x, y, z + 0.22), 0.07))
+            K = rotors[k]; k += 1
+            p.append(ball(K, (x, y, z + 0.26), 0.12, seg=10))
+            for b in (1, -1):
+                p.append(box(K, (0.2, 1.15, 0.04), (x, y + b * 0.62, z + 0.27)))
+        p.append(box(T, (0.45, 0.85, 0.06), (s * 6.2, 0.45, 1.27)))
+        p.append(ball('glow_' + ('3bff6a' if s > 0 else 'ff3b3b'), (s * 6.45, 0.45, 1.27), 0.08, seg=8))
+    p += fin(T, -2.9, 1.2, 0.6, 1.3, 35, 0.65, t=0.1)
+    p += wings(W, -3.15, 0.8, 0.5, 1.8, 15, 18, 0.85, t=0.1)
+    p += prop(-4.15, 0.6, 0.95, 3, spinner=T)
+    for s in (1, -1):
+        p.append(rod(D, (s * 0.45, 1.8, -0.4), (s * 0.6, 1.8, -0.75), 0.05))
+        p.append(wheel(D, (s * 0.62, 1.8, -0.82), 0.2, 0.12))
+        p.append(rod(D, (s * 0.45, -1.1, -0.35), (s * 0.7, -1.1, -0.75), 0.05))
+        p.append(wheel(D, (s * 0.72, -1.1, -0.82), 0.2, 0.12))
+    return p
+
+CRAFT = {'chopper': chopper, 'airtaxi': airtaxi, 'skylark': skylark, 'pelican': pelican, 'biplane': biplane, 'swift': swift, 'saucer': saucer, 'roc': roc, 'unicorn': unicorn, 'dragon': dragon}
 
 only = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else list(CRAFT)
 for name in only:

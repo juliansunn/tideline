@@ -230,3 +230,328 @@ Same-machine A/B against main (afb542c) on :3001; the laptop was capped at
 | zoom-in | 8 → 47 | 44 → 6 | 36.5 → 35.8 | 3 → 4 |
 | low-pass | 11 → 63 | 41 → 0 (settled 0.8 s) | 35.8 → 36.4 | 13 → 12 |
 | cruise | 13 → 74 | 46 → 0 (settled 3.9 s) | 36.8 → 35.5 | 10 → 9 |
+
+## B11+ Phase A: governor, shadow pass, sky, cars, planes (2026-12-14), branch perf/audit-3
+
+Same-machine A/B against main (4911908) served from a worktree on :3002. The
+machine was under heavy outside load the whole time (load avg 10–186, an iOS
+simulator app at ~140% CPU), so wall-clock numbers swing ±30% run to run.
+Every comparison is interleaved main/branch/branch/main (ABBA).
+
+Changes:
+- Governor (governor.ts, engine.ts LADDER): only steady frames count (no job,
+  no stats event, no new GPU geometry/texture in the frame; if nothing is
+  steady for 20 s, every frame counts). A descent that doesn't pay (≥3 levels
+  down bought <3% a level) is undone and blocked with backoff. The ladder now
+  trades shadow/reflection refresh rate (every 2nd/3rd frame) and size, then
+  MSAA and bloom, before pixel ratio.
+- Shadow pass (shadows.ts, scene.ts): casters culled to the light's box;
+  the pass is skipped when the box, the held sun (moves in 0.05° steps), the
+  eye (4 m), the ground map version and every caster drawn (id, matrix,
+  instance count, fades) hash the same; depth-only (colorWrite off); casters
+  drawn through a camera layer instead of hiding every other mesh; no
+  per-frame allocations in place().
+- Sky drawn after the near opaque things with a depth test (far plane), so it
+  only shades uncovered pixels. Horizon rings and quad tiles draw after it:
+  their polygon offset can push depth to the far plane, where the sky would
+  cover them (caught in a screenshot A/B). Water computes the sky colour only
+  when there's no planar reflection.
+- Cars: one Intl formatter per zone (roadDemand.zoneFormat, also Viewer's
+  roadNote); local clock re-read only when the tide clock moves 30 s; no
+  per-vehicle colour parse, palette closure or [-1, 1] array; step() reuses
+  its buffer; the nearest-first sort precomputes distances; reground does
+  at most 2000 points a frame; canvas.clientWidth → scene.cssW.
+- Planes/ships: per-family arrays instead of 8 Maps a frame; colours parsed
+  once per CSS string; ground under planes re-read once a second, never for
+  ships; blink phase cached; only drawn instances uploaded; no layout reads
+  (ResizeObserver for card sizes, scene.cssW/H) and no style writes unless
+  changed.
+- Shader warm-up: each new caster vertex shader's depth variant is linked
+  with compileAsync when its tile (or the aircraft) arrives.
+- lod-bench: new runs sf-steady (warm SF, slow orbit) and flight-sf, the
+  governor level in each result, and --level n to hold a quality level.
+  perf-probe/-governor/-profile take BASE=… for the A/B server.
+
+Steady SF downtown at forced High, 10 s CPU profile (perf-profile.mjs), ABBA:
+
+| | main | branch |
+|---|---|---|
+| frames in 10 s | 234, 249 | 391, 388 |
+| p50 / p95 ms | 44.0 / 55.0, 39.5 / 50.7 | 25.7 / 27.4, 25.6 / 28.8 |
+| renderShadows ms/frame | 0.79, 0.92 | 0.30, 0.28 |
+| cars clock (refresh → localTime) ms/frame | 0.38, 0.35 | ~0 |
+| placePlanes ms/frame | 0.35, 0.38 | 0.26, 0.19 |
+
+Shadow pass with the camera still: drawn 30 of 183 frames (detail still
+fading in); orbiting: every frame (the light's box moves), 10 casters after
+culling.
+
+lod-bench at level 0 (fixed), ABBA (cold-beach twice); main → branch:
+
+| run | fps | p95 ms | frames >50 ms |
+|---|---|---|---|
+| cold-beach | 24, 28, 24, 23 → 24, 23, 23, 20 | 67.8, 68.1, 97.9, 77.2 → 87.1, 90.2, 93.9, 93.4 | 108, 97, 244, 206 → 176, 156, 220, 248 |
+| zoom-in | 40, 31 → 36, 33 | 61, 61.4 → 58.6, 55.9 | 56, 45 → 63, 47 |
+| sf-steady | 26, 26 → 33, 34 | 54.6, 58.8 → 53.1, 42.7 | 40, 64 → 44, 21 |
+| flight-sf | 22, 16 → 25, 20 | 90.6, 89.1 → 84.5, 84.9 | 209, 228 → 188, 199 |
+| low-pass | 23, 26 → 26, 25 | 74.8, 78.3 → 69.1, 73 | 227, 170 → 192, 228 |
+| cruise | 29, 26 → 27, 26 | 81.4, 90.9 → 76.4, 82 | 212, 264 → 182, 238 |
+
+sf-steady is the clear win (+30% fps). Cold start is load-bound (stall
+totals even: 7.2 / 6.6 s main vs 5.8 / 7.1 s branch; texSubImage2D swung
+either way with the network); the rest is within noise.
+
+Governor (perf-governor.mjs, auto; level/fps every 3 s):
+- main: SF sinks to 9 (Lowest) at ~35 fps; Santa Cruz to 6 at ~53.
+- branch: SF 0 → 2 → 4 → 6 and holds 6 at 45–55 fps (one late step to 9);
+  Santa Cruz tried 2 and 4, undid them, stayed at High at 30–37 fps.
+  Still noisy under this load: worth re-running on a quiet machine.
+
+Not done in Phase A (Phase B): reflection size in CSS px and a cheaper
+reflection pass, React panel split, worker pool for town builds.
+
+## B11+ Phase B #9: town load (2026-12-14)
+
+`node scripts/town-load.mjs <lat,lon> 60` (cold page, waits until the detail layer has no work left; with `stats.tiles` it also breaks each tile's time down). ABBA against main on :3002, machine load avg 45–57, so absolutes are pessimistic.
+
+| settle (s) | main | branch | main | branch |
+|---|---|---|---|---|
+| SF downtown | 42.9 | 19.7 | 32.4 | 23.8 |
+| Santa Cruz | 26.3 | 17.0 | 25.7 | 18.8 |
+
+(The branch also loads the far-ring lite tiles, which main doesn't have.)
+
+What it was, SF, one worker: 49 tiles × ~1 s each built in turn (~60 s of worker time), and each tile held one of 5 build slots through its downloads and a 0.9 s wait for its photo, so most tiles hadn't started downloading. Worker time by stage: photo decode 30 s, tree mask 14 s, buildings 8.5 s, mesh + roof atlas 5 s.
+
+Changes:
+- Tree mask (treeSpots.ts OpenMask): scanline fill for polygons and per-row capsule spans for roads, the same cells exactly; 18× faster (14 s → 0.5 s of worker time at SF).
+- Build workers: a pool of up to 3 (hardwareConcurrency/3; 2 on low-memory devices), least-loaded first.
+- Downloads start for every wanted tile at once (prefetch, ordered by the load queue); only building is limited. Photos are then usually in by build time: rebuilds for late photos 5–22 → ~1.
+- No-ground check before a tile takes a slot.
+- Photo decode without colour/alpha conversion. (WebCodecs ImageDecoder tried: same pixels, no faster; not kept.)
+
+Still short of the <5 s target: worker time is now buildings (~0.3 s/tile), mesh/atlas and decode, under load.
+
+## Audit 3 follow-up · terrain, lighting and flight · 2026-12-16
+
+The height maps now draw only intersecting grid rows and stop after a finer
+ring covers the entire map. The GPU probe replays both paths on the same
+live terrain and compares every R32F sample. These are triangles per ring
+height pass, excluding the separate window mesh.
+
+| View | Full grid | Cropped window map | Cropped detail map | Different heights |
+|---|---:|---:|---:|---:|
+| SF flight, production smoke | 1,635,342 | 377,118 | 273,896 | 0 / 8,388,608 |
+| Santa Cruz beach, dev smoke | 1,635,342 | 353,612 | 274,918 | 0 / 8,388,608 |
+
+- Terrain and wave depth use hardware float filtering where available.
+  The four-tap fallback remains. Rock noise is skipped on gentle slopes.
+  HiDPI mirrors use CSS dimensions with a mip correction. At 1920 × 1080
+  CSS pixels and 2× DPR, High renders a 1440 × 810 mirror instead of
+  2880 × 1620. The main view keeps its original resolution.
+- Terrain, land and flood uploads use changed rectangles. Seabed smoothing
+  pads edits for the 7 × 7 filter and refreshes the entire grid on tide
+  changes. A single 960 × 640 height tile is 2.46 MB of worker input vs
+  22.12 MB for the whole desktop grid, plus land data only when changed.
+  Aerial uploads use painted canvas slots. All 27 sampled texels matched
+  the canvas in the beach probe.
+- Existing workers decode Terrarium. The initial visible ring has priority
+  and the loading overlay waits up to three seconds for terrain. This changes
+  the meaning of first-view timing compared with previous runs. The desktop
+  cache holds 208 ring tiles, down from 400. All four active rings use 148.
+- Lighting precomputes ray steps and merges pending rebuild requests.
+  Interleaved Node comparison on synthetic 2880 × 1920 elevations, 6 m
+  cells, exaggeration 1.5, sun (-0.55, 0.37, 0.76) gave 350/309/301/309 ms
+  before and 268/198/185/185 ms after with identical bytes. Low sun
+  (0.7, 0.08, -0.3) gave 523/517 vs 560/296 ms, also identical.
+- Flight instruments poll locally. The sunrise/sunset display caches the
+  next crossing and refines the ten-minute search to one second.
+
+Run `node scripts/perf-probe.mjs beach-low --smoke --check-heights --check-textures`
+against dev or add `--production` for port 3005. Smoke waits for the sharp
+ring and samples three seconds. The optional readbacks run after timing.
+Draw counters now include every pass. Older results counting only the final
+tone-map triangle are unsuitable for comparing geometry.
+
+Final production flight, `node scripts/perf-probe.mjs flight-sf --production --check-heights --check-textures`,
+1200 × 750, forced High, Chrome/Metal, 20 s after the capped loading wait.
+Median 33.7 ms (30 FPS), p95 105.2 ms, worst 525.3 ms, 81 frames over
+50 ms, heap 773 MB. First view signal 5.69 s. The 27.4 s wait exceeded
+the 25 s timeout, so this run does not establish town settlement time.
+Both height maps repeated the SF counts above. All 27 photo samples
+matched and no WebGL errors were reported. The probe selects Skylark
+instead of flying with the ride chooser covering the view.
+
+The machine's one-minute load average was 141 just after the flight.
+Treat these wall times as stress measurements. No matched whole-app FPS
+gain, phone result or sub-five-second town load is established by this run.
+
+### Santa Cruz Wharf water check
+
+With the dev server on port 3000, run `node scripts/wharf-check.mjs` in an
+environment with Chrome. Use `--production` for a production server on port
+3005. The check waits for terrain and the wharf building tile, samples a
+41 × 61 grid offshore, and writes overhead, side, end and west views to
+`/tmp/wharf-*.jpg`. The end view faces 328° toward the beach. Inspect the
+pilings and the water beyond the end of the deck for exposed terrain.
+
+On the AWS fallback, the original terrain included returns up to +18 m
+beside the wharf. After applying the ocean mask, all 2,501 offshore samples
+were below zero, with a maximum of −5.53 m before the local datum offset.
+The sloping shelf is an estimate capped at 15 m depth. It affects simulated
+depths where fallback terrain is used. NOAA grids retain their original
+elevations. The coarse startup preview can still use height alone until the
+mapped terrain loads.
+
+### Aerial ocean and descent
+
+Run `node scripts/ocean-check.mjs --production` with Chrome and a production
+server on port 3005. Omit the flag for dev on port 3000. The probe saves
+`/tmp/ocean-after-*.jpg` or, with `--before`, a separate baseline set.
+It samples 60 frames per stationary view at 1024 × 640, fixed High,
+and checks that unused height maps stop updating. The last view returns
+to Santa Cruz Wharf from a regional overview and waits for wave detail.
+
+The original bay shot showed a rectangular lighting change where the wave
+window met the distant sea. The two now use the same aerial lighting once
+waves fade out, with a separate term for nearshore depth. Offshore colour
+and wind texture are procedural. The ocean shader skips the wave and foam
+path at full aerial blend. Sun glitter uses fixed scales in the world so
+the view-dependent pixel footprint only fades detail. The 60 km view can
+still show a sharp imagery resolution boundary on land as tiles load.
+
+The first production pass before the tree and pole culling changes gave
+16.5–16.7 ms median frames in the five aerial shots. The 88 m return drew
+13.13 million triangles per frame across all passes and took 65.7 ms
+median. The dev baseline used different live wind and machine load.
+
+Final production repeat, Chrome/Metal, 60 stationary frames per view
+
+| Eye height and direction | Median ms | p95 ms | Triangles/frame |
+| --- | ---: | ---: | ---: |
+| 3,067 m toward shore | 16.4 | 21.2 | 203,884 |
+| 16,904 m over bay | 18.3 | 55.3 | 178,090 |
+| 3,875 m toward sun | 16.6 | 32.3 | 552,548 |
+| 60,099 m coast | 16.9 | 28.4 | 398,936 |
+| 190,944 m regional | 16.1 | 24.2 | 77,576 |
+| 88 m wharf return | 60.0 | 170.3 | 13,282,664 |
+
+Both height-map checks passed. The wharf and full wave detail returned.
+Streaming state and system load varied between runs. The return still
+misses the frame budget, and the repeat does not establish an overall
+triangle or frame-time improvement from instance culling. Profile the
+main, shadow and reflection draws on the return with matched loaded tiles.
+
+### Wharf reflection cadence and tree detail
+
+Run `node scripts/ocean-check.mjs --production --mirror --trees` for the
+descent plus a stationary versus moving reflection check and an ABBA
+comparison of tree geometry. Add `--wharf-only` for a direct visit, which
+can have different streamed content and frame times.
+
+Chrome/Metal production repeat, fixed High at 1024 × 640. The five aerial
+medians in the order above were 16.9, 16.3, 16.5, 16.6 and 16.8 ms.
+Both height-map checks passed. The wharf return measured 53.4 ms median,
+84.0 ms p95 and 4,302,618 triangles/frame. Water was clear of the raised
+terrain around the wharf. The 60 km land imagery edge remains visible.
+
+The mirror rendered 30 times in 60 stationary frames (52.7 ms mean),
+60 with forced refresh (54.9 ms mean), and 20 in 20 frames while panning.
+The main view still animates waves every frame. With matching instance
+counts and no shadow redraw, the main and mirror tree draws together
+fell from 6,200,547 to 2,383,502 triangles/frame. Full-detail medians
+were 56.1 and 56.7 ms versus 57.1 and 56.9 ms with distance-based detail.
+This saves geometry but shows no consistent frame-time win from trees.
+Profile CPU and GPU time separately before further reducing detail.
+
+### Wharf water shader (2026-12-16)
+
+The wharf view is GPU-bound on the water's fragment shader. At 1440 x 900 @2x
+(canvas 2419 x 1512), fixed High, replacing it with a flat colour took 130 ms
+to 45 ms. Shadows and reflections were worth about 3 ms together. Open-water pixels now
+interpolate the vertices' wave surface, and the chop uses a closed-form noise
+gradient. Same page, shaders swapped back and forth, median ms before / after:
+
+| View | Before | After |
+| --- | --- | --- |
+| Wharf, 1024 x 640 @1x | 26, 47, 48 | 35, 36, 38 |
+| Wharf, @2x | 115-124 | 86-96 |
+| Wharf, @2x, runtime=stream | 94-101 | 87-90 |
+| 6 m surf at the beach, @2x | 157-170 | 149-163 |
+
+Absolute times move between runs, so compare within a row only.
+
+### Big surf and the near edge of the wave mesh (2026-12-16)
+
+Breakers now interpolate the mesh's wave surface too, except where waves are
+short of grid cells and at the waterline. 6 m swell, @2x, fixed High, current
+viewer, per-pixel waves versus interpolated, median ms:
+
+| View | Before | After |
+| --- | --- | --- |
+| At the beach (eye 53 m) | 64, 105-115 | 77-86 |
+| Off the wharf | 105-114 | 97-103 |
+| Above the bay (eye 720 m) | 127-146 | 120-131 |
+
+Waves now fade out between 400 and 1,000 m up (was 700 to 1,600). Turning
+them off altogether took 720 m from 121-144 to 85-100 ms, and 1,400 m from
+114-120 to 92-95 ms. At 720 m they are still partly on.
+
+The mesh was laid out on the flat sea, so tall crests near a low eye lifted
+its near edge into view (a dark wedge, up to 7.7% of the screen).
+`gridBottom()` in scene.ts starts it closer. 96 checks, four views in both
+viewers: nothing missing.
+
+### Ground shading (2026-12-16)
+
+Measure by drawing in a loop and reading back a pixel after each frame, so the
+GPU has finished before the clock stops, with settings rotated in short bursts.
+Timing requestAnimationFrame right after a switch partly times the setting
+before it: that wrongly put ~60 ms on the town. Buildings, trees,
+lamps and vehicles together are worth 0 to 7 ms here. The ground's shader was
+about half of a street-level frame.
+
+- Lake shading is compiled out for ground with no lake (lakeCells.ts, DRY_FS in
+  quadTerrain.ts). Its presence alone cost time, even where it never ran.
+- Ground and sea tiles under opaque water are no longer shaded (uSeaHide).
+
+@2x, fixed High, median ms, old versus new in the same page:
+
+| View | Current viewer | runtime=stream |
+| --- | --- | --- |
+| Wharf | 47.4 to 34.1 | 42.4 to 34.4 |
+| Above the bay (eye 720 m) | 64.1 to 54.6 | 52.0 to 40.8 |
+| Street level, no lake near | 20.6 to 18.9 | 20.9 to 19.1 |
+| By the river | 27.9 to 26.6 | 19.8 to 19.3 |
+| Beach, 6 m surf | 66.7 to 66.3 | 52.7 to 52.9 |
+
+The same method on the water changes above: wharf 87.5 to 61.4, beach in 6 m
+surf 106.8 to 79.5, off the wharf in 6 m surf 76.4 to 61.9 (before this ground work).
+
+### Big surf (2026-12-17)
+
+In 6 m surf at the beach the water's pixels were ~45 of ~85 ms. The shaders
+that draw the sea (water mesh, horizon rings, streaming tiles) now read their
+noise from a table (noiseLattice.ts, NOISE_TEX) instead of four sin hashes a
+sample. All three must use the same noise: they share the far sea's colour.
+
+@2x, fixed High, other work running on the laptop, median ms, old versus new
+in the same page:
+
+| View | Current viewer | runtime=stream |
+| --- | --- | --- |
+| Beach, 6 m surf | 84.5 to 72.1 | 88.2 to 76.3 |
+| Close to the surf | 74.9 to 66.2 | 66.0 to 59.0 |
+| 6 km up | 33.3 to 28.4 | 40.9 to 37.0 |
+| Wharf; offshore in 6 m surf | within noise | within noise |
+
+Tried and left out:
+
+- A denser water mesh in place of per-pixel waves: 640 cells cost 3 ms more
+  than it saved, 800 cells 10 ms more.
+- Hiding more of the seabed by the breaking limit: at the default wave
+  exaggeration the safe depth only goes from 22 to 19 m, no gain.
+- Leaving out the swell crossfade or the sky: 0 to 3 ms, within noise.
+
+What's left is spread thin over the water's shading (foam ~8 ms, the rest a few
+ms each). Antialiasing is 12 to 14 ms of this view.

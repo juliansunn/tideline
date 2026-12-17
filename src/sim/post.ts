@@ -78,8 +78,9 @@ void main() {
 const LEVELS = 5;
 
 export class Post {
+  static readonly BLOOM = 0.12;
   /** Bloom strength; 0 turns the bloom passes off. */
-  bloom = 0.12;
+  bloom = Post.BLOOM;
   private hdr: THREE.WebGLRenderTarget;
   private chain: THREE.WebGLRenderTarget[] = [];
   private scene = new THREE.Scene();
@@ -104,6 +105,21 @@ export class Post {
     this.quad = new THREE.Mesh(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)), this.final);
     this.quad.frustumCulled = false;
     this.scene.add(this.quad);
+  }
+
+  warm() {
+    for (const material of [this.down, this.up, this.final]) {
+      const mesh = new THREE.Mesh(this.quad.geometry, material);
+      void this.r.compileAsync(mesh, this.cam, this.scene).catch(() => undefined);
+    }
+  }
+
+  /** Multisampling of the HDR target (antialiasing); 0 = none. */
+  get samples() { return this.hdr.samples; }
+  set samples(n: number) {
+    if (n === this.hdr.samples) return;
+    this.hdr.samples = n;
+    this.hdr.dispose(); // reallocated at the new sample count on next use
   }
 
   /** Point rendering at the HDR target, sized to the canvas. */

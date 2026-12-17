@@ -1,0 +1,174 @@
+{
+  "base": "http://localhost:3000",
+  "cpu": 1,
+  "terrain": "window",
+  "date": "2026-12-14T18:15:19.482Z",
+  "runs": [
+    {
+      "run": "cold-beach",
+      "firstViewS": 2.1,
+      "fps": 36,
+      "p95ms": 90.6,
+      "maxms": 405,
+      "long50": 148,
+      "settleS": "never",
+      "pops": {
+        "detail-rebuild": {
+          "n": 8,
+          "max": 0
+        }
+      },
+      "loads": {
+        "window-tile": 8,
+        "detail-new": 49,
+        "detail-rebuild": 8
+      },
+      "groundStepMaxPx": 0.12,
+      "gpu": {
+        "geometries": 141,
+        "textures": 52,
+        "tris": 1
+      },
+      "busyAtEnd": {
+        "window": 1,
+        "detail": 3
+      },
+      "heapMB": 605,
+      "reqs": 939,
+      "MB": 61.5,
+      "kinds": {
+        "other": "143/3.6MB (59 repeats)",
+        "app": "85/0.1MB (39 repeats)",
+        "imagery": "295/35.5MB (11 repeats)",
+        "vector": "268/10.4MB (70 repeats)",
+        "terrarium": "148/11.9MB"
+      },
+      "errors": []
+    },
+    {
+      "run": "zoom-in",
+      "firstViewS": 3.2,
+      "fps": 56,
+      "p95ms": 65.2,
+      "maxms": 1204,
+      "long50": 53,
+      "settleS": "never",
+      "pops": {},
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 26
+      },
+      "groundStepMaxPx": 0.38,
+      "gpu": {
+        "geometries": 120,
+        "textures": 50,
+        "tris": 1
+      },
+      "busyAtEnd": {
+        "detail": 28
+      },
+      "heapMB": 570,
+      "reqs": 1053,
+      "MB": 72.9,
+      "kinds": {
+        "other": "183/6.5MB (69 repeats)",
+        "app": "85/0.1MB (39 repeats)",
+        "imagery": "325/41.6MB (23 repeats)",
+        "vector": "312/12.9MB (89 repeats)",
+        "terrarium": "148/11.9MB"
+      },
+      "errors": []
+    },
+    {
+      "run": "low-pass",
+      "firstViewS": 3.3,
+      "fps": 52,
+      "p95ms": 62.5,
+      "maxms": 673,
+      "long50": 113,
+      "settleS": 0,
+      "pops": {
+        "ring13": {
+          "n": 2,
+          "max": 0
+        },
+        "detail-rebuild": {
+          "n": 5,
+          "max": 0
+        }
+      },
+      "loads": {
+        "detail-new": 63,
+        "window-tile": 9,
+        "ring13": 2,
+        "detail-rebuild": 5
+      },
+      "groundStepMaxPx": 0.29,
+      "gpu": {
+        "geometries": 163,
+        "textures": 58,
+        "tris": 1
+      },
+      "busyAtEnd": {},
+      "heapMB": 652,
+      "reqs": 1346,
+      "MB": 103.2,
+      "kinds": {
+        "other": "223/3.6MB (104 repeats)",
+        "app": "85/0.1MB (39 repeats)",
+        "imagery": "532/73.6MB (26 repeats)",
+        "vector": "344/12.7MB (118 repeats)",
+        "terrarium": "162/13.2MB"
+      },
+      "errors": []
+    },
+    {
+      "run": "cruise",
+      "firstViewS": 1.2,
+      "fps": 52,
+      "p95ms": 68.8,
+      "maxms": 303,
+      "long50": 142,
+      "settleS": 7.5,
+      "pops": {
+        "ring11": {
+          "n": 1,
+          "max": 0
+        },
+        "ring13": {
+          "n": 3,
+          "max": 0
+        },
+        "detail-rebuild": {
+          "n": 30,
+          "max": 0
+        }
+      },
+      "loads": {
+        "window-tile": 9,
+        "detail-new": 73,
+        "ring11": 1,
+        "ring13": 3,
+        "detail-rebuild": 30
+      },
+      "groundStepMaxPx": 0.18,
+      "gpu": {
+        "geometries": 195,
+        "textures": 65,
+        "tris": 1
+      },
+      "busyAtEnd": {},
+      "heapMB": 563,
+      "reqs": 1510,
+      "MB": 119.4,
+      "kinds": {
+        "other": "249/5.0MB (121 repeats)",
+        "app": "85/0.1MB (39 repeats)",
+        "imagery": "610/85.8MB (42 repeats)",
+        "vector": "392/13.5MB (142 repeats)",
+        "terrarium": "174/15.0MB"
+      },
+      "errors": []
+    }
+  ]
+}

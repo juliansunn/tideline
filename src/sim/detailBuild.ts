@@ -7,7 +7,7 @@
 
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
-import { ShapeUtils, Vector2 } from 'three';
+import { DataUtils, ShapeUtils, Vector2 } from 'three';
 import { CANOPY_PX, canopySpots } from './canopy';
 import { offsetLine, roadStyle } from './roads';
 import { minRect, type Rect } from './geom';
@@ -24,6 +24,9 @@ export const MAX_TREES = 12000;
 const M2_PER_TREE = 110;
 /** Ground grid samples per side (tile corners included). */
 export const GROUND_N = 65;
+/** Lite (far) tiles keep buildings mapped at least this tall (m), or this big (m²). */
+const LITE_TALL = 12;
+const LITE_AREA = 1500;
 
 type Pt = { x: number; y: number };
 const lonOf = (x: number) => (x / 2 ** Z) * 360 - 180;
@@ -47,7 +50,8 @@ export type Img = { data: Uint8ClampedArray; w: number; h: number };
 /** Decode a JPEG/PNG to pixels (worker or main thread). */
 export async function decodeImage(buf: ArrayBuffer): Promise<Img | null> {
   try {
-    const bmp = await createImageBitmap(new Blob([buf]));
+    // No colour-space or alpha conversion: the bytes as encoded (sRGB photos, opaque).
+    const bmp = await createImageBitmap(new Blob([buf]), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
     const c = new OffscreenCanvas(bmp.width, bmp.height);
     const ctx = c.getContext('2d', { willReadFrequently: true })!;
     ctx.drawImage(bmp, 0, 0);
@@ -61,6 +65,9 @@ export async function decodeImage(buf: ArrayBuffer): Promise<Img | null> {
 /** A roof's colour (linear) from the photo: the middle half by brightness of
  *  the pixels inside the footprint shrunk towards its centre (keeps off eaves,
  *  shadows and the yard). Ring in tile fractions. Null where the photo has nothing. */
+const ROOF_KEYS = new Float64Array(4096);
+/** sRGB byte → linear */
+const LIN8 = Float32Array.from({ length: 256 }, (_, v) => lin(v / 255));
 export function roofColour(img: Img, ring: Pt[]): [number, number, number] | null {
   let cx = 0, cy = 0;
   const n = ring.length > 1 && ring[0].x === ring[ring.length - 1].x && ring[0].y === ring[ring.length - 1].y ? ring.length - 1 : ring.length;
@@ -71,24 +78,43 @@ export function roofColour(img: Img, ring: Pt[]): [number, number, number] | nul
   for (const p of s) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
   const i0 = Math.max(0, Math.floor(x0)), j0 = Math.max(0, Math.floor(y0)), i1 = Math.min(img.w - 1, Math.floor(x1)), j1 = Math.min(img.h - 1, Math.floor(y1));
   const step = Math.max(1, Math.ceil(Math.sqrt(((i1 - i0 + 1) * (j1 - j0 + 1)) / 600)));
-  const px: number[][] = [];
+  // Samples as brightness × 2²² + pixel index: one numeric sort orders them by
+  // brightness, then in scan order (as a stable sort of the samples would).
+  const keys = ROOF_KEYS;
+  let n0 = 0;
   const take = (i: number, j: number) => {
     const o = (j * img.w + i) * 4, r = img.data[o], g = img.data[o + 1], b = img.data[o + 2];
     if (Math.max(r, g, b) < 10) return; // no photo here
     if (treeLike(r, g, b) > 0.4) return; // a tree over the roof
-    px.push([0.3 * r + 0.59 * g + 0.11 * b, r, g, b]);
+    if (n0 < keys.length) keys[n0++] = (30 * r + 59 * g + 11 * b) * 4194304 + (o >> 2);
   };
-  for (let j = j0; j <= j1; j += step) for (let i = i0; i <= i1; i += step) if (insideRing(i + 0.5, j + 0.5, s)) take(i, j);
-  if (px.length < 3) {
+  // Row by row: the spans inside the shrunk footprint (crossings), sampled every step.
+  const xs: number[] = [];
+  for (let j = j0; j <= j1; j += step) {
+    const py = j + 0.5;
+    xs.length = 0;
+    for (let a = 0, k = s.length - 1; a < s.length; k = a++) {
+      const p = s[a], q = s[k];
+      if (p.y > py !== q.y > py) xs.push(((q.x - p.x) * (py - p.y)) / (q.y - p.y) + p.x);
+    }
+    xs.sort((p, q) => p - q);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      // i + 0.5 strictly between the crossings, on the step grid from i0.
+      let i = Math.max(i0, Math.ceil(xs[k] - 0.5));
+      i = i0 + Math.ceil((i - i0) / step) * step;
+      for (; i <= i1 && i + 0.5 < xs[k + 1]; i += step) if (i + 0.5 > xs[k]) take(i, j);
+    }
+  }
+  if (n0 < 3) {
     const i = Math.floor(cx * img.w), j = Math.floor(cy * img.h);
     if (i < 0 || j < 0 || i >= img.w || j >= img.h) return null;
     take(i, j);
   }
-  if (!px.length) return null;
-  px.sort((a, b) => a[0] - b[0]);
-  const a = Math.floor(px.length * 0.25), b = Math.max(a + 1, Math.ceil(px.length * 0.75));
+  if (!n0) return null;
+  const px = keys.subarray(0, n0).sort();
+  const a = Math.floor(n0 * 0.25), b = Math.max(a + 1, Math.ceil(n0 * 0.75));
   const out: [number, number, number] = [0, 0, 0];
-  for (let k = a; k < b; k++) for (let c = 0; c < 3; c++) out[c] += lin(px[k][c + 1] / 255);
+  for (let k = a; k < b; k++) { const o = (px[k] % 4194304) * 4; for (let c = 0; c < 3; c++) out[c] += LIN8[img.data[o + c]]; }
   const c = out.map((v) => (v / (b - a)) * ROOF_GAIN) as [number, number, number];
   // Most roofs are near grey (shingle, tar, metal); the photo's colour cast
   // reads as olive on them. Pull towards grey, but keep red tile red.
@@ -178,6 +204,11 @@ export type BuildInput = {
   /** canopy cover percent (CANOPY_PX², row-major from the north-west), when trees are wanted */
   cover: Uint8Array | null;
   withTrees: boolean;
+  /** far off (Detail's far ring): only the big and tall buildings, plain boxes; no lamps, roads or trees */
+  lite?: boolean;
+  /** parapets and rooftop units (default on): only near the eye, where they're more
+   *  than a pixel; they're over half the vertices of a dense tile */
+  roofDetail?: boolean;
   /** metres per degree (local frame) */
   sx: number; sy: number;
   exag: number;
@@ -190,18 +221,47 @@ export type BuildInput = {
   atlasJpg?: ArrayBuffer | null;
   atlasImg?: Img | null;
 };
-/** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none) */
-export type Buildings = { position: Float32Array; normal: Float32Array; color: Float32Array; facade: Float32Array; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Float32Array };
+/** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none).
+ *  Packed small for the upload (a town is millions of vertices): normal as
+ *  normalized bytes, color as half floats, roofUv as normalized shorts. */
+export type Buildings = { position: Float32Array | Int16Array; normal: Int8Array; color: Uint16Array; facade: Float32Array | Int16Array; /** what position and facade are multiplied by in the shader (1: floats) */ q: [number, number]; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Int16Array; /** of everything but color and roofUv: equal → a photo rebuild changes only those two */ shape: number };
+/** FNV-1a over some arrays' bytes (4 at a time). */
+function hashArrays(arrs: ArrayBufferView[]) {
+  let h = 0x811c9dc5;
+  for (const a of arrs) {
+    const n4 = a.byteLength >> 2, w = new Uint32Array(a.buffer, a.byteOffset, n4), bytes = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    for (let i = 0; i < n4; i++) h = Math.imul(h ^ w[i], 0x01000193);
+    for (let i = n4 * 4; i < a.byteLength; i++) h = Math.imul(h ^ bytes[i], 0x01000193);
+    h = Math.imul(h ^ a.byteLength, 0x01000193);
+  }
+  return h >>> 0;
+}
+/** Metres as shorts in steps of 1/scale (6 cm for positions), or null when one doesn't fit. */
+const packQ = (a: Float32Array, scale: number) => {
+  const o = new Int16Array(a.length);
+  for (let i = 0; i < a.length; i++) { const v = Math.round(a[i] * scale); if (v > 32767 || v < -32768) return null; o[i] = v; }
+  return o;
+};
+const POS_Q = 16, FAC_Q = 8;
+const packSnorm8 = (a: Float32Array) => { const o = new Int8Array(a.length); for (let i = 0; i < a.length; i++) o[i] = Math.round(Math.max(-1, Math.min(1, a[i])) * 127); return o; };
+const packSnorm16 = (a: Float32Array) => { const o = new Int16Array(a.length); for (let i = 0; i < a.length; i++) o[i] = Math.round(Math.max(-1, Math.min(1, a[i])) * 32767); return o; };
+const packHalf = (a: ArrayLike<number>) => {
+  const o = new Uint16Array(a.length);
+  // Colours repeat run after run (a building's walls, its roof): convert once per run.
+  let last = NaN, h = 0;
+  for (let i = 0; i < a.length; i++) { const v = a[i]; if (v !== last) { last = v; h = DataUtils.toHalfFloat(v); } o[i] = h; }
+  return o;
+};
 export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32Array; aRank: Float32Array };
 /** Streetlights: x, ground, z, code per lamp (code: pool radius in m, negative for sodium orange);
  *  lampArm: per lamp, the unit direction (x, z) from the road out to its pole. */
 /** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
 /** roads: drivable roads for the traffic layer (roadsOf), packed. */
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null };
+export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
-  ...(o.buildings ? Object.values(o.buildings) : []),
+  ...(o.buildings ? (Object.values(o.buildings).filter((v) => ArrayBuffer.isView(v)) as ArrayBufferView[]) : []),
   ...o.trees.flatMap((t) => (t ? Object.values(t) : [])),
   ...(o.lamps ? [o.lamps] : []),
   ...(o.lampArm ? [o.lampArm] : []),
@@ -599,8 +659,14 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
   const out: BuildOutput = { buildings: null, trees: [], lamps: null, lampArm: null, roofAtlas: null, roads: null };
+  // Where the time goes (ms per stage: town-load bench).
+  const stages: Record<string, number> = {};
+  let lapAt = performance.now();
+  const lap = (name: string) => { const t = performance.now(); stages[name] = (stages[name] ?? 0) + t - lapAt; lapAt = t; };
+  out.stages = stages;
   const vt = inp.osm ? new VectorTile(new PbfReader(new Uint8Array(inp.osm))) : null;
   const ov = inp.overture ? new VectorTile(new PbfReader(new Uint8Array(inp.overture))) : null;
+  lap('parse');
   const lon0 = lonOf(x), lat0 = latOf(y), lon1 = lonOf(x + 1), lat1 = latOf(y + 1);
   // Tile units → metres from the north-west corner, and the ground there.
   const mx = (px: number, ext: number) => (px / ext) * (lon1 - lon0) * sx;
@@ -626,6 +692,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const open = new OpenMask();
   const tileW = (lon1 - lon0) * sx;
   maskVector(open, vt, tileW);
+  lap('mask');
   const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
   let nb = 0;
   /** known: the height was mapped (not a default); flat: mapped as a flat roof */
@@ -693,8 +760,9 @@ export function buildTile(inp: BuildInput): BuildOutput {
         // a pitched roof (hipped or gabled) over walls one or two storeys high.
         const M = ring.map((p) => ({ x: mx(p.x, ext), z: mz(p.y, ext) }));
         const area = Math.abs(ringArea(M.map((p) => ({ x: p.x, y: p.z }))));
+        if (inp.lite && !(pk.known && top >= LITE_TALL) && area < LITE_AREA) continue; // would be a pixel or two out there
         let pitched: { roof: number[]; gable: number[] } | null = null, eave = 0;
-        if (!pk.flat && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= 600 && (!pk.known || top <= 14)) {
+        if (!inp.lite && !pk.flat && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= 600 && (!pk.known || top <= 14)) {
           const r = minRect(M);
           if (area / (4 * r.a * r.b) > 0.8 && r.b > 2) {
             const tan = Math.tan((20 + 14 * hash(seed * 3.3)) * D);
@@ -733,16 +801,18 @@ export function buildTile(inp: BuildInput): BuildOutput {
             siz.push(onDeck ? -size : size);
           }
         // Flat roofs of any size get a parapet; big ones the clutter real ones carry (air handlers, vents).
-        if (area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
+        if (!inp.lite && inp.roofDetail !== false && area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
         if (aImg) atlas!.add(x0, y0b, x1, y1b, vStart, pos.length / 3, aImg);
       }
     }
   };
   // OpenMapTiles' render_height is 5 when nothing is mapped.
   addLayer(vt?.layers.building, (p) => (p.hide_3d ? null : { top: Number(p.render_height ?? 6), minH: Number(p.render_min_height ?? 0), colour: p.colour, known: p.render_height != null && Number(p.render_height) !== 5 }));
+  lap('osmBuildings');
   addLayer(ov?.layers.building, (p) => (isExtraBuilding(p)
     ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0, colour: p.facade_color, roofColour: p.roof_color, known: Number(p.height) > 0 || Number(p.num_floors) > 0, flat: p.roof_shape === 'flat' }
     : null));
+  lap('overture');
   onDeck = false;
   addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz }, laid);
   addBigBridges(laid, { lon0, lat0, sx, sy, w: mx(1, 1), h: mz(1, 1) }, (px, pz, h, c, size) => {
@@ -756,10 +826,13 @@ export function buildTile(inp: BuildInput): BuildOutput {
     for (const p of piers) for (const q of p.ring) { u0 = Math.min(u0, q.x / pierExt); u1 = Math.max(u1, q.x / pierExt); v0 = Math.min(v0, q.y / pierExt); v1 = Math.max(v1, q.y / pierExt); }
     atlas.add(Math.max(0, u0), Math.max(0, v0), Math.min(1, u1), Math.min(1, v1), pv0, pos.length / 3, aImg);
   }
-  const lamps = lampsOf(vt, mx, mz, ground);
+  lap('bridgesPiers');
+  const lamps = inp.lite ? null : lampsOf(vt, mx, mz, ground);
+  lap('lamps');
   out.lamps = lamps?.lamps ?? null;
   out.lampArm = lamps?.arm ?? null;
-  out.roads = roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6));
+  out.roads = inp.lite ? null : roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6));
+  lap('roads');
   if (pos.length) {
     // Absolute-height pieces (bridges, decks, cables) are anchored per vertex, and
     // BUILDING_VS culls by the anchor: one triangle's corners must go together, or a
@@ -772,18 +845,31 @@ export function buildTile(inp: BuildInput): BuildOutput {
       // Metres from the tile's north-west corner → tile fraction (the photo is Web Mercator).
       const merc = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * D) / 2));
       const m0 = merc(lat0), mspan = m0 - merc(lat1);
-      const fracOf = (px: number, pz: number): [number, number] => [px / tileW, (m0 - merc(lat0 - pz / sy)) / mspan];
+      // Across one tile Mercator's y is smooth in metres south: tabulated (a log·tan per vertex was a hot spot).
+      const MT = 1024, spanZ = (lat0 - lat1) * sy, mtab = new Float64Array(MT + 1);
+      for (let k = 0; k <= MT; k++) mtab[k] = (m0 - merc(lat0 - (k / MT) * spanZ / sy)) / mspan;
+      const fracOf = (px: number, pz: number): [number, number] => {
+        const t = Math.min(MT, Math.max(0, (pz / spanZ) * MT)), k = Math.min(MT - 1, Math.floor(t));
+        return [px / tileW, pz < 0 || pz > spanZ ? (m0 - merc(lat0 - pz / sy)) / mspan : mtab[k] + (mtab[k + 1] - mtab[k]) * (t - k)];
+      };
       out.roofAtlas = atlas.build(aImg, position, roofUv, fracOf, aImg.w >= 2048 ? 2048 : 1024);
     }
-    out.buildings = {
-      position, normal: flatNormals(position, gnd, siz, inp.exag), color: new Float32Array(col), facade: new Float32Array(fac),
-      aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv,
+    const bl = {
+      position: position as Float32Array | Int16Array, normal: packSnorm8(flatNormals(position, gnd, siz, inp.exag)), color: packHalf(col), facade: new Float32Array(fac) as Float32Array | Int16Array,
+      aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv: packSnorm16(roofUv), shape: 0, q: [1, 1] as [number, number],
     };
+    // Positions (m from the tile's corner) and facade metres as shorts: 10 B a vertex less to upload.
+    const qp = packQ(position, POS_Q), qf = packQ(bl.facade as Float32Array, FAC_Q);
+    if (qp) { bl.position = qp; bl.q[0] = 1 / POS_Q; }
+    if (qf) { bl.facade = qf; bl.q[1] = 1 / FAC_Q; }
+    bl.shape = hashArrays([bl.position, bl.normal, bl.facade, bl.aGround, bl.aAnchor, bl.aSize]);
+    out.buildings = bl;
   }
 
   // --- trees: where the aerial photo shows canopy (treeSpots.ts); without a
   // photo, from canopy cover, else in mapped woods. Never on roofs, roads,
   // rails or sports grounds.
+  lap('meshAtlas');
   const spots: number[] = [];
   /** per spot: crown colour (linear), conifer odds, height factor */
   const tints: Array<[number, number, number] | null> = [], conifer: number[] = [], tall: number[] = [];
@@ -850,6 +936,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
       }
     }
   }
+  lap('treeSpots');
   const count = spots.length / 3;
   if (count) {
     const kinds = Array.from({ length: count }, (_, k) => (hash(k * 2.3 + x) < conifer[k] ? 0 : 1));
@@ -880,5 +967,6 @@ export function buildTile(inp: BuildInput): BuildOutput {
       out.trees.push({ aInst, aShape, aTint, aRank });
     }
   }
+  lap('treeOut');
   return out;
 }

@@ -43,26 +43,46 @@ export const SHORE_BUFFER_M = 30;
 /** The height (m MLLW) below which mapped land is protected, for a sea raised by rise (m) over a place with this MHHW. */
 export const guardBelow = (rise: number, mhhw: number) => (rise <= LEVEE_HOLD_M ? mhhw + PROTECT_ABOVE_MHHW_M : -Infinity);
 
-/** land with every cell within r cells (a square) of a non-land cell cleared. */
-export function erodeLand(land: Uint8Array, width: number, height: number, r: number): Uint8Array {
-  const tmp = new Uint8Array(land.length), out = new Uint8Array(land.length);
-  // Rows, then columns: a cell stays when its window has no zero (running count of zeros).
-  for (let y = 0; y < height; y++) {
-    const o = y * width;
-    let zeros = 0;
-    for (let x = -r; x < width; x++) {
-      const a = x + r; if (a < width && land[o + a] !== 1) zeros++; // past the edge counts as land
-      const b = x - r - 1; if (b >= 0 && land[o + b] !== 1) zeros--;
-      if (x >= 0) tmp[o + x] = zeros === 0 ? 1 : 0;
+/** The rows [y0, y1) between the first and last that differ in a and b (width × height grids), or null when none do. */
+export function changedRows(a: Uint8Array, b: Uint8Array, width: number, height: number): [number, number] | null {
+  // Four bytes at a time when the rows line up.
+  const wide = width % 4 === 0 && a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0;
+  const A = wide ? new Uint32Array(a.buffer, a.byteOffset, a.length >> 2) : a, B = wide ? new Uint32Array(b.buffer, b.byteOffset, b.length >> 2) : b;
+  const w = wide ? width >> 2 : width;
+  const same = (y: number) => { for (let i = y * w, e = i + w; i < e; i++) if (A[i] !== B[i]) return false; return true; };
+  let y0 = 0;
+  while (y0 < height && same(y0)) y0++;
+  if (y0 === height) return null;
+  let y1 = height;
+  while (y1 > y0 && same(y1 - 1)) y1--;
+  return [y0, y1];
+}
+
+/** land with every cell within r cells (a square) of a non-land cell cleared.
+ *  With out and y0..y1: only those rows of out are redone (land changed on rows within r of them). */
+export function erodeLand(land: Uint8Array, width: number, height: number, r: number, out: Uint8Array = new Uint8Array(land.length), y0 = 0, y1 = height): Uint8Array {
+  // Rows y0..y1 of out (the rest kept): rows, then columns; a cell stays when its window has no non-land cell.
+  const t0 = Math.max(0, y0 - r), t1 = Math.min(height, y1 + r);
+  const tmp = new Uint8Array((t1 - t0) * width); // tmp row y at (y - t0) * width
+  // Rows: zeros before each x (a prefix count); a cell's window is clear when the count doesn't move across it.
+  const pre = new Int32Array(width + 1);
+  for (let y = t0; y < t1; y++) {
+    const o = y * width, ot = (y - t0) * width;
+    for (let x = 0; x < width; x++) pre[x + 1] = pre[x] + (land[o + x] === 1 ? 0 : 1);
+    for (let x = 0; x < width; x++) {
+      const a = x - r, b = x + r + 1; // past the edge counts as land
+      tmp[ot + x] = pre[b < width ? b : width] === pre[a > 0 ? a : 0] ? 1 : 0;
     }
   }
-  for (let x = 0; x < width; x++) {
-    let zeros = 0;
-    for (let y = -r; y < height; y++) {
-      const a = y + r; if (a < height && tmp[a * width + x] !== 1) zeros++;
-      const b = y - r - 1; if (b >= 0 && tmp[b * width + x] !== 1) zeros--;
-      if (y >= 0) out[y * width + x] = zeros === 0 ? 1 : 0;
-    }
+  // Columns: a running count per column, a row at a time (whole rows are
+  // contiguous; walking down each column strided the whole grid).
+  const zeros = new Int32Array(width);
+  for (let y = y0 - 2 * r; y < y1; y++) {
+    const a = y + r;
+    if (a >= t0 && a < t1) { const o = (a - t0) * width; for (let x = 0; x < width; x++) zeros[x] += 1 - tmp[o + x]; }
+    const b = y - r - 1;
+    if (b >= t0 && b < t1) { const o = (b - t0) * width; for (let x = 0; x < width; x++) zeros[x] -= 1 - tmp[o + x]; }
+    if (y >= y0) { const o = y * width; for (let x = 0; x < width; x++) out[o + x] = zeros[x] === 0 ? 1 : 0; }
   }
   return out;
 }

@@ -1,6 +1,7 @@
 // Fetches and decodes quadtree terrain data off the main thread (see workers.ts).
 //   in  {id, kind: 'terrarium' | 'image', url, (image) z, x, y, roads?} | {id, kind: 'water', url (template), z, x, y}
 //   out {id, elev: Float32Array} | {id, img: ImageBitmap} | {id, water: WaterMask} | {id, none: true}
+import { staticTile } from '../../stream/staticTiles';
 import { decodeTerrarium } from './decode';
 import { waterMask } from './waterMask';
 import { paintGround } from '../groundPaint';
@@ -9,8 +10,10 @@ import { elevationJob, isElevationJob } from './elevationJobs';
 
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
 
+const running = new Map<number, AbortController>();
 self.onmessage = async (e: MessageEvent<AnyJob & { id: number }>) => {
   const { id } = e.data;
+  if ('cancel' in e.data) { running.get(id)?.abort(); return; }
   if (isElevationJob(e.data)) {
     try {
       const r = await elevationJob(e.data);
@@ -20,26 +23,29 @@ self.onmessage = async (e: MessageEvent<AnyJob & { id: number }>) => {
       return post({ id, none: true });
     }
   }
-  const { kind, url, z = 0, x = 0, y = 0, roads, minBytes = 0 } = e.data as TileJob;
+  const { kind, url, z = 0, x = 0, y = 0, roads, minBytes = 0, cache = false } = e.data as TileJob;
+  const controller = new AbortController();
+  running.set(id,controller);
+  const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(20000)]);
   try {
-    if (kind === 'terrarium') {
-      const r = await fetch(url);
-      if (!r.ok) return post({ id, none: true });
-      const elev = decodeTerrarium(await createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }));
-      return post({ id, elev }, [elev.buffer]);
-    }
-    if (kind === 'image') {
-      const r = await fetch(url);
-      const blob = r.ok ? await r.blob() : null;
-      if (!blob || blob.size < minBytes) return post({ id, none: true });
-      let img = await createImageBitmap(blob);
-      if (roads) img = await paintGround(img, roads, z, x, y); // enhanced, sports grounds and roads painted on
-      return post({ id, img }, [img]);
+    if (kind !== 'water') {
+      const tile = await staticTile(url, signal, cache);
+      if (!tile || tile.blob.size < minBytes) return post({id,none:true});
+      const {blob,hit,ms:fetchMs}=tile;
+      const start=performance.now();
+      const timing=()=>({fetchMs,decodeMs:performance.now()-start,bytes:blob.size,hit});
+      if (kind==='terrarium') {
+        const elev = decodeTerrarium(await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }));
+        return post({ id, elev, timing:timing() }, [elev.buffer]);
+      }
+      let img=await createImageBitmap(blob);
+      if (roads) img=await paintGround(img,roads,z,x,y);
+      return post({id,img,timing:timing()},[img]);
     }
     const water = await waterMask(url, z, x, y);
     if (!water) return post({ id, none: true });
     post({ id, water }, [water.ocean.buffer, water.lake.buffer, water.image]);
   } catch {
     post({ id, none: true });
-  }
+  } finally { running.delete(id); }
 };

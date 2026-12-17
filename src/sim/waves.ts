@@ -348,27 +348,37 @@ export function bakeWaveField(grid: WaveGrid, level: number, period: number, fro
 
   // Pack. Unreached cells borrow a neighbour's phase so bilinear sampling stays smooth.
   const out = new Float32Array(n * 4);
-  const filled = reached.slice();
+  // Reuse the marching order as a breadth-first queue. Visit just the
+  // expanding shoreline instead of scanning all dry cells twelve times.
+  // Mark a whole band before copying so a cell cannot propagate twice
+  // in one pass. Preserve the original left, right, up, down tie order.
+  const band = reached;
   const ph = new Float32Array(n);
-  for (let c = 0; c < n; c++) ph[c] = reached[c] ? phi[c] : 0;
-  // Extend phase ~12 cells inland: the beach's swash reads the shoreline's phase.
-  for (let pass = 0; pass < 12; pass++) {
-    const next = filled.slice();
-    for (let c = 0; c < n; c++) {
-      if (filled[c]) continue;
-      const x = c % w;
-      const y = (c - x) / w;
-      const nb = [x > 0 ? c - 1 : -1, x < w - 1 ? c + 1 : -1, y > 0 ? c - w : -1, y < h - 1 ? c + w : -1];
-      for (const q of nb)
-        if (q >= 0 && filled[q]) {
-          ph[c] = ph[q];
-          ux[c] = ux[q];
-          uz[c] = uz[q];
-          next[c] = 1;
-          break;
-        }
+  for (let i = 0; i < accepted; i++) ph[order[i]] = phi[order[i]];
+  let head = 0, tail = accepted;
+  const enqueue = (c: number, step: number) => {
+    if (band[c]) return;
+    band[c] = step;
+    order[tail++] = c;
+  };
+  for (let step = 2; step <= 13 && head < tail && tail < n; step++) {
+    const end = tail;
+    for (; head < end; head++) {
+      const c = order[head], x = c % w;
+      if (x > 0) enqueue(c - 1, step);
+      if (x < w - 1) enqueue(c + 1, step);
+      if (c >= w) enqueue(c - w, step);
+      if (c + w < n) enqueue(c + w, step);
     }
-    filled.set(next);
+    for (let i = end; i < tail; i++) {
+      const c = order[i], x = c % w;
+      const q = x > 0 && band[c - 1] === step - 1 ? c - 1
+        : x < w - 1 && band[c + 1] === step - 1 ? c + 1
+        : c >= w && band[c - w] === step - 1 ? c - w : c + w;
+      ph[c] = ph[q];
+      ux[c] = ux[q];
+      uz[c] = uz[q];
+    }
   }
   for (let c = 0; c < n; c++) {
     out[c * 4] = ph[c];

@@ -54,10 +54,20 @@ export function demand(cls: RoadClass, hour: number, day: number, mult = 1): Dem
   };
 }
 
+/** One formatter per time zone: building an Intl.DateTimeFormat costs far more than using one. */
+const zoneFmt = new Map<string, Intl.DateTimeFormat>();
+/** A cached formatter for a time zone (made once per zone and options key). */
+export function zoneFormat(timeZone: string, opts: Intl.DateTimeFormatOptions, key = JSON.stringify(opts)) {
+  const k = timeZone + '|' + key;
+  let f = zoneFmt.get(k);
+  if (!f) zoneFmt.set(k, (f = new Intl.DateTimeFormat('en-US', { timeZone, ...opts })));
+  return f;
+}
+
 /** Local hour (fractional) and weekday at a time (s) in a time zone. */
 export function localTime(t: number, timeZone: string): { hour: number; day: number } {
   try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', hour: 'numeric', minute: 'numeric', weekday: 'short' }).formatToParts(new Date(t * 1000));
+    const parts = zoneFormat(timeZone, { hourCycle: 'h23', hour: 'numeric', minute: 'numeric', weekday: 'short' }, 'hm-wd').formatToParts(new Date(t * 1000));
     const get = (k: string) => parts.find((p) => p.type === k)?.value ?? '';
     const day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(get('weekday'));
     return { hour: Number(get('hour')) + Number(get('minute')) / 60, day: Math.max(0, day) };

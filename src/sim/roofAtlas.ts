@@ -49,19 +49,35 @@ export class RoofAtlas {
     H = Math.max(4, H);
     const data = new Uint8Array(W * H * 4);
     const src = img.data;
+    // Per column of a crop: the two photo columns and the weight between them.
+    const xa = new Int32Array(maxW), xb = new Int32Array(maxW), txs = new Float32Array(maxW);
     for (const c of this.crops) {
       const kx = (c.x1 - c.x0) / c.w, ky = (c.y1 - c.y0) / c.h;
-      for (let j = 0; j < c.h; j++) for (let i = 0; i < c.w; i++) {
-        // Bilinear from the photo.
-        const fx = c.x0 + (i + 0.5) * kx - 0.5, fy = c.y0 + (j + 0.5) * ky - 0.5;
-        const xa = Math.max(0, Math.min(img.w - 1, Math.floor(fx))), ya = Math.max(0, Math.min(img.h - 1, Math.floor(fy)));
-        const xb = Math.min(img.w - 1, xa + 1), yb = Math.min(img.h - 1, ya + 1), tx = Math.min(1, Math.max(0, fx - xa)), ty = Math.min(1, Math.max(0, fy - ya));
-        const o = ((c.ay + j) * W + c.ax + i) * 4;
-        for (let k = 0; k < 3; k++) {
-          const a = src[(ya * img.w + xa) * 4 + k], b = src[(ya * img.w + xb) * 4 + k], cc = src[(yb * img.w + xa) * 4 + k], d = src[(yb * img.w + xb) * 4 + k];
-          data[o + k] = (a * (1 - tx) + b * tx) * (1 - ty) + (cc * (1 - tx) + d * tx) * ty;
+      if (kx === 1 && ky === 1) {
+        // Not scaled: the photo's rows as they are (opaque, so alpha is already 255).
+        for (let j = 0; j < c.h; j++) {
+          const s0 = ((c.y0 + j) * img.w + c.x0) * 4;
+          data.set(src.subarray(s0, s0 + c.w * 4), ((c.ay + j) * W + c.ax) * 4);
         }
-        data[o + 3] = 255;
+      } else {
+        for (let i = 0; i < c.w; i++) {
+          const fx = c.x0 + (i + 0.5) * kx - 0.5;
+          xa[i] = Math.max(0, Math.min(img.w - 1, Math.floor(fx)));
+          xb[i] = Math.min(img.w - 1, xa[i] + 1);
+          txs[i] = Math.min(1, Math.max(0, fx - xa[i]));
+        }
+        for (let j = 0; j < c.h; j++) {
+          // Bilinear from the photo.
+          const fy = c.y0 + (j + 0.5) * ky - 0.5;
+          const ya = Math.max(0, Math.min(img.h - 1, Math.floor(fy))), yb = Math.min(img.h - 1, ya + 1), ty = Math.min(1, Math.max(0, fy - ya));
+          const ra0 = ya * img.w, rb0 = yb * img.w;
+          let o = ((c.ay + j) * W + c.ax) * 4;
+          for (let i = 0; i < c.w; i++, o += 4) {
+            const tx = txs[i], a0 = (ra0 + xa[i]) * 4, b0 = (ra0 + xb[i]) * 4, c0 = (rb0 + xa[i]) * 4, d0 = (rb0 + xb[i]) * 4;
+            for (let k = 0; k < 3; k++) data[o + k] = (src[a0 + k] * (1 - tx) + src[b0 + k] * tx) * (1 - ty) + (src[c0 + k] * (1 - tx) + src[d0 + k] * tx) * ty;
+            data[o + 3] = 255;
+          }
+        }
       }
       for (let v = c.v0; v < c.v1; v++) {
         const [fu, fv] = fracOf(pos[v * 3], pos[v * 3 + 2]);

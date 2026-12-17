@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useRef, useState } from 'react';
 import { Engine, compass, stillWater, type Snapshot } from '@/sim/engine';
 import { autoFrame } from '@/sim/frame';
 import { hasWebGpu } from '@/sim/gpu/detect';
@@ -14,11 +14,11 @@ import { Clouds } from '@/sim/clouds';
 import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
-import { Aircraft, type FlightMode, type FlightState } from '@/sim/aircraft';
+import { Aircraft } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
 import { Cars } from '@/sim/cars';
-import { demand, localTime } from '@/data/roadDemand';
+import { demand, localTime, zoneFormat } from '@/data/roadDemand';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
 import { stats } from '@/sim/stats';
@@ -93,9 +93,10 @@ async function loadWorld(lat: number, lon: number, name: string | undefined, pro
     band, dLon: gridDLon(band), dLat: GRID_DLAT, ci: i, cj: j, navd88: 0,
     res: small ? 2 : 1, imgW: small ? 1024 : 1536, latRef: (j + 0.5) * GRID_DLAT,
   });
+  world.simulationOnly = new URLSearchParams(location.search).get('runtime') === 'stream';
   const [tides, fine] = await Promise.all([tidesAt(lat, lon), small ? false : hasWebGpu(), world.sketch()]);
   const datums = estimateDatums(tides.window);
-  world.start(datums.navd88, !Scene.quadWanted()); // the quadtree's tiles give the heights instead
+  world.start(datums.navd88, false); // Schedule after the water source is attached, even for cached DEMs.
   const bbox = world.bbox();
   const cell = world.cell;
   const extent: [number, number] = [cell[0] * (world.W - 1), cell[1] * (world.H - 1)];
@@ -205,13 +206,14 @@ const LAYER_NAMES: Array<[LayerKey, string, string]> = [
 function roadNote(t: number, tz: string | undefined) {
   if (!tz) return '';
   const { hour, day } = localTime(t, tz);
-  const when = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', minute: '2-digit' }).format(new Date(t * 1000));
+  const when = zoneFormat(tz, { weekday: 'short', hour: 'numeric', minute: '2-digit' }, 'wd-hm').format(new Date(t * 1000));
   const SPEED = { light: 'flowing', moderate: 'slowing', heavy: 'slow', jammed: 'stop-and-go' } as const;
   const say = (cls: 'motorway' | 'primary') => { const d = demand(cls, hour, day); return d.volume === 'almost none' ? 'almost empty' : `${d.volume}, ${SPEED[d.level]}`; };
   return `Typical for ${when}: freeways ${say('motorway')}; main roads ${say('primary')}`;
 }
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
 type Session = {
+  deck: CloudDeck;
   layers: Record<LayerKey, { enabled: boolean }> & { traffic: Traffic };
   plane: Aircraft;
   /** Glide the camera to a place (cancels any flight in progress). */
@@ -228,12 +230,16 @@ type Session = {
  *  engine's frame loop (Engine.every / addFrameHook), not from timers. */
 function attachWorld(engine: Engine, world: World, on: {
   tiles: (s: string) => void;
+  conditions: (s: string) => void;
   place: (name: string) => void;
   /** Where the camera looks now, every couple of seconds. */
   moved: (lat: number, lon: number) => void;
 }, layerOn: Record<LayerKey, boolean>): Session {
   const scene = engine.scene, rig = scene.rig;
-  const flyCam = (lat: number, lon: number, kind: string) => rig.start(flyTo(scene, lon, lat, FRAME_M[kind] ?? 3500));
+  const flyCam = (lat: number, lon: number, kind: string) => {
+    scene.quadTerrain?.anticipate(lon,lat);
+    rig.start(flyTo(scene, lon, lat, FRAME_M[kind] ?? 3500));
+  };
   const labels = new Labels(scene, scene.canvas.parentElement ?? document.body, (l) => { on.place(l.name); flyCam(l.lat, l.lon, l.kind); });
   const clouds = new Clouds(scene);
   // Forecast clouds and rain around the view (Open-Meteo grid); toggled with the satellite clouds.
@@ -249,7 +255,6 @@ function attachWorld(engine: Engine, world: World, on: {
   try {
     const c = localStorage.getItem('tl-craft');
     if (c && CRAFTS.some((k) => k.id === c)) plane.setCraft(c as CraftId);
-    if (localStorage.getItem('tl-fly-mode') === 'real') plane.setMode('real');
   } catch {}
   const offs: Array<() => void> = [];
   // The water map for the window's land grid (keeps sunken land behind levees dry; see flood.ts).
@@ -270,10 +275,7 @@ function attachWorld(engine: Engine, world: World, on: {
     traffic.update();
     roads.update();
   };
-  // Grabbing the view stops a fly-to.
   const stopFlight = () => rig.cancelMove();
-  scene.canvas.addEventListener('pointerdown', stopFlight);
-  scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
   if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __roads: roads });
 
   // What's still loading, for the HUD ('' once everything is in): the
@@ -285,11 +287,12 @@ function attachWorld(engine: Engine, world: World, on: {
     return n === 9 ? '' : `${n}/9 tiles`;
   }
   // Tile arrivals: gathered, then handed to the engine at most every 350 ms.
+  world.takePaintedSlots(); // initial canvas is already bound to the scene
   let pending = { elev: false, image: false };
   const flush = () => {
     if (!pending.elev && !pending.image) return;
     if (pending.elev) engine.terrainChanged();
-    if (pending.image) engine.imageryChanged();
+    if (pending.image) engine.imageryChanged(world.takePaintedSlots());
     pending = { elev: false, image: false };
     scene.setTileReady(world.tileReady());
     on.tiles(progress());
@@ -313,18 +316,21 @@ function attachWorld(engine: Engine, world: World, on: {
   // grid, and takes its heights from the tiles around the camera.
   let heightsFrom: unknown = null;
   const linkHeights = () => {
-    const q = scene.quadTerrain;
+    // Stream uses the original full-resolution DEM and flood window, independent of visual LOD.
+    const q = scene.streaming ? null : scene.quadTerrain;
+    world.simulationOnly = scene.streaming && !!scene.quadTerrain;
     if (q === heightsFrom) return;
     heightsFrom = q;
     world.setSource(q && { ready: (b) => q.simReady(b), want: (b) => q.setSimArea(b), sample: (b, w, h) => q.sampleHeights(b, w, h) });
   };
   linkHeights();
+  if (!heightsFrom) world.schedule();
   offs.push(engine.every(1000, () => {
     linkHeights();
-    if (heightsFrom) on.tiles(progress());
+    if (heightsFrom || scene.streaming) on.tiles(progress());
     // High up, the window stays put and the simulation isn't shown: don't
     // hold its tiles. Coming back down, it asks for them again.
-    if (heightsFrom && scene.camera.distance > Scene.STREAM_MAX) { scene.quadTerrain?.setSimArea([]); return; }
+    if ((heightsFrom || scene.streaming) && scene.camera.distance > Scene.STREAM_MAX) { scene.quadTerrain?.setSimArea([]); return; }
     world.schedule();
   }));
   offs.push(engine.every(250, () => {
@@ -342,7 +348,7 @@ function attachWorld(engine: Engine, world: World, on: {
     engine.shiftWorld(di, dj, world.tileM, world.bbox());
     scene.setTileReady(world.tileReady(), true, [di, dj]);
     engine.terrainChanged();
-    engine.imageryChanged();
+    engine.imageryChanged(world.takePaintedSlots());
     on.tiles(progress());
   }));
   // Tide and forecast follow the camera: re-blend stations every few hundred
@@ -352,6 +358,7 @@ function attachWorld(engine: Engine, world: World, on: {
     return { lat: n - (t[2] / ext[1]) * (n - s), lon: w + (t[0] / ext[0]) * (e - w) };
   };
   let lastTide = geo(), lastFc = geo();
+  let forecastGeneration=0;
   const kmBetween = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) =>
     Math.hypot((a.lat - b.lat) * 111.3, (a.lon - b.lon) * 111.3 * Math.cos((a.lat * Math.PI) / 180));
   offs.push(engine.every(500, async () => {
@@ -367,12 +374,16 @@ function attachWorld(engine: Engine, world: World, on: {
     }
     if (kmBetween(p, lastFc) > 8) {
       lastFc = p;
+      const generation=++forecastGeneration;
+      on.conditions('Forecast pending');
       conditionsAt<{ marine: { hourly: MarineHourLike[] } | null; weather: { hourly: Parameters<Engine['setWeather']>[0] } | null }>(p.lat, p.lon)
         .then((c) => {
+          if (generation!==forecastGeneration) return;
+          on.conditions(c.weather ? '' : 'Forecast unavailable');
           if (c.marine) engine.setForecast(c.marine.hourly);
           if (c.weather) engine.setWeather(c.weather.hourly);
         })
-        .catch(() => {});
+        .catch(() => { if(generation===forecastGeneration) on.conditions('Forecast unavailable'); });
     }
   }));
   offs.push(engine.every(2000, () => {
@@ -381,58 +392,10 @@ function attachWorld(engine: Engine, world: World, on: {
     const [lon, lat] = far.lonLat(scene.camera.target[0], scene.camera.target[2]);
     if (Number.isFinite(lat) && Number.isFinite(lon)) on.moved(lat, lon);
   }));
-  // Keys, in the frame loop with a short ease in and out (not on/off):
-  // W A S D or the arrows move along the view, Q E turn, R F tilt, + − zoom, Shift faster.
-  const keys = new Set<string>();
-  const MOVE_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'Equal', 'Minus', 'NumpadAdd', 'NumpadSubtract', 'ShiftLeft', 'ShiftRight'];
-  const kv = { f: 0, r: 0, turn: 0, tilt: 0, zoom: 0 };
-  offs.push(engine.addFrameHook((dt) => {
-    if (scene.flying) { keys.clear(); return; } // the aircraft has the keys
-    const has = (...k: string[]) => k.some((c) => keys.has(c));
-    const want = {
-      f: (has('KeyW', 'ArrowUp') ? 1 : 0) - (has('KeyS', 'ArrowDown') ? 1 : 0),
-      r: (has('KeyD', 'ArrowRight') ? 1 : 0) - (has('KeyA', 'ArrowLeft') ? 1 : 0),
-      turn: (has('KeyE') ? 1 : 0) - (has('KeyQ') ? 1 : 0),
-      tilt: (has('KeyR') ? 1 : 0) - (has('KeyF') ? 1 : 0),
-      zoom: (has('Minus', 'NumpadSubtract') ? 1 : 0) - (has('Equal', 'NumpadAdd') ? 1 : 0),
-    };
-    const ease = 1 - Math.exp(-Math.min(0.05, dt) / 0.12);
-    let any = false;
-    for (const k of Object.keys(kv) as (keyof typeof kv)[]) {
-      kv[k] += (want[k] - kv[k]) * ease;
-      if (Math.abs(kv[k]) < 0.002) kv[k] = 0;
-      any ||= kv[k] !== 0;
-    }
-    if (!any) return;
-    const cam = scene.camera, s = Math.min(0.05, dt), fast = has('ShiftLeft', 'ShiftRight') ? 3 : 1;
-    const v = cam.distance * 0.6 * s * fast;
-    cam.target[0] += (Math.cos(cam.yaw) * kv.r - Math.sin(cam.yaw) * kv.f) * v;
-    cam.target[2] += (-Math.sin(cam.yaw) * kv.r - Math.cos(cam.yaw) * kv.f) * v;
-    cam.yaw -= kv.turn * 1.4 * s;
-    cam.pitch = Math.min(1.45, Math.max(0.08, cam.pitch + kv.tilt * 0.6 * s));
-    cam.distance = Math.min(scene.maxDistance, Math.max(120, cam.distance * Math.exp(kv.zoom * 1.6 * s)));
-  }));
-  const down = (e: KeyboardEvent) => {
-    if ((e.target as HTMLElement).closest('input, select, textarea, [role="slider"]')) return;
-    if (scene.flying || e.metaKey || e.ctrlKey || e.altKey) return;
-    if (!MOVE_KEYS.includes(e.code)) return;
-    if (e.code.startsWith('Arrow')) e.preventDefault();
-    rig.cancelMove();
-    keys.add(e.code);
-  };
-  const up = (e: KeyboardEvent) => keys.delete(e.code);
-  const blur = () => keys.clear();
-  window.addEventListener('keydown', down);
-  window.addEventListener('keyup', up);
-  window.addEventListener('blur', blur);
   const detach = () => {
+    forecastGeneration++;
     for (const off of offs) off();
-    window.removeEventListener('keydown', down);
-    window.removeEventListener('keyup', up);
-    window.removeEventListener('blur', blur);
     stopFlight();
-    scene.canvas.removeEventListener('pointerdown', stopFlight);
-    scene.canvas.removeEventListener('wheel', stopFlight);
     scene.onRender = null;
     plane.dispose();
     labels.dispose();
@@ -445,11 +408,32 @@ function attachWorld(engine: Engine, world: World, on: {
     roads.dispose();
     world.dispose();
   };
-  return { layers, plane, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };
+  return { layers, deck, plane, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };
 }
 
 /** Instruments, the ride picker, controls help and a touch stick while flying. */
-function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
+// Poll only the mounted instruments. Camera coordinates and sub-display
+// changes must not rebuild the viewer and its panels on every tick.
+function instruments(plane: Aircraft) {
+  const f = plane.state();
+  return {
+    craft: f.craft, onGround: f.onGround, crashed: f.crashed, throttle: Math.round(f.throttle * 100),
+    knots: Math.round(f.knots), alt: Math.round(f.altFt), agl: Math.round(f.aglFt),
+    climb: Math.round(f.climbFpm / 50) * 50,
+  };
+}
+
+const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
+  const [f, setFlight] = useState(() => instruments(plane));
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const next = instruments(plane);
+      setFlight(prev => prev.craft === next.craft && prev.onGround === next.onGround && prev.crashed === next.crashed &&
+        prev.throttle === next.throttle && prev.knots === next.knots && prev.alt === next.alt &&
+        prev.agl === next.agl && prev.climb === next.climb ? prev : next);
+    }, 120);
+    return () => window.clearInterval(id);
+  }, [plane]);
   const stick = useRef<HTMLDivElement>(null);
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
   // The keys list starts open; folding it is remembered.
@@ -467,21 +451,17 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
     const x = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width) * 2 - 1));
     const y = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height) * 2 - 1));
     setKnob([x, y]);
-    plane.stick = { pitch: y, roll: x, yaw: 0 }; // pulled down: nose up (Real), descend (Easy)
+    plane.stick = { pitch: y, roll: x, yaw: 0 }; // pulled back (down the screen): nose up
   };
   const release = () => { setKnob([0, 0]); plane.stick = { pitch: 0, roll: 0, yaw: 0 }; };
   const pick = (id: CraftId) => {
     plane.setCraft(id);
+    setFlight(instruments(plane));
     setPicking(false);
     try { localStorage.setItem('tl-craft', id); } catch {}
   };
-  const setMode = (m: FlightMode) => {
-    plane.setMode(m);
-    try { localStorage.setItem('tl-fly-mode', m); } catch {}
-  };
   const spec = craftSpec(f.craft);
-  const easy = f.mode === 'easy';
-  const status = f.crashed ? 'CRASHED' : f.stalled ? 'TOO SLOW: nose down or more power' : f.onGround ? 'ON GROUND' : null;
+  const status = f.crashed ? 'CRASHED' : f.onGround ? 'LANDED' : null;
   return (
     <div className="flight-hud" role="region" aria-label="Flight">
       {picking && (
@@ -502,17 +482,11 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
           <img src={`/models/player/thumbs/${spec.id}.png`} alt="" width={48} height={36} />
           <small>{spec.name}</small>
         </button>
-        <div><span>{Math.round(f.knots)}</span><small>kt</small></div>
-        <div><span>{Math.round(f.altFt).toLocaleString()}</span><small>ft alt</small></div>
-        <div><span>{Math.round(f.aglFt).toLocaleString()}</span><small>ft above ground</small></div>
-        <div><span>{f.climbFpm > 0 ? '+' : ''}{Math.round(f.climbFpm / 50) * 50}</span><small>ft/min</small></div>
-        <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>{easy ? 'speed' : 'thr'}</small></div>
-        {!spec.arcade && (
-          <div className="fly-mode" role="group" aria-label="How it flies">
-            <button type="button" aria-pressed={easy} title="Steer: up climbs, turns level out by themselves, no crashes" onClick={() => setMode('easy')}>Easy</button>
-            <button type="button" aria-pressed={!easy} title="Fly it: set a bank and a climb and it holds them; watch your speed and the ground" onClick={() => setMode('real')}>Real</button>
-          </div>
-        )}
+        <div><span>{f.knots}</span><small>kt</small></div>
+        <div><span>{f.alt.toLocaleString()}</span><small>ft alt</small></div>
+        <div><span>{f.agl.toLocaleString()}</span><small>ft above ground</small></div>
+        <div><span>{f.climb > 0 ? '+' : ''}{f.climb}</span><small>ft/min</small></div>
+        <div className="thr"><i style={{ height: `${f.throttle}%` }} /><small>speed</small></div>
       </div>
       {status && <div className={`flight-status${f.crashed ? ' bad' : ''}`}>{status}</div>}
       <details className="flight-keys" open={keysOpen} onToggle={(e) => {
@@ -521,9 +495,7 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
         try { localStorage.setItem('tl-fly-keys', open ? '1' : '0'); } catch {}
       }}>
         <summary>Keys</summary>
-        {easy
-          ? <><kbd>W</kbd>/<kbd>S</kbd> up/down · <kbd>A</kbd>/<kbd>D</kbd> turn · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> speed · <kbd>Space</kbd> zoom · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> land here</>
-          : <><kbd>W</kbd>/<kbd>S</kbd> nose down/up · <kbd>A</kbd>/<kbd>D</kbd> bank (it holds) · <kbd>Q</kbd>/<kbd>E</kbd> rudder · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> throttle · <kbd>Space</kbd> boost · <kbd>C</kbd> cockpit · <kbd>Esc</kbd> land here</>}
+        <><kbd>S</kbd>/<kbd>W</kbd> nose up/down · <kbd>A</kbd>/<kbd>D</kbd> turn (let go: straight and level) · <kbd>R</kbd>/<kbd>F</kbd> faster/slower ·{!spec.stall && <> <kbd>H</kbd> stop and hover ·</>} <kbd>Space</kbd> boost · drag to look around · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> stop flying</>
       </details>
       <div className="flight-touch">
         <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>
@@ -533,7 +505,7 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
       </div>
     </div>
   );
-}
+});
 
 /** Sim seconds per real second; down to real time. */
 const SPEEDS = [
@@ -615,13 +587,14 @@ function SeaLevel({ rise, onChange }: { rise: number; onChange: (m: number) => v
 }
 
 /** The 3D world, opened at a point: explore it, change it, fly through it. */
-export default function Viewer({ lat, lon, name }: { lat: number; lon: number; name?: string }) {
+export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(scene: Scene): void; reveal(): void }; lat: number; lon: number; name?: string }) {
   const sceneRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<Engine | null>(null);
   const sessionRef = useRef<Session | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   /** The loading screen stays until the terrain has a first view (Scene.firstViewReady). */
+  const [conditions,setConditions]=useState('Forecast pending');
   const [viewReady, setViewReady] = useState(false);
   const [meta, setMeta] = useState<{ name: string; sources: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -657,26 +630,27 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const headingRef = useRef<HTMLSpanElement>(null);
   const [chromeHidden, setChromeHidden] = useState(false);
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
+  const [volume, setVolume] = useState(false);
+  const volumeRef = useRef(false);
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
-  const [flight, setFlight] = useState<FlightState | null>(null);
+  const [flying, setFlying] = useState(false);
   const toggleFlight = () => {
     const ses = sessionRef.current;
     if (!ses) return;
     const p = ses.plane;
-    if (p.active) { p.stop(); setFlight(null); }
-    else { ses.stopFlight(); p.start(); setFlight(p.state()); setDrawerOpen(false); }
+    if (p.active) { p.stop(); setFlying(false); }
+    else { ses.stopFlight(); p.start(); setFlying(true); setDrawerOpen(false); }
   };
   useEffect(() => {
-    if (!flight) return;
-    const id = window.setInterval(() => { const p = sessionRef.current?.plane; if (p?.active) setFlight(p.state()); }, 120);
+    if (!flying) return;
     const esc = (e: KeyboardEvent) => {
       const p = sessionRef.current?.plane;
-      if (e.code === 'Escape' && p?.active) { p.stop(); setFlight(null); }
+      if (e.code === 'Escape' && p?.active) { p.stop(); setFlying(false); }
     };
     window.addEventListener('keydown', esc);
-    return () => { window.clearInterval(id); window.removeEventListener('keydown', esc); };
-  }, [flight !== null]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => window.removeEventListener('keydown', esc);
+  }, [flying]);
   const [highlight, setHighlight] = useState(false);
   const highlightRef = useRef(highlight);
   highlightRef.current = highlight;
@@ -701,7 +675,8 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const moved = (lat: number, lon: number) => {
     posRef.current = [lat, lon];
     setInArea((a) => { const n = areaAt(lat, lon); return n?.id === a?.id ? a : n; });
-    const href = exploreHref(lat, lon, metaName.current);
+    let href = exploreHref(lat, lon, metaName.current);
+    if (stream) href += (href.includes('?') ? '&' : '?') + 'runtime=stream';
     if (href === lastHref.current) return;
     lastHref.current = href;
     window.history.replaceState(window.history.state, '', href);
@@ -808,7 +783,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
     const isCancelled = () => cancelled;
     (async () => {
       const data = await loadWorld(lat, lon, name, setProgress);
-      if (cancelled || !sceneRef.current || !chartRef.current) return;
+      if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const { region, terrain } = data.info;
       const sources = (tides: string, datums: string) =>
         `Elevation: ${terrain.sources.join('; ')}, AWS Terrain Tiles. Imagery: USGS NAIP and USGS imagery. Tides: ${tides}. Datums: ${datums}.`;
@@ -817,15 +792,17 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
       // Let the loading screen paint before the engine's setup (one long task otherwise).
       await new Promise((r) => setTimeout(r, 0));
-      if (cancelled || !sceneRef.current || !chartRef.current) return;
+      if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const engine = new Engine(sceneRef.current, chartRef.current, {
         info: data.info, elev: data.world.elev, land: data.world.land, tides: data.tides, waves: { error: 'pending' },
         imagery: data.world.canvas, explore: { waveFactor: data.waveFactor },
       }, onSnap);
       engine.scene.datum = data.info.region.datums.navd88; // the quadtree's heights are NAVD88
       engineRef.current = engine;
-      const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); offReady(); } });
-      sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
+      stream?.connect(engine.scene);
+      const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); stream?.reveal(); offReady(); } });
+      sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, conditions:setConditions, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
+      sessionRef.current.deck.setVolumetric(volumeRef.current);
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
       // Everything below is optional and arrives after first paint.
@@ -836,14 +813,19 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
       conditionsAt<{ marine: { hourly: MarineHourLike[] } | null; weather: { tz?: string; hourly: Parameters<Engine['setWeather']>[0] } | null }>(lat, lon)
         .then((c) => {
           if (cancelled) return;
+          setConditions(c.weather ? '' : 'Forecast unavailable');
           if (c.marine) engine.setForecast(c.marine.hourly);
           if (c.weather) engine.setWeather(c.weather.hourly);
           // The place's time zone, inland too (the tide station lookup only runs near a coast).
           if (c.weather?.tz && c.weather.tz !== 'GMT') engine.setPlace({ time_zone: c.weather.tz });
         })
-        .catch((err: Error) => console.warn('forecast unavailable:', err.message));
+        .catch((err: Error) => {
+          if (!cancelled) setConditions('Forecast unavailable');
+          console.warn('forecast unavailable:',err.message);
+        });
     })().catch((err: Error) => {
       console.error(err);
+      if (!cancelled) stream?.reveal();
       if (!cancelled) setError(`Couldn't build this place: ${err.message}`);
     });
     const onKey = (e: KeyboardEvent) => {
@@ -877,7 +859,6 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
   const playing = s?.mode === 'playing';
   const wave = s?.wave;
   const coastal = !!s?.coastal;
-  const flying = flight !== null;
   const seaPresets = s ? [
     { label: 'Flat calm', apply: () => engine()?.setSim({ waves: { h: 0.4, period: 9, from: wave!.from } }) },
     { label: 'Big winter swell', apply: () => engine()?.setSim({ waves: { h: 6, period: 18, from: 290 } }) },
@@ -907,7 +888,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </div>
       )}
 
-      {flight && sessionRef.current && <FlightHud f={flight} plane={sessionRef.current.plane} />}
+      {flying && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
 
       <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
@@ -924,6 +905,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
               <span ref={headingRef} className="compass-deg" />
               {inArea && <span className="built" title={`Built area: ${inArea.name}`}>Built</span>}
               {s?.simulated && <span className="badge sim">WHAT-IF</span>}
+              {stream && conditions && !s?.simulated && <span className="loading">{conditions}</span>}
               {loading && <span className="loading" title="Loading map detail">{tiles}</span>}
             </span>
           </div>
@@ -1095,6 +1077,15 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
                 <label className="check" title={title}>
                   <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
                 </label>
+                {k === 'clouds' && layerOn.clouds && (
+                  <label className="check sub" title="Fly through forecast clouds. Uses more GPU time.">
+                    <input type="checkbox" checked={volume} onChange={(e) => {
+                      volumeRef.current = e.target.checked;
+                      setVolume(e.target.checked);
+                      sessionRef.current?.deck.setVolumetric(e.target.checked);
+                    }} /> Volumetric clouds (experimental)
+                  </label>
+                )}
                 {k === 'roads' && layerOn.roads && s && <p className="check-note">{roadNote(s.t, engine()?.timeZone)}</p>}
                 {k === 'traffic' && layerOn.traffic && (
                   <label className="check sub" title="Draw planes larger, each in a ring, so they're easy to spot">
@@ -1125,7 +1116,8 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         <details className="section">
           <summary>View</summary>
           <div className="section-body">
-            <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×</span></label>
+            <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×{s?.exagAuto ? ' (auto)' : ''}</span>
+              {s && !s.exagAuto && <button type="button" className="link" onClick={() => engine()?.setAutoExag()}>Auto</button>}</label>
             <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
               onChange={(e) => engine()?.setExag(Number(e.target.value))} />
             <label className="range" htmlFor="opt-wexag">Wave exaggeration <span>{s?.waveExag ?? 3}×</span></label>
@@ -1225,7 +1217,7 @@ export default function Viewer({ lat, lon, name }: { lat: number; lon: number; n
         </div>
       )}
 
-      <div className={`overlay${s && viewReady ? ' done' : ''}`}>
+      <div className={`overlay${(stream || (s && viewReady)) && !error ? ' done' : ''}`}>
         <p>{error ?? progress}</p>
         {error && <a className="back" href={exploreHref(DEFAULT_SPOT.lat, DEFAULT_SPOT.lon, DEFAULT_SPOT.name)}>Go to {DEFAULT_SPOT.name} instead →</a>}
       </div>

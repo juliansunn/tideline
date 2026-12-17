@@ -15,12 +15,13 @@ export class Jobs {
     return () => { this.list = this.list.filter((j) => j !== job); };
   }
 
-  /** Run the most overdue job, if any is due. Call once per frame. */
-  tick(nowMs: number) {
+  /** Run the most overdue job, if any is due. Call once per frame. True if one ran. */
+  tick(nowMs: number): boolean {
     let due: Job | null = null;
     for (const j of this.list) if (j.next <= nowMs && (!due || j.next < due.next)) due = j;
-    if (!due) return;
+    if (!due) return false;
     due.next = nowMs + due.every;
     due.run();
+    return true;
   }
 }

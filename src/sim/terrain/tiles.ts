@@ -82,6 +82,10 @@ export type SelectOpts = {
   horizon: number;
   /** Fetch this many levels past what can be drawn now (prefetch), at lower priority. */
   ahead?: number;
+  /** Keep already-split tiles slightly beyond the split distance on retreat. */
+  splits?: Set<string>;
+  /** With no drawable ancestor, a delayed root must not block its entire subtree. */
+  fillMissingRoots?: boolean;
 };
 
 /**
@@ -103,14 +107,17 @@ export function selectTiles(src: TileSource, o: SelectOpts): Selection {
     const b = sight(z, x, y);
     if (!b) return;
     const d = boxDistance(o.eye, b);
-    const split = z < o.maxZ && d < rangeOf(z, o.texel0, o.k);
+    const id = o.splits ? keyOf(z,x,y) : '';
+    const split = z < o.maxZ && d < rangeOf(z, o.texel0, o.k) * (o.splits?.has(id) ? 1.08 : 1);
+    if (split) o.splits?.add(id);
+    else o.splits?.delete(id);
     const kids: Array<[number, number, number]> = [[z + 1, 2 * x, 2 * y], [z + 1, 2 * x + 1, 2 * y], [z + 1, 2 * x, 2 * y + 1], [z + 1, 2 * x + 1, 2 * y + 1]];
     if (!src.ready(z, x, y)) {
       // Coarse first, then what the view needs soonest, then nearer. The
       // levels under it are queued too (fetched in parallel, not one round
       // trip per level), behind it.
       want.push({ z, x, y, prio: 1000 - z * 20 - depth * 60 - Math.log2(1 + d / 100) });
-      if (split && depth < ahead) for (const [cz, cx, cy] of kids) visit(cz, cx, cy, false, depth + 1);
+      if (split && depth < ahead) for (const [cz, cx, cy] of kids) visit(cz, cx, cy, drawing && !!o.fillMissingRoots, depth + 1);
       return;
     }
     if (!split) {
@@ -176,4 +183,28 @@ export function tileGrid(n: number) {
     idx.push(p, ps, q, q, ps, qs);
   }
   return { uv, ends, skirt, index: count > 65535 ? new Uint32Array(idx) : new Uint16Array(idx), side, count };
+}
+
+/** Pack all 15 quadrant combinations in one immutable index buffer. The grid
+ * has even dimensions. No triangle crosses a half-tile boundary, including
+ * the skirt, so rejecting whole triangles replaces fragment discard exactly. */
+export function quadrantRanges(grid: ReturnType<typeof tileGrid>) {
+  const { uv, index } = grid;
+  const quadrants: number[][] = [[], [], [], []];
+  for (let i = 0; i < index.length; i += 3) {
+    const a = index[i], b = index[i+1], c = index[i+2];
+    const east = uv[a*2] + uv[b*2] + uv[c*2] >= 1.5;
+    const south = uv[a*2+1] + uv[b*2+1] + uv[c*2+1] >= 1.5;
+    quadrants[Number(east) + 2*Number(south)].push(a,b,c);
+  }
+  const packed = index instanceof Uint16Array ? new Uint16Array(index.length*8) : new Uint32Array(index.length*8);
+  let offset=0;
+  const ranges=Array.from({length:16},(_,mask)=>{
+    const start=offset;
+    quadrants.forEach((indices,q)=>{
+      if (mask & (1<<q)) { packed.set(indices,offset); offset+=indices.length; }
+    });
+    return {start,count:offset-start};
+  });
+  return {packed,ranges};
 }

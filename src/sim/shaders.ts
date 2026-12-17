@@ -4,6 +4,7 @@
 import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
 import { CLIP_GLSL } from './clipmap';
 import { CLOSEUP_GLSL } from './closeup';
+import { NOISE_N } from './noiseLattice';
 //
 // World space: x east (m), y up (m, vertically exaggerated), z south (m).
 // Grid row 0 is the north edge, so z = v * extentY.
@@ -35,12 +36,14 @@ uniform float uCloudHi;  // high cloud cover (forecast grid), for the dome while
 uniform float uDeckOn;
 uniform float uRain;
 uniform vec2 uWind;      // m/s, toward
+uniform vec2 uOceanOffset;
 uniform float uFogNear;
 uniform float uFogFar;
 uniform float uTime;
 uniform vec3 uFogColor;
 uniform vec3 uGlow;      // twilight glow low in the sky toward the sun (sky.ts)
 uniform float uPixelAngle; // radians per screen pixel, vertically
+uniform float uRelief;   // 0 gentle land .. 1 rugged mountains around the view (engine autoRelief)
 uniform float uEdgeFade; // explore mode: haze over the last metres of the loaded world
 uniform float uTileFade[9]; // explore mode: per window tile (row-major from the north-west), dissolves in once loaded
 // Sun shadows from buildings, bridges and trees (shadows.ts): 1 lit .. 0 shadowed.
@@ -66,25 +69,20 @@ float sunShadow(vec3 pos, vec3 n) {
   return mix(1.0, v, uShadowOn * edge);
 }
 float elevAt(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
-float elevSmooth(vec2 uv) {
+uniform bool uFloatLinear;
+uniform sampler2D uElevSoft; // elevation low-passed over ~8 m for the waves
+// Window boundaries are texel centres, unlike a normal image. Keep the
+// four-tap path on devices without OES_texture_float_linear.
+float sampleHeight(sampler2D tex, vec2 uv) {
   vec2 f = clamp(uv, 0.0, 1.0) * vec2(uSize - 1);
-  ivec2 i = ivec2(floor(f));
+  if (uFloatLinear) return textureLod(tex, (f + 0.5) / vec2(uSize), 0.0).r;
+  ivec2 i = ivec2(floor(f)), m = uSize - 1;
   vec2 t = fract(f);
-  return mix(mix(elevAt(i), elevAt(i + ivec2(1, 0)), t.x),
-             mix(elevAt(i + ivec2(0, 1)), elevAt(i + ivec2(1, 1)), t.x), t.y);
+  return mix(mix(texelFetch(tex, i, 0).r, texelFetch(tex, min(i + ivec2(1, 0), m), 0).r, t.x),
+             mix(texelFetch(tex, min(i + ivec2(0, 1), m), 0).r, texelFetch(tex, min(i + ivec2(1, 1), m), 0).r, t.x), t.y);
 }
-// Sin-free hash (Hoskins): sin() of the large arguments world-space noise
-// gets (thousands of metres) loses precision on some GPUs, which showed up
-// as blocky, speckled foam.
-uniform sampler2D uElevSoft; // elevation low-passed over ~8 m (SOFT_ELEV_FS), for the waves' depth
-float softElev(vec2 uv) {
-  vec2 f = clamp(uv, 0.0, 1.0) * vec2(uSize - 1);
-  ivec2 i = ivec2(floor(f));
-  vec2 t = fract(f);
-  ivec2 m = uSize - 1;
-  return mix(mix(texelFetch(uElevSoft, min(i, m), 0).r, texelFetch(uElevSoft, min(i + ivec2(1, 0), m), 0).r, t.x),
-             mix(texelFetch(uElevSoft, min(i + ivec2(0, 1), m), 0).r, texelFetch(uElevSoft, min(i + ivec2(1, 1), m), 0).r, t.x), t.y);
-}
+float elevSmooth(vec2 uv) { return sampleHeight(uElev, uv); }
+float softElev(vec2 uv) { return sampleHeight(uElevSoft, uv); }
 // Near sea level, drop small height noise (lidar water returns, < ~0.5 m)
 // toward the smoothed bed, keeping real features (rocks, berms) whole. The
 // terrain mesh and the flat sea plane otherwise intersect along that noise
@@ -102,11 +100,29 @@ bool tileHidden(vec2 uv, vec2 frag) {
   float f = uTileFade[t.y * 3 + t.x];
   return f < 0.999 && f <= hash(floor(frag)) * 0.998 + 0.001;
 }
+// A noise cell's corner values: (0,0), (1,0), (0,1), (1,1). One fetch from a
+// table (noiseLattice.ts) in the shaders that define NOISE_TEX. Those that draw
+// the sea all do, so its colour matches where the water mesh, the horizon rings
+// and the tiles meet. The terrain has no texture unit to spare for it.
+#ifdef NOISE_TEX
+uniform sampler2D uNoise;
+vec4 corners(vec2 i) { return texelFetch(uNoise, ivec2(i) & ${NOISE_N - 1}, 0); }
+#else
+vec4 corners(vec2 i) { return vec4(hash(i), hash(i + vec2(1, 0)), hash(i + vec2(0, 1)), hash(i + vec2(1, 1))); }
+#endif
 float vnoise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+  vec2 f = fract(p), u = f * f * (3.0 - 2.0 * f);
+  vec4 c = corners(floor(p));
+  return mix(mix(c.x, c.y, u.x), mix(c.z, c.w, u.x), u.y);
 }
+// vnoise's gradient in closed form: one cell, where differencing it takes four.
+vec2 vnoiseSlope(vec2 p) {
+  vec2 f = fract(p), u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+  vec4 c = corners(floor(p));
+  return du * vec2(mix(c.y - c.x, c.w - c.z, u.y), mix(c.z - c.x, c.w - c.y, u.x));
+}
+// Scales it to the strength the water's chop was tuned at (differences over 0.7).
+const float CHOP = 0.62;
 float fbm(vec2 p) {
   float s = 0.0, a = 0.5;
   for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; }
@@ -118,10 +134,51 @@ float fbm(vec2 p) {
 float fbmAA(vec2 p, float px) {
   float s = 0.0, a = 0.5;
   for (int i = 0; i < 4; i++) {
+    // All remaining octaves are below pixel size and contribute their mean.
+    if (px >= 0.6) return s + a - 0.03125;
     s += a * mix(vnoise(p), 0.5, smoothstep(0.25, 0.6, px));
     p = p * 2.03 + 17.1; a *= 0.5; px *= 2.03;
   }
   return s;
+}
+// Steep faces: the aerial photo, shot from above, is smeared down them, so
+// they get rock instead: streaks running down the fall line (water stains,
+// joints), banded across it, lit and toned like the photo's own colour there
+// (granite grey in Yosemite, sandstone red elsewhere). p: world position, n:
+// the drawn normal, photo: the photo's colour, dist: from the eye. 0..1 share.
+// Mountains: aerial photos carry their own shadows (black under every cliff),
+// from whatever hour they were flown, and neighbouring tiles were flown at
+// different hours: light and dark seams, shade on the wrong side. Lifted
+// towards the photo's lit tone where it's rugged (the sim lights it instead).
+vec3 liftShadows(vec3 img) {
+  float L = dot(img, vec3(0.299, 0.587, 0.114));
+  float w = smoothstep(0.24, 0.05, L) * uRelief;
+  float T = mix(L, 0.17 + 0.45 * L, w);
+  vec3 c = img * min(T / max(L, 0.01), 3.0);
+  return mix(c, vec3(T) * vec3(1.03, 1.0, 0.95), 0.6 * w); // shade is blue: take that out with it
+}
+// Steep faces are rock, unless the photo is plainly trees (they cling to steep slopes too).
+float rockShare(float slope, vec3 photo) {
+  float veg = smoothstep(0.01, 0.06, photo.g - max(photo.r, photo.b) * 0.97);
+  return smoothstep(0.32, 0.62, slope) * (1.0 - 0.75 * veg * smoothstep(0.78, 0.5, slope)); // sheer walls: rock whatever the photo smeared down them
+}
+vec3 rockFace(vec3 p, vec3 n, vec3 photo, float dist) {
+  float share = rockShare(1.0 - n.y, photo) * 0.9;
+  if (share <= 0.0) return photo;
+  vec2 f = n.xz / max(length(n.xz), 1e-4);
+  float u = dot(p.xz, vec2(-f.y, f.x));        // across the face (m)
+  float v = p.y / max(uExag, 1.0);             // up it (m, true scale)
+  float px = dist * uPixelAngle;               // metres per pixel
+  float streak = fbmAA(vec2(u * 0.09, v * 0.012), px * 0.09);
+  float fine = fbmAA(vec2(u * 0.7, v * 0.25), px * 0.7);
+  float stain = smoothstep(0.55, 0.85, fbmAA(vec2(u * 0.05, v * 0.003 + 3.1), px * 0.05));
+  float L = max(dot(photo, vec3(0.299, 0.587, 0.114)), 0.05);
+  vec3 tone = photo / L;                       // the photo's hue, without its smeared light and dark
+  tone.b = min(tone.b, tone.r);                // only warm casts (sandstone, iron stains): blue is shade,
+  tone.g = min(tone.g, max(tone.r, tone.b));   // green the trees smeared down it
+  tone = mix(vec3(1.0), clamp(tone, 0.7, 1.4), 0.45);
+  vec3 rock = vec3(0.50, 0.49, 0.46) * tone * (0.78 + 0.34 * streak + 0.16 * (fine - 0.5));
+  return mix(photo, rock * (1.0 - 0.3 * stain), share);
 }
 // Cloud cover over the sky dome: fbm on a plane overhead, drifting with the wind.
 float cloudAt(vec3 r) {
@@ -268,14 +325,14 @@ uniform float uKeyGlint; // how much the key light glitters: 1 the sun, the moon
 uniform sampler2D uRefl;
 uniform mat4 uReflMat;     // world -> reflection texture (xy / w)
 uniform float uReflOn;
+uniform float uReflBias;
 uniform float uReflLevel;  // the plane's height (m)
 uniform float uReflPass;   // 1 while the reflection itself is drawn
 // What water at height h (m) mirrors at pos: the scene where it's the
 // reflected plane, rippled by n and smeared downward by rough water (s2);
 // the sky elsewhere.
 vec3 reflectionAt(vec3 pos, vec3 n, vec3 V, float s2, float h) {
-  vec3 sky = skyColor(reflect(-V, n));
-  if (uReflOn < 0.5 || abs(h - uReflLevel) > 1.0) return sky;
+  if (uReflOn < 0.5 || abs(h - uReflLevel) > 1.0) return skyColor(reflect(-V, n));
   vec4 p = uReflMat * vec4(pos, 1.0);
   // Ripples bend the image, but only where they're resolved: past a few
   // pixels' footprint they're noise, and the image would crawl.
@@ -285,7 +342,8 @@ vec3 reflectionAt(vec3 pos, vec3 n, vec3 V, float s2, float h) {
   // Rough water blurs the image: a coarser mip, a little stretched downward.
   // (textureLod: this runs under non-uniform branches, where implicit derivatives are undefined)
   float lod = clamp(log2(1.0 + sqrt(s2) * 45.0), 0.0, 4.0);
-  vec3 c = mix(textureLod(uRefl, uv, lod).rgb, textureLod(uRefl, uv - vec2(0.0, 0.004 * lod), lod).rgb, 0.5);
+  float mip = max(0.0, lod + uReflBias);
+  vec3 c = mix(textureLod(uRefl, uv, mip).rgb, textureLod(uRefl, uv - vec2(0.0, 0.004 * lod), mip).rgb, 0.5);
   return c;
 }
 // Water from above: its body colour under what it mirrors, plus glitter.
@@ -297,10 +355,16 @@ vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float
   float sh = sunShadow(pos, vec3(0.0, 1.0, 0.0));
   vec3 col = mix(body * mix(0.65, 1.0, sh), reflectionAt(pos, n, V, s2, h), fres);
   float g = glint(n, V, uSun, s2) * sh;
-  if (g > 0.01) {
-    vec2 q = pos.xz / max(foot * 1.7, 0.05);
-    float sp = vnoise(q + vec2(uTime * 0.9, -uTime * 0.7)) * vnoise(q * 1.37 - vec2(uTime * 0.8, uTime * 0.85) + 5.2);
-    g *= mix(1.0, sp * sp * 5.0 + 0.3, 0.6 * smoothstep(0.3, 3.0, foot) * (1.0 - smoothstep(20.0, 80.0, foot)));
+  // Fixed world-space facets. Dividing position by the view-dependent
+  // footprint stretches glints into rays and makes them swim while zooming.
+  if (g > 0.01 && foot > 0.3 && foot < 36.0) {
+    vec2 q = pos.xz + uOceanOffset;
+    vec2 drift = vec2(0.9, -0.7) * uTime;
+    vec2 r = mat2(0.8, 0.6, -0.6, 0.8) * q;
+    float fine = vnoise(r / 9.0 + drift);
+    float broad = vnoise(mat2(0.6, 0.8, -0.8, 0.6) * r / 45.0 - drift * 0.28);
+    float sp = mix(fine, broad, smoothstep(1.5, 5.0, foot));
+    g *= 1.0 + (sp - 0.5) * 0.85 * smoothstep(0.3, 3.0, foot) * (1.0 - smoothstep(8.0, 36.0, foot));
   }
   if (isnan(g) || isinf(g)) g = 0.0;
   return col + uSunColor * g * uKeyGlint * (1.0 - 0.85 * uCloud);
@@ -310,16 +374,14 @@ vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float
 vec3 rippleNormal(vec2 xz, float foot) {
   float w = min(length(uWind), 15.0);
   vec2 q = xz * 0.004 + uTime * vec2(0.01, 0.006);
-  float b = 0.02 + 0.004 * w;
+  float b = (0.02 + 0.004 * w) * (1.0 - smoothstep(6.0, 130.0, foot));
   vec2 g = (vec2(vnoise(q), vnoise(q + 9.1)) - 0.5) * b;
   float a = (0.02 + 0.01 * w) * (1.0 - smoothstep(0.6, 2.5, foot));
   if (a > 0.0) {
     vec2 drift = uWind * 0.03 + vec2(0.12, 0.08);
     vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
     vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
-    const float ep = 0.35;
-    vec2 g1 = vec2(vnoise(p1 + vec2(ep, 0)) - vnoise(p1 - vec2(ep, 0)), vnoise(p1 + vec2(0, ep)) - vnoise(p1 - vec2(0, ep)));
-    vec2 g2 = vec2(vnoise(p2 + vec2(ep, 0)) - vnoise(p2 - vec2(ep, 0)), vnoise(p2 + vec2(0, ep)) - vnoise(p2 - vec2(0, ep)));
+    vec2 g1 = vnoiseSlope(p1) * CHOP, g2 = vnoiseSlope(p2) * CHOP;
     g += (g1 + 0.5 * g2) * a;
   }
   return normalize(vec3(g.x, 1.0, g.y));
@@ -329,6 +391,33 @@ float footAt(vec3 pos) {
   vec3 v = uEye - pos;
   float d = length(v);
   return d * uPixelAngle / max(abs(v.y) / d, 0.04);
+}
+// Same optical model on both sides of the detailed window. Water colour
+// varies over kilometres, while wind streaks affect smaller scales. These
+// are visual variations only, never inputs to the depth or flood grids.
+vec3 aerialOcean(vec3 pos, vec3 V, float h, float shallows) {
+  float foot = footAt(pos);
+  vec2 xz = pos.xz + uOceanOffset;
+  vec2 p = xz * 0.00013;
+  mat2 turn = mat2(0.8, 0.6, -0.6, 0.8);
+  vec2 warp = vec2(vnoise(p), vnoise(p + 14.7)) - 0.5;
+  float basin = vnoise(turn * p * 0.21 + warp * 0.35);
+  vec2 q = turn * p + warp * 1.35;
+  float tint = vnoise(q * vec2(1.6, 3.2));
+  float flow = 0.0;
+  if (foot < 380.0) {
+    float speed = length(uWind);
+    vec2 wind = speed < 0.01 ? vec2(1.0, 0.0) : uWind / speed;
+    vec2 along = mat2(wind.x, -wind.y, wind.y, wind.x) * (p + warp * 0.55);
+    flow = (vnoise(along * vec2(3.5, 15.0) - vec2(uTime * 0.003, 0.0)) - 0.5)
+      * smoothstep(0.0, 2.0, speed) * (1.0 - smoothstep(90.0, 380.0, foot));
+  }
+  float scatter = clamp(0.55 * basin + 0.45 * tint + 0.2 * flow, 0.0, 1.0);
+  vec3 body = mix(vec3(0.007, 0.047, 0.112), vec3(0.016, 0.145, 0.19), scatter);
+  body = mix(body, vec3(0.035, 0.31, 0.34), shallows * (0.65 + 0.35 * tint));
+  body *= uAmbient * 1.1 + uSunColor * 0.48;
+  vec3 n = foot < 160.0 ? rippleNormal(xz, foot) : vec3(0.0, 1.0, 0.0);
+  return waterShade(body, n, V, waterSlope2(foot) * (1.0 + flow * 0.36), pos, foot, h);
 }
 vec3 applyFog(vec3 col, vec3 pos) {
   float f = hazeAt(pos);
@@ -347,7 +436,8 @@ in vec2 aUV;
 out vec2 vNdc;
 void main() {
   vNdc = aUV * 2.0 - 1.0;
-  gl_Position = vec4(vNdc, 0.9999, 1.0);
+  // On the far plane: drawn after everything opaque, it only fills what's left (depth test).
+  gl_Position = vec4(vNdc, 1.0, 1.0);
 }`;
 
 export const SKY_FS = /* glsl */ `${COMMON}
@@ -420,6 +510,10 @@ const float SPREAD_DIR = 0.08;
 const float SET_RATIO = 0.6;
 const float SET_A1 = 1.0 / sqrt(0.5 * (1.0 + SET_RATIO * SET_RATIO));
 const float TAU = 6.2831853;
+// Waves at least this many water-grid cells long are smooth enough to
+// interpolate between its vertices.
+const float FINE_CELLS = 8.0;
+const float FINE_CELLS_SURF = 24.0;
 
 vec4 waveTexel(sampler2D s, vec2 uv, vec2 off) {
   uv += off;
@@ -481,6 +575,7 @@ struct Surf {
   float lip;
   float off;   // offshore wind on breaking waves (+ grooms faces, blows spray back), onshore (−) roughs them up
   float spray; // spray blown back off the lips by an offshore wind
+  float fine;  // > 0 where it changes too fast to interpolate between water vertices (see WATER_FS)
 };
 
 void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz, float depth, vec4 grid, float wt) {
@@ -505,6 +600,7 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   // geometry does, so breakers still read where the mesh can't draw them.
   float shade = smoothstep(1.0, 2.5, L / max(spacing, 0.01));
   if (shade <= 0.0) return;
+  if (L < spacing * FINE_CELLS) s.fine = 1.0;
   float hReal = sw.x * shoal(w, k, d) * kr;
   vec2 off = uSwellDir[i];
   // Deep-water wavenumber, not the local one: xz is kilometres from the
@@ -517,7 +613,6 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   float a = hReal * 0.35355 * SET_A1; // same energy as two equal components
   vec2 z = a * (vec2(cos(th1), sin(th1)) + SET_RATIO * vec2(cos(th2), sin(th2)));
   float envAbs = length(z);
-  float carrier = atan(z.y, z.x);
   // Breaking height: Miche's limit (too steep offshore, ~0.89 d in shallow
   // water), capped by the depth limit. An onshore wind tops waves off a
   // little earlier; an offshore wind holds them up.
@@ -528,6 +623,8 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   float br = smoothstep(0.62, 0.95, ratio);       // breaking now
   float sb = smoothstep(0.9, 1.5, hReal / hb);    // inside the surf zone: bore
   float plunge = br * (1.0 - sb);
+  // Breaking, or about to: the whitewater's edges need more cells to carry them.
+  if (L < spacing * FINE_CELLS_SURF && (ratio > 0.4 || hReal > 0.6 * hb)) s.fine = 1.0;
   float wx = uWaveExag * lod * wt;
   float av = capped * wx * uExag;
   // Cells per wavelength along the travel direction: how much shape the mesh can carry.
@@ -539,26 +636,37 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   float qk = min(mix(0.5, 0.92, plunge), max(0.0, 1.0 - 9.0 / res));
   float ah = min(capped * wx, qk / k);
   float lean = 1.1 * plunge * smoothstep(12.0, 40.0, res);
-  float c = carrier;
+  // Outside the breakers z already encodes cosine and sine. Only the
+  // bore and lip need a phase angle, its derivatives and the foam trail.
+  bool breaking = br > 0.0 || sb > 0.0;
+  float c = breaking ? atan(z.y, z.x) : 0.0;
   float fr = fract(c / TAU);
   // Vertical profile: sinusoid/Gerstner offshore, bore in the surf zone,
   // both band-limited to the mesh (box filter ~3 cells wide: any steeper
   // and a front running diagonally across the grid draws as a staircase).
   float bw = clamp(3.0 / res, 0.004, 0.8);
   float sinc = sin(3.14159 * bw) / (3.14159 * bw);
-  float yG = cos(c);
-  float yB = boreBox(fr, bw);
-  float y = mix(yG * sinc, yB, sb);
-  float dyB = boreBoxSlope(fr, bw) / TAU;
-  float dy = mix(-sin(c) * sinc, dyB, sb);
-  float h = mix(-sin(c - lean), -0.25 * sin(c), sb);
-  float dh = mix(-cos(c - lean), -0.25 * cos(c), sb);
+  vec2 phase = z / max(envAbs, 1e-20);
+  float yG = phase.x;
+  float y = yG * sinc, dy = -phase.y * sinc;
+  float h = -phase.y, dh = -yG;
+  if (breaking) {
+    y = mix(y, boreBox(fr, bw), sb);
+    dy = mix(dy, boreBoxSlope(fr, bw) / TAU, sb);
+    h = mix(-sin(c - lean), -0.25 * phase.y, sb);
+    dh = mix(-cos(c - lean), -0.25 * yG, sb);
+  }
   vec2 kv = u * k;
   s.disp += vec3(u.x * ah * h, av * y, u.y * ah * h);
   s.tx += vec3(u.x * ah * dh * kv.x, av * dy * kv.x, u.y * ah * dh * kv.x);
   s.tz += vec3(u.x * ah * dh * kv.y, av * dy * kv.y, u.y * ah * dh * kv.y);
   float e = hReal * hReal * wt * shade;
   s.crest += y * e;
+  s.surf = max(s.surf, wt * shade * smoothstep(0.7, 1.2, hReal / hb));
+  s.steep = max(s.steep, wt * shade * hReal * k / TAU * yG);
+  float steepish = wt * shade * max(br, smoothstep(0.4, 0.9, ratio));
+  s.off = abs(s.off) > abs(-onshore * steepish) ? s.off : -onshore * steepish;
+  if (!breaking) return;
   // Whitewater: the plunging lip, the broken crest's face and the foam
   // trailing behind it. Bands widen with distance so a line of breakers
   // stays visible from afar.
@@ -569,19 +677,15 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   s.lip = max(s.lip, lip * wt * lod);
   // Wind against the waves: where they're steep or breaking, offshore wind
   // smooths the faces and tears a veil of spray off the back of the lip.
-  float steepish = wt * shade * max(br, smoothstep(0.4, 0.9, ratio));
-  s.off = abs(s.off) > abs(-onshore * steepish) ? s.off : -onshore * steepish;
   float back = smoothstep(0.78, 0.97, fr) * (1.0 - smoothstep(0.985, 1.0, fr));
   s.spray = max(s.spray, wt * shade * br * back * smoothstep(0.05, 0.4, -onshore) * smoothstep(2.0, 6.0, length(uWind)));
   float white = max(br * max(face, trail * trail * 0.5), sb * max(face, trail * trail * 0.8));
   s.foam = max(s.foam, wt * shade * max(white, lip));
-  s.surf = max(s.surf, wt * shade * smoothstep(0.7, 1.2, hReal / hb));
-  s.steep = max(s.steep, wt * shade * hReal * k / TAU * yG);
 }
 
 // grid: (direction away from the eye, spacing across it, spacing along it), metres.
 Surf waves(vec2 uv, vec2 xz, float depth, vec4 grid) {
-  Surf s = Surf(vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  Surf s = Surf(vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
   float cur = uFade;
   // Shoaling and breaking see the seabed smoothed over ~8 m: in the surf
   // zone a wave's height is capped by the depth under it, so lidar noise and
@@ -717,6 +821,7 @@ export const TERRAIN_CLIP_HEIGHT_FS = withClip(TERRAIN_HEIGHT_FS);
 export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}${CLOSEUP_GLSL}
 in vec2 vUV;
 in vec3 vPos;
+in float vH;
 uniform sampler2D uMask;
 uniform sampler2D uImagery;
 uniform sampler2D uLight; // r: sun visibility (soft shadow), g: ambient occlusion
@@ -726,7 +831,9 @@ uniform float uRunup;
 uniform float uMhhw;
 uniform sampler2D uLand; // the water map's code per grid cell (flood.ts MAP_*): 3 inland water
 uniform float uHasLand;
+uniform float uSeaHide; // deeper than this (m) the bed can't be seen through the water mesh; 0: it can
 out highp vec4 fragColor;
+const bool LAKES = true; // (TERRAIN_CLIP_DRY_FS leaves them out)
 
 float inlandCell(ivec2 p) { return abs(texelFetch(uLand, clamp(p, ivec2(0), uSize - 1), 0).r * 255.0 - 3.0) < 0.5 ? 1.0 : 0.0; }
 // 0..1: how much of the ground here the map has as a lake or river.
@@ -747,6 +854,11 @@ vec3 ramp(float e) {
 
 void main() {
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
+  // Seabed under opaque water: never seen, so not shaded.
+  if (uSeaHide > 0.0 && vH < uLevel - uSeaHide && softElev(vUV) < uLevel - uSeaHide && texture(uMask, vUV).r > 0.99) {
+    fragColor = vec4(0.01, 0.06, 0.1, 1.0);
+    return;
+  }
   float e = shoreElev(elevSmooth(vUV), vUV, uLevel);
   vec2 cell = uExtent / vec2(uSize - 1);
   vec2 g = vUV * vec2(uSize - 1);
@@ -765,10 +877,12 @@ void main() {
   float slope = 1.0 - n.y;
 
   vec3 albedo;
+  vec3 photo = vec3(0.0);
   if (uUseImagery) {
-    vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
-    // Steep faces: imagery is smeared there, so blend toward rock.
-    albedo = mix(img, vec3(0.52, 0.47, 0.40) * (0.8 + 0.4 * vnoise(vPos.xz * 0.2 + vPos.y * 0.3)), smoothstep(0.35, 0.7, slope) * 0.6);
+    photo = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
+    vec3 img = liftShadows(photo);
+    // Steep faces: imagery is smeared there, so rock instead (rockFace).
+    albedo = rockFace(vPos, n, img, length(uEye - vPos));
     // Outside the aerial photo's coverage (offshore rocks) the image is black.
     albedo = mix(ramp(e), albedo, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
   } else {
@@ -784,7 +898,7 @@ void main() {
   float rel = e - uLevel;
   float runLoc = uShowSwash ? uRunup * max(m.g * 1.8, 0.3) : 0.0;
   float shoreK = max(smoothstep(0.15, 0.35, m.r), smoothstep(0.0, 0.06, m.g));
-  float ragged = (vnoise(vPos.xz * 0.3) - 0.5) * 0.3 + (vnoise(vPos.xz * 1.7) - 0.5) * 0.08;
+  float ragged = shoreK > 0.0 ? (vnoise(vPos.xz * 0.3) - 0.5) * 0.3 + (vnoise(vPos.xz * 1.7) - 0.5) * 0.08 : 0.0;
   float hiTide = max(uMhhw - uLevel, 0.0);
   float soaked = smoothstep(runLoc * 0.85 + 0.12, runLoc * 0.3, rel + ragged) * shoreK;
   float damp = smoothstep(hiTide + runLoc * 0.5 + 0.35, hiTide * 0.4, rel + ragged * 1.5) * shoreK;
@@ -800,7 +914,7 @@ void main() {
   // Night: a faint warm glow where the imagery looks built-up (the lamps
   // themselves are real ones along the roads: detail.ts).
   if (uNight > 0.05 && uUseImagery && e > 1.0) {
-    vec3 img = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
+    vec3 img = photo;
     float sat = max(img.r, max(img.g, img.b)) - min(img.r, min(img.g, img.b));
     float built = smoothstep(0.12, 0.05, sat) * smoothstep(0.25, 0.5, dot(img, vec3(0.33)));
     float flat_ = smoothstep(0.25, 0.05, slope);
@@ -811,8 +925,9 @@ void main() {
   if (m.r < 0.2 && e < uLevel) col = mix(col, vec3(0.36, 0.42, 0.52), 0.45);
   // Lakes and rivers: the photo of the water as the body, under the sky's
   // reflection and the sun's glitter. (The sea is the water mesh's.)
-  float inland = inlandAt(vUV) * (1.0 - smoothstep(0.2, 0.5, m.r)) * smoothstep(0.3, 0.12, slope);
-  if (inland > 0.01) {
+  float inland = (1.0 - smoothstep(0.2, 0.5, m.r)) * smoothstep(0.3, 0.12, slope);
+  if (LAKES && inland > 0.01) inland *= inlandAt(vUV);
+  if (LAKES && inland > 0.01) {
     float lf = footAt(vPos);
     vec3 lake = waterShade(col * 0.8, rippleNormal(vPos.xz, lf), normalize(uEye - vPos), waterSlope2(lf), vPos, lf, e);
     col = mix(col, lake, smoothstep(0.3, 0.7, inland));
@@ -882,6 +997,7 @@ void main() {
 // Explore: 1 inside the window, 0 at its edge over the last WATER_EDGE_M (no edge on spot pages).
 const WATER_EDGE = /* glsl */ `
 uniform float uWaterEdge;
+uniform float uAerial;
 float windowEdgeK(vec2 xz) {
   if (uWaterEdge <= 0.0) return 1.0;
   vec2 e = min(xz, uExtent - xz);
@@ -893,10 +1009,20 @@ in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 uniform mat4 uInvViewProj;
+uniform float uGridBottom; // how far down the screen the grid starts (Scene.gridBottom)
 out vec2 vUV;
 out vec3 vPos;
+// The surface here, for the pixels between (WATER_FS).
+out vec4 vTx; // tx, crest
+out vec4 vTz; // tz, steep
+out vec4 vSurf; // foam, surf, spray, lip
+out vec2 vFine; // fine, off
 void main() {
-  vec2 ndc = (aUV * 2.0 - 1.0) * 1.12;
+  vSurf = vec4(0.0);
+  vTx = vec4(1.0, 0.0, 0.0, 0.0);
+  vTz = vec4(0.0, 0.0, 1.0, 0.0);
+  vFine = vec2(1.0, 0.0);
+  vec2 ndc = vec2((aUV.x * 2.0 - 1.0) * 1.12, mix(-uGridBottom, 1.12, aUV.y));
   vec4 a = uInvViewProj * vec4(ndc, -1.0, 1.0);
   vec4 b = uInvViewProj * vec4(ndc, 1.0, 1.0);
   a.xyz /= a.w;
@@ -912,20 +1038,32 @@ void main() {
   pos.y = H;
   vec2 uv = pos.xz / uExtent;
   bool inside = all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
-  if (inside) {
+  if (inside && uAerial < 1.0) {
     // The smoothed bed (see waves()): raw lidar at the waterline is speckled
     // with water-surface returns, and every depth-driven fade picked that up.
     float depth = uLevel - softElev(uv);
-    if (depth > 0.0) pos += waves(uv, pos.xz, depth, gridAt(pos)).disp * windowEdgeK(pos.xz);
+    if (depth > 0.0) {
+      Surf s = waves(uv, pos.xz, depth, gridAt(pos));
+      pos += s.disp * windowEdgeK(pos.xz);
+      vTx = vec4(s.tx, s.crest);
+      vTz = vec4(s.tz, s.steep);
+      vSurf = vec4(s.foam, s.surf, s.spray, s.lip);
+      vFine = vec2(depth < 0.5 ? 1.0 : s.fine, s.off);
+    }
   }
   vUV = uv;
   vPos = pos;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
 }`;
 
-export const WATER_FS = /* glsl */ `${COMMON}${WAVES}${WATER_EDGE}
+export const WATER_FS = /* glsl */ `#define NOISE_TEX
+${COMMON}${WAVES}${WATER_EDGE}
 in vec2 vUV;
 in vec3 vPos;
+in vec4 vTx;
+in vec4 vTz;
+in vec4 vSurf;
+in vec2 vFine;
 uniform sampler2D uMask;
 uniform float uChop;
 out highp vec4 fragColor;
@@ -940,8 +1078,29 @@ void main() {
   vec3 view = uEye - vPos;
   float dist = length(view);
   vec3 V = view / dist;
-  // Same spacing as the vertices, so shading matches the geometry.
-  Surf s = waves(vUV, xz, depth, gridAt(vec3(xz.x, uLevel * uExag, xz.y)));
+  float ek = windowEdgeK(xz);
+  float aerial = max(uAerial, depth > 0.5 ? 1.0 - ek : 0.0);
+  vec3 distant = vec3(0.0);
+  float opacity = 1.0;
+  if (aerial > 0.0) {
+    float shelf = (1.0 - smoothstep(0.0, 14.0, depth)) * ek;
+    distant = aerialOcean(vPos, V, uLevel, shelf);
+    opacity = mix(1.0, smoothstep(0.0, 0.9, depth) * mix(0.45, 1.0, smoothstep(0.0, 4.0, depth)), ek);
+    if (aerial >= 1.0) {
+      fragColor = vec4(applyFog(distant, vPos), opacity);
+      return;
+    }
+  }
+  // The surface is band-limited to the grid (see addSwell), so the vertices'
+  // is interpolated: working it out again per pixel was the biggest cost of
+  // the frame. The waterline and waves only a few cells long still are.
+  Surf s;
+  if (vFine.x > 0.0) {
+    // Same spacing as the vertices, so shading matches the geometry.
+    s = waves(vUV, xz, depth, gridAt(vec3(xz.x, uLevel * uExag, xz.y)));
+  } else {
+    s = Surf(vec3(0.0), vTx.xyz, vTz.xyz, vTx.w, vSurf.x, vSurf.y, vTz.w, vSurf.w, vFine.y, vSurf.z, 0.0);
+  }
   vec3 n = normalize(cross(s.tz, s.tx));
   // Underside of an overturning lip: face the viewer. (Not gl_FrontFacing: the
   // screen-projected grid's winding makes every triangle back-facing, which
@@ -955,19 +1114,19 @@ void main() {
   if (nv < 0.0) n = s.lip > 0.3 ? -n : normalize(n + V * (0.08 - nv));
 
   vec2 drift = uWind * 0.03 + vec2(0.12, 0.08);
-  vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
-  vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
-  float ep = 0.35;
-  vec2 g1 = vec2(vnoise(p1 + vec2(ep, 0)) - vnoise(p1 - vec2(ep, 0)), vnoise(p1 + vec2(0, ep)) - vnoise(p1 - vec2(0, ep)));
-  vec2 g2 = vec2(vnoise(p2 + vec2(ep, 0)) - vnoise(p2 - vec2(ep, 0)), vnoise(p2 + vec2(0, ep)) - vnoise(p2 - vec2(0, ep)));
   // Fade chop once a pixel spans metres. At grazing angles a pixel's
   // footprint is long in the view direction; noise finer than that aliases
   // into streaks pointing at the eye.
   float foot = dist * uPixelAngle / max(abs(V.y), 0.04);
   float detailFade = 1.0 - smoothstep(0.6, 2.5, foot);
-  // Offshore wind leaves the breaking faces glassy; onshore wind chops them up.
-  float faceChop = 1.0 - 0.75 * clamp(s.off, 0.0, 1.0) + 1.2 * clamp(-s.off, 0.0, 1.0);
-  n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * faceChop * detailFade);
+  if (detailFade > 0.0) {
+    vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
+    vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
+    vec2 g1 = vnoiseSlope(p1) * CHOP, g2 = vnoiseSlope(p2) * CHOP;
+    // Offshore wind leaves the breaking faces glassy; onshore wind chops them up.
+    float faceChop = 1.0 - 0.75 * clamp(s.off, 0.0, 1.0) + 1.2 * clamp(-s.off, 0.0, 1.0);
+    n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * faceChop * detailFade);
+  }
   // From far away a pixel averages many wave facets, which flattens the
   // mean normal; without this the exaggerated swell reflects too much sky
   // and the sea reads pale next to the horizon rings.
@@ -998,43 +1157,49 @@ void main() {
   float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
   vec3 col = waterShade(body, n, V, waterSlope2(foot), vPos, foot, uLevel);
 
-  float nz = fbmAA(xz * 0.045 + vec2(uTime * 0.05, -uTime * 0.03), foot * 0.045);
-  float fine = fbmAA(xz * 0.17 - vec2(uTime * 0.11, uTime * 0.07), foot * 0.17);
-  float nzN = smoothstep(0.3, 0.64, nz);
-  float fineN = mix(0.5, smoothstep(0.3, 0.64, fine), 1.0 - smoothstep(1.5, 5.0, foot));
-  // Broken water: solid white on the bore and lip, torn into streaks as it
-  // trails off; between bores the surf zone keeps a lacework of old foam.
-  float tex = 0.6 * fineN + 0.4 * nzN;
-  // Foam is a net of thin bubble lines: a ridged pattern (where two drifting
-  // noises cross) rather than thresholded blobs. Far off, where a pixel
-  // spans the net, it averages to a uniform grey-white.
-  vec2 fq = xz * 0.22 + drift * uTime * 0.6;
-  float web = pow(1.0 - abs(vnoise(fq) - vnoise(fq * 1.7 + vec2(4.1, 1.3) - drift.yx * uTime * 0.4)), 5.0);
-  web = mix(web, 0.45, smoothstep(0.2, 1.0, foot)); // its lines are ~0.3 m: gone before they alias
-  float body_ = smoothstep(0.2, 0.65, s.foam * (0.55 + 0.6 * tex));
-  float solid = smoothstep(0.55, 0.95, s.foam);
-  float whitewater = body_ * mix(0.25 + 0.75 * web, 1.0, solid);
-  float scum = s.surf * web * smoothstep(0.3, 0.7, 0.6 * fine + 0.4 * nz) * 0.6;
+  // Skip procedural foam only when every source is zero. With no surf
+  // the shoreline lace reaches 15 cm and whitecaps start at steepness 0.075.
+  float foam = 0.0, veil = 0.0;
   float windCaps = smoothstep(6.0, 15.0, length(uWind));
-  // Wind whitecaps: small streaks drawn out downwind on the crests (a few
-  // percent of the sea in a strong breeze), not blotches; far off, a faint whitening.
-  vec2 wd = length(uWind) > 0.1 ? normalize(uWind) : vec2(1.0, 0.0);
-  vec2 wq = vec2(dot(xz, wd), dot(xz, vec2(-wd.y, wd.x)));
-  float capN = 0.6 * vnoise(wq * vec2(0.22, 0.65) - vec2(uTime * 0.5, 0.0)) + 0.4 * vnoise(wq * vec2(0.55, 1.5) + vec2(3.1, 7.7));
-  capN = mix(capN, 0.5, smoothstep(1.0, 4.0, foot));
-  float windCap = windCaps * smoothstep(0.3, 0.9, crest) * (smoothstep(0.8 - 0.08 * windCaps, 0.92, capN) + 0.12 * smoothstep(1.0, 4.0, foot));
-  float whitecap = max(smoothstep(0.075, 0.11, s.steep) * smoothstep(0.7, 0.95, fineN), windCap) * 0.85;
-  float shore = 1.0 - smoothstep(0.0, 0.15 + 0.6 * s.surf, depth);
-  float lace = shore * smoothstep(0.35, 0.6, fine + 0.25 * sin(uTime * 1.3 + xz.x * 0.05));
-  col = mix(col, col * 0.8 + vec3(0.06, 0.14, 0.14), s.surf * 0.5); // aerated, churned water
-  float foam = clamp(max(max(whitewater, scum), max(whitecap, lace)), 0.0, 1.0);
-  vec3 foamCol = vec3(0.95, 0.97, 0.98) * (uAmbient * 0.95 + uSunColor * (0.5 + 0.45 * ndl)) + vec3(0.04, 0.06, 0.07) * crest;
-  col = mix(col, foamCol, foam);
-  // Offshore spray: a thin, streaky veil trailing the lips downwind.
-  float veil = s.spray * smoothstep(0.25, 0.75, 0.6 * fine + 0.5 * vnoise(xz * 0.6 + uWind * uTime * 0.25)) * 0.7;
-  col = mix(col, foamCol * 1.05, veil);
+  if (s.foam > 0.0 || s.surf > 0.0 || s.spray > 0.0 || s.steep > 0.075 ||
+      depth < 0.15 || (windCaps > 0.0 && crest > 0.3)) {
+    float nz = fbmAA(xz * 0.045 + vec2(uTime * 0.05, -uTime * 0.03), foot * 0.045);
+    float fine = fbmAA(xz * 0.17 - vec2(uTime * 0.11, uTime * 0.07), foot * 0.17);
+    float nzN = smoothstep(0.3, 0.64, nz);
+    float fineN = mix(0.5, smoothstep(0.3, 0.64, fine), 1.0 - smoothstep(1.5, 5.0, foot));
+    // Broken water: solid white on the bore and lip, torn into streaks as it
+    // trails off; between bores the surf zone keeps a lacework of old foam.
+    float tex = 0.6 * fineN + 0.4 * nzN;
+    // Foam is a net of thin bubble lines: a ridged pattern (where two drifting
+    // noises cross) rather than thresholded blobs. Far off, where a pixel
+    // spans the net, it averages to a uniform grey-white.
+    vec2 fq = xz * 0.22 + drift * uTime * 0.6;
+    float web = 0.45; // its lines are ~0.3 m: gone before they alias
+    if (foot < 1.0) web = mix(pow(1.0 - abs(vnoise(fq) - vnoise(fq * 1.7 + vec2(4.1, 1.3) - drift.yx * uTime * 0.4)), 5.0), web, smoothstep(0.2, 1.0, foot));
+    float body_ = smoothstep(0.2, 0.65, s.foam * (0.55 + 0.6 * tex));
+    float solid = smoothstep(0.55, 0.95, s.foam);
+    float whitewater = body_ * mix(0.25 + 0.75 * web, 1.0, solid);
+    float scum = s.surf * web * smoothstep(0.3, 0.7, 0.6 * fine + 0.4 * nz) * 0.6;
+    // Wind whitecaps: small streaks drawn out downwind on the crests (a few
+    // percent of the sea in a strong breeze), not blotches; far off, a faint whitening.
+    vec2 wd = length(uWind) > 0.1 ? normalize(uWind) : vec2(1.0, 0.0);
+    vec2 wq = vec2(dot(xz, wd), dot(xz, vec2(-wd.y, wd.x)));
+    float capN = 0.5;
+    if (windCaps > 0.0 && foot < 4.0) capN = mix(0.6 * vnoise(wq * vec2(0.22, 0.65) - vec2(uTime * 0.5, 0.0)) + 0.4 * vnoise(wq * vec2(0.55, 1.5) + vec2(3.1, 7.7)), 0.5, smoothstep(1.0, 4.0, foot));
+    float windCap = windCaps * smoothstep(0.3, 0.9, crest) * (smoothstep(0.8 - 0.08 * windCaps, 0.92, capN) + 0.12 * smoothstep(1.0, 4.0, foot));
+    float whitecap = max(smoothstep(0.075, 0.11, s.steep) * smoothstep(0.7, 0.95, fineN), windCap) * 0.85;
+    float shore = 1.0 - smoothstep(0.0, 0.15 + 0.6 * s.surf, depth);
+    float lace = shore * smoothstep(0.35, 0.6, fine + 0.25 * sin(uTime * 1.3 + xz.x * 0.05));
+    col = mix(col, col * 0.8 + vec3(0.06, 0.14, 0.14), s.surf * 0.5); // aerated, churned water
+    foam = clamp(max(max(whitewater, scum), max(whitecap, lace)), 0.0, 1.0);
+    vec3 foamCol = vec3(0.95, 0.97, 0.98) * (uAmbient * 0.95 + uSunColor * (0.5 + 0.45 * ndl)) + vec3(0.04, 0.06, 0.07) * crest;
+    col = mix(col, foamCol, foam);
+    // Offshore spray: a thin, streaky veil trailing the lips downwind.
+    if (s.spray > 0.0) veil = s.spray * smoothstep(0.25, 0.75, 0.6 * fine + 0.5 * vnoise(xz * 0.6 + uWind * uTime * 0.25)) * 0.7;
+    col = mix(col, foamCol * 1.05, veil);
+  }
 
-  float alpha = mix(0.45, 0.95, smoothstep(0.0, 4.0, depth));
+  float alpha = mix(0.45, 1.0, smoothstep(0.0, 4.0, depth));
   alpha = max(alpha, max(max(foam, veil), fres * 0.9));
   // Feather the waterline: where the surface (wave included) is only a film
   // over the ground, fade out instead of ending in a hard, z-fighting edge
@@ -1044,16 +1209,8 @@ void main() {
   // The swash on the terrain carries on from here.
   float film = vPos.y / uExag - softElev(vUV);
   alpha *= smoothstep(0.0, 0.9, film);
-  // Explore: toward the window's edge, become the horizon rings' flat sea
-  // (farField.ts), so the two meet without a line.
-  float ek = windowEdgeK(xz);
-  if (ek < 1.0 && depth > 0.5) {
-    vec3 rb = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    float rfoot = footAt(vPos);
-    vec3 ring = waterShade(rb, rippleNormal(xz, rfoot), V, waterSlope2(rfoot), vPos, rfoot, uLevel);
-    col = mix(ring, col, ek);
-    alpha = mix(1.0, alpha, ek);
-  }
+  col = mix(col, distant, aerial);
+  alpha = mix(alpha, opacity, aerial);
   fragColor = vec4(applyFog(col, vPos), alpha);
 }`;
 
@@ -1249,3 +1406,5 @@ void main() {
 }`;
 
 export const TERRAIN_CLIP_FS = withClip(TERRAIN_FS);
+/** For blocks with no lake or river (lakeCells.ts): that code costs every pixel, used or not. */
+export const TERRAIN_CLIP_DRY_FS = TERRAIN_CLIP_FS.replace('const bool LAKES = true;', 'const bool LAKES = false;');

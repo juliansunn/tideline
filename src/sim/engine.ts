@@ -1,18 +1,20 @@
+import { streamStartup } from '../stream/startup';
 // The viewer's state and frame loop: tide clock, wave clock, flooding,
 // runup, the "what if" sandbox and HUD text. UI-agnostic: React renders the
 // snapshot this emits and calls its setters.
 
+import { packHeights, type Rect } from './textureEdits';
 import { TideChart } from './chart';
-import { erodeLand, MAP_OCEAN, findOceanSeeds, flood, guardBelow, INTERTIDAL, markIntertidal, SHORE_BUFFER_M, reachMask, MAX_SWASH_M, WATER, type FloodGuard, type FloodScratch } from './flood';
+import { changedRows, erodeLand, MAP_OCEAN, findOceanSeeds, flood, guardBelow, INTERTIDAL, markIntertidal, SHORE_BUFFER_M, reachMask, MAX_SWASH_M, WATER, type FloodGuard, type FloodScratch } from './flood';
 import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
 import { surfFocus, type Focus } from './focus';
 import { surfRange } from '../lib/format';
-import { attachOrbit } from './orbit';
+import { MapNav } from './nav';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
 import { Scene, type Quality } from './scene';
 import { moonPhase } from './astro';
-import { CLEAR, blendWind, litShare, moonPhaseName, moonPosition, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
+import { CLEAR, blendWind, litShare, moonPhaseName, moonPosition, nextSunEvent, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import { Governor } from './governor';
 import { Jobs } from './jobs';
@@ -42,23 +44,31 @@ export type Layers = { imagery: boolean; swash: boolean; focus: boolean };
 export type Sim = { tide: number | null; surge: number; rise: number; waves: Swell | null; weather: Partial<Weather> | null };
 export type QualityMode = 'auto' | 0 | 1 | 2;
 /** Quality levels, best first, each a little cheaper than the last (see
- *  governor.ts): pixel ratio (a share of the device's, capped at 2), water
- *  grid, distance trees start thinning at (m; kept high: thinned trees grow to keep
- *  the canopy's cover, so the look barely changes with frame rate; eased, see
- *  Scene.easeThin). Close-up imagery stays on at every level: it's where the
- *  sharp photo and painted roads come from, at two texture reads a pixel
- *  (dropping it at level 5 made the roads blur away mid-session). */
-const LADDER: Array<{ dpr: number; waterGrid: number; thinD: number }> = [
-  { dpr: 1.0, waterGrid: 420, thinD: 900 },
-  { dpr: 0.88, waterGrid: 380, thinD: 850 },
-  { dpr: 0.77, waterGrid: 340, thinD: 800 },
-  { dpr: 0.68, waterGrid: 300, thinD: 750 },
-  { dpr: 0.6, waterGrid: 260, thinD: 700 },
-  { dpr: 0.52, waterGrid: 220, thinD: 650 },
-  { dpr: 0.45, waterGrid: 200, thinD: 600 },
-  { dpr: 0.4, waterGrid: 180, thinD: 550 },
-  { dpr: 0.35, waterGrid: 160, thinD: 500 },
-  { dpr: 0.3, waterGrid: 160, thinD: 500 },
+ *  governor.ts). What goes first is what costs most and shows least: how
+ *  often the sun-shadow map and the water reflection are redrawn (every
+ *  frame, 2nd, 3rd; a stale map is a frame or two behind, unseen), their
+ *  sizes, then antialiasing and bloom, and the pixel ratio (a share of the
+ *  device's, capped at 2) last, since soft pixels are what shows most.
+ *  Also: water grid, distance trees start thinning at (m; kept high:
+ *  thinned trees grow to keep the canopy's cover, so the look barely
+ *  changes with frame rate; eased, see Scene.easeThin). Close-up imagery
+ *  stays on at every level: it's where the sharp photo and painted roads
+ *  come from, at two texture reads a pixel (dropping it at level 5 made the
+ *  roads blur away mid-session).
+ *  sh/shN: shadow map size (0 off) / redrawn every shN frames; rf/rfN: reflection
+ *  size (share of the drawing buffer, 0 off) / every rfN frames; aa: MSAA on. */
+type Rung = { dpr: number; waterGrid: number; thinD: number; sh: number; shN: number; rf: number; rfN: number; aa: boolean; bloom: boolean };
+const LADDER: Rung[] = [
+  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 1, rf: 0.75, rfN: 2, aa: true, bloom: true },
+  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 2, rf: 0.75, rfN: 2, aa: true, bloom: true },
+  { dpr: 1.0, waterGrid: 400, thinD: 850, sh: 1024, shN: 2, rf: 0.5, rfN: 2, aa: true, bloom: true },
+  { dpr: 1.0, waterGrid: 380, thinD: 800, sh: 1024, shN: 3, rf: 0.5, rfN: 2, aa: true, bloom: true },
+  { dpr: 0.88, waterGrid: 340, thinD: 750, sh: 1024, shN: 3, rf: 0.4, rfN: 2, aa: true, bloom: true },
+  { dpr: 0.88, waterGrid: 300, thinD: 700, sh: 1024, shN: 3, rf: 0.35, rfN: 3, aa: false, bloom: false },
+  { dpr: 0.77, waterGrid: 260, thinD: 650, sh: 512, shN: 3, rf: 0.35, rfN: 3, aa: false, bloom: false },
+  { dpr: 0.68, waterGrid: 220, thinD: 600, sh: 512, shN: 3, rf: 0, rfN: 1, aa: false, bloom: false },
+  { dpr: 0.6, waterGrid: 200, thinD: 550, sh: 0, shN: 1, rf: 0, rfN: 1, aa: false, bloom: false },
+  { dpr: 0.5, waterGrid: 160, thinD: 500, sh: 0, shN: 1, rf: 0, rfN: 1, aa: false, bloom: false },
 ];
 /** The panel's fixed choices (High, Medium, Low) as ladder levels. */
 const MODE_LEVEL = [0, 3, 6];
@@ -99,6 +109,8 @@ export type Snapshot = {
   wx: Weather; // weather now (live or simulated), for the sandbox sliders
   quality: { mode: QualityMode; level: string; fps: number };
   exag: number;
+  /** exaggeration set from the land (true) or by hand */
+  exagAuto: boolean;
   waveExag: number;
   waveSpeed: number;
   layers: Layers;
@@ -220,9 +232,14 @@ export class Engine {
   private lat: number;
   private lon: number;
   private lightPending = false;
+  private lightQueued = false;
   private litKey: [number, number, number] = [0, 1, 0];
   private qualityMode: QualityMode = 'auto';
   private qualityLevel = 0;
+  /** For the governor's steady-frame test (govern). */
+  private jobRan = false;
+  private govSeq = 0;
+  private govMem = 0;
   private baseTerrainStep = 1;
   private frames = 0;
   private fpsWindowStart = 0;
@@ -312,7 +329,8 @@ export class Engine {
     this.chart.lat = this.lat;
     this.chart.lon = this.lon;
 
-    this.cleanups.push(attachOrbit(scene));
+    this.nav = new MapNav(scene);
+    this.cleanups.push(() => this.nav.dispose());
     const onTap = (e: Event) => {
       const { x, y } = (e as CustomEvent<{ x: number; y: number }>).detail;
       this.probe(x, y);
@@ -332,12 +350,13 @@ export class Engine {
     }
     this.updateSky();
     this.requestLight();
-    // Link the shaders off the first frame's critical path, then start.
-    scene.precompile().then(() => {
+    const start = () => {
       if (this.disposed) return;
       this.prev = performance.now();
       this.raf = requestAnimationFrame(this.frame);
-    });
+    };
+    if (scene.streaming) this.cleanups.push(streamStartup(scene, start));
+    else void scene.precompile().then(start);
   }
 
   private disposed = false;
@@ -390,15 +409,15 @@ export class Engine {
     this.updateSky();
   }
 
-  imageryChanged() {
-    this.scene.imageryChanged();
+  imageryChanged(slots: number) {
+    this.scene.imageryChanged(slots);
   }
 
   /** The elevation array changed in place: re-derive everything built on it. */
   terrainChanged() {
     const { width, height, cell_m } = this.info.terrain;
     this.refreshLand();
-    this.scene.elevChanged();
+    const edit = this.scene.elevChanged();
     // With a worker, it re-derives the wave grid from the heights it's sent
     // (postTerrain); same size, so this.waveGrid's dimensions stay right.
     if (!this.worker) this.waveGrid = downsample(this.elev, width, height, cell_m, this.waveFactor, this.land);
@@ -406,11 +425,12 @@ export class Engine {
     this.bakeId++;
     this.bakePending = false;
     this.bakedKey = '';
+    // Invalidate the old result, but let it finish before queuing another
+    // expensive lighting job behind the worker's floods and wave bakes.
     this.lightId++;
-    this.lightPending = false;
     if (this.worker) {
       // The worker re-derives seeds, the high-tide reach and the flood.
-      this.postTerrain();
+      this.postTerrain(edit);
       this.updateFlood(true);
     } else {
       this.seeds = findOceanSeeds(this.elev, width, height, this.seaBelow, this.guard);
@@ -489,7 +509,52 @@ export class Engine {
     }
     this.emit(true);
   }
+  /** Vertical exaggeration follows the land (autoExag) until it's set by hand. */
+  autoExag = true;
+  private exagAt = 0;
+  private exagGoal = 2;
+  private exagLit = 2;
+  /** 0 gentle .. 1 rugged, around the view */
+  private relief = 0;
+  /** Auto: 2× where the land is low and gentle (a coast reads), easing to true
+   *  scale where it's rugged (2× turns granite domes into needles), by the
+   *  spread of ground heights within ~7 km of the view, checked twice a second. */
+  private autoRelief(nowMs: number, dt: number) {
+    const s = this.scene;
+    if (nowMs - this.exagAt > 500) {
+      this.exagAt = nowMs;
+      const [tx, , tz] = s.camera.target, hs: number[] = [];
+      for (let j = -3; j <= 3; j++) for (let i = -3; i <= 3; i++) {
+        const h = s.groundAt(tx + i * 2300, tz + j * 2300);
+        if (h != null) hs.push(Math.max(0, h));
+      }
+      if (hs.length >= 10) {
+        hs.sort((a, b) => a - b);
+        const relief = hs[Math.floor(hs.length * 0.95)] - hs[Math.floor(hs.length * 0.05)];
+        this.relief = Math.min(1, Math.max(0, (relief - 300) / 900));
+        this.exagGoal = 2 - this.relief;
+      }
+    }
+    const ru = s.shared.uRelief as { value: number };
+    ru.value += (this.relief - ru.value) * (1 - Math.exp(-Math.min(dt, 0.1) / 1.5));
+    // Hills must not grow or shrink under the hand that's moving the view.
+    if (!this.autoExag || this.nav.busy(nowMs)) return;
+    const d = this.exagGoal - s.exag;
+    if (Math.abs(d) < 0.003) { if (s.exag !== this.exagGoal) s.exag = this.exagGoal; }
+    else s.exag += d * (1 - Math.exp(-Math.min(dt, 0.1) / 1.5));
+    if (Math.abs(s.exag - this.exagLit) > 0.08 || (s.exag === this.exagGoal && s.exag !== this.exagLit)) {
+      this.exagLit = s.exag;
+      this.requestLight();
+      this.emit(true);
+    }
+  }
+  setAutoExag() {
+    this.autoExag = true;
+    this.exagAt = 0;
+    this.emit(true);
+  }
   setExag(x: number) {
+    this.autoExag = false;
     this.scene.exag = x;
     this.requestLight();
     this.emit(true);
@@ -503,6 +568,7 @@ export class Engine {
     this.emit(true);
   }
   trueScale() {
+    this.autoExag = false;
     this.scene.exag = 1;
     this.scene.waveExag = 1;
     this.requestLight();
@@ -667,13 +733,37 @@ export class Engine {
     return this.openSea ? this.expo[i] ?? 1 : 0;
   }
 
+  /** The land map as landCore was last derived from (heights change far more often than it does). */
+  private landSeen: Uint8Array | null = null;
+  private landCounts = { land: 0, ocean: 0 };
   private refreshLand() {
     const { width, height } = this.info.terrain;
-    this.landVer++;
     const map = this.land;
-    let land = 0, ocean = 0;
-    if (map) for (let i = 0; i < map.length; i++) { if (map[i] === 1) land++; else if (map[i] === MAP_OCEAN) ocean++; }
-    this.landCore = map && land ? erodeLand(map, width, height, Math.ceil(SHORE_BUFFER_M / this.cellM)) : null;
+    const r = Math.ceil(SHORE_BUFFER_M / this.cellM);
+    // The rows that changed since last time (all on the first).
+    let y0 = 0, y1 = height;
+    const seen = this.landSeen;
+    if (map && seen && seen.length === map.length) {
+      const band = changedRows(seen, map, width, height);
+      if (!band) { if (this.scene) this.refreshExposure(); return; } // land as it was: nothing to redo
+      [y0, y1] = band;
+    }
+    this.landVer++;
+    // Counts: take the changed rows' old counts off, the new ones on.
+    const c = y0 === 0 && y1 === height ? { land: 0, ocean: 0 } : this.landCounts;
+    if (map) {
+      if (c !== this.landCounts) for (let i = 0; i < map.length; i++) { if (map[i] === 1) c.land++; else if (map[i] === MAP_OCEAN) c.ocean++; }
+      else for (let i = y0 * width; i < y1 * width; i++) {
+        const o = seen![i], v = map[i];
+        if (o === 1) c.land--; else if (o === MAP_OCEAN) c.ocean--;
+        if (v === 1) c.land++; else if (v === MAP_OCEAN) c.ocean++;
+      }
+    }
+    this.landCounts = c;
+    if (map) (this.landSeen ??= new Uint8Array(map.length)).set(map);
+    const { land, ocean } = c;
+    const partial = !!this.landCore && !(y0 === 0 && y1 === height);
+    this.landCore = map && land ? erodeLand(map, width, height, r, partial ? this.landCore! : undefined, partial ? Math.max(0, y0 - r) : 0, partial ? Math.min(height, y1 + r) : height) : null;
     // Mapped, and less than 0.2% of it the sea: inland. (A sliver of bay at the edge isn't open sea either.)
     const open = !map || land === 0 || ocean > map.length * 0.002;
     if (open !== this.openSea) {
@@ -780,8 +870,7 @@ export class Engine {
           this.requestBake();
         } else if (m.kind === 'light') {
           if (m.id === this.lightId) this.scene.setLight(m.map as LightMap);
-          this.lightPending = false;
-          this.requestLight(false);
+          this.finishLight();
         }
       };
       this.worker.onerror = (err) => {
@@ -790,12 +879,11 @@ export class Engine {
         this.workerHasTerrain = false;
         this.fields = [null, null, null];
         this.floodPending = false;
+        this.lightPending = this.lightQueued = false;
         this.terrainChanged();
         this.bakePending = false;
         this.bakedKey = '';
         this.requestBake();
-        this.lightPending = false;
-        this.requestLight();
       };
     } catch {
       this.worker = null;
@@ -856,9 +944,16 @@ export class Engine {
     this.scene.setFocus(focus, (h) => surfRange(h / 0.3048));
   }
 
+  private finishLight() {
+    this.lightPending = false;
+    const force = this.lightQueued;
+    this.lightQueued = false;
+    if (!this.disposed) this.requestLight(force);
+  }
+
   /** Re-bake shadows for the current key light (sun or moon). Keeps at most one bake in flight. */
   private requestLight(force = true) {
-    if (this.lightPending) return;
+    if (this.lightPending) { this.lightQueued ||= force; return; }
     const k = this.scene.sky.key;
     const d = k[0] * this.litKey[0] + k[1] * this.litKey[1] + k[2] * this.litKey[2];
     if (!force && d > Math.cos((1.5 * Math.PI) / 180)) return;
@@ -871,8 +966,8 @@ export class Engine {
     if (this.worker) this.worker.postMessage({ type: 'light', id, ...args, elev: this.workerHasTerrain ? undefined : this.elev });
     else
       this.lightTimer = window.setTimeout(() => {
-        this.scene.setLight(bakeLight(args.elev, width, height, cell_m, args.exag, sun));
-        this.lightPending = false;
+        if (id === this.lightId) this.scene.setLight(bakeLight(args.elev, width, height, cell_m, args.exag, sun));
+        this.finishLight();
       }, 0);
   }
 
@@ -902,9 +997,13 @@ export class Engine {
   private applyQuality(level: number) {
     this.qualityLevel = level;
     this.scene.setQuality(ladderQuality(level, this.baseTerrainStep));
-    this.scene.thinD = LADDER[level].thinD;
-    this.scene.reflScale = level <= 1 ? 0.75 : level <= 4 ? 0.5 : level <= 6 ? 0.35 : 0; // water reflections: a second scene pass
-    this.scene.shadowSize = level <= 1 ? 2048 : level <= 4 ? 1024 : 0; // sun shadows from buildings, bridges, trees: a depth pass
+    const q = LADDER[level];
+    this.scene.thinD = q.thinD;
+    this.scene.reflScale = q.rf; // water reflections: a second scene pass
+    this.scene.reflEvery = q.rfN;
+    this.scene.shadowSize = q.sh; // sun shadows from buildings, bridges, trees: a depth pass
+    this.scene.shadowEvery = q.shN;
+    this.scene.setPost(q.aa, q.bloom);
   }
 
   /** Frame rate for the panel, and the quality governor (governor.ts). */
@@ -919,6 +1018,11 @@ export class Engine {
     }
     const dt = this.lastFrameMs ? nowMs - this.lastFrameMs : 0;
     this.lastFrameMs = nowMs;
+    // Steady: the frame just timed only drew (no job ran, nothing landed or was uploaded).
+    const mem = this.scene.renderer.info.memory, memN = mem.geometries * 4096 + mem.textures;
+    const steady = !this.jobRan && stats.seq === this.govSeq && memN === this.govMem;
+    this.govSeq = stats.seq;
+    this.govMem = memN;
     if (this.qualityMode !== 'auto' || document.hidden || !dt) return;
     if (!this.governFrom) this.governFrom = nowMs + 12000;
     if (nowMs < this.governFrom) {
@@ -926,22 +1030,23 @@ export class Engine {
       this.governFrom = nowMs;
       this.governor.reset(nowMs);
     }
-    const level = this.governor.frame(dt, nowMs);
+    const level = this.governor.frame(dt, nowMs, steady);
     if (level !== null && level !== this.qualityLevel) {
       this.applyQuality(level);
       this.emit(true);
     }
   }
 
+  private sunEvent: ReturnType<typeof nextSunEvent> | null = null;
   private sunText(): string {
-    const { hm } = this.fmt;
-    const alt = (t: number) => sunPosition(t, this.lat, this.lon).alt;
-    const up = alt(this.t) > -0.83;
-    for (let dt = 600; dt <= 26 * 3600; dt += 600) {
-      const a = alt(this.t + dt);
-      if (up ? a <= -0.83 : a > -0.83) return `${up ? 'Sunset' : 'Sunrise'} ${hm.format(new Date((this.t + dt) * 1000))}`;
+    // The engine's sun coordinates are fixed. Reuse the event while
+    // playing forward, and format in the latest station time zone.
+    let e = this.sunEvent;
+    if (!e || this.t < e.from || this.t >= (e.at ?? e.from + 600)) {
+      this.sunEvent = e = nextSunEvent(this.t, this.lat, this.lon);
     }
-    return up ? 'Sun up all day' : 'Sun down all day';
+    if (e.at === null) return e.up ? 'Sun up all day' : 'Sun down all day';
+    return `${e.up ? 'Sunset' : 'Sunrise'} ${this.fmt.hm.format(e.at * 1000)}`;
   }
 
   private recomputeRunup() {
@@ -949,14 +1054,24 @@ export class Engine {
     this.runup = live.length ? stockdon(combinedHs(live) * this.shelter, peakPeriod(live), this.slope).r2 : 0;
   }
 
-  /** Give the worker a copy of the heights (it floods and bakes light from it). */
-  private postTerrain() {
+  private workerLandVer = -1;
+  /** Start with a full grid. Subsequent edits use the same bounds as the
+   * GPU upload. A land-only change needs no new elevation samples. */
+  private postTerrain(edit?: Rect | null) {
     if (!this.worker) return;
-    const { width, height } = this.info.terrain;
-    const elev = this.elev.slice();
-    const g = this.guard;
-    this.terrainVer++;
-    this.worker.postMessage({ type: 'terrain', ver: this.terrainVer, elev, map: this.land?.slice() ?? null, land: g?.land.slice() ?? null, core: g?.core.slice() ?? null, guardBelow: g?.below ?? 0, width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: this.info.terrain.cell_m, waveFactor: this.waveFactor }, [elev.buffer]);
+    const { width, height, cell_m } = this.info.terrain;
+    const patch = edit && (edit.x1 - edit.x0) * (edit.y1 - edit.y0) < width * height ? edit : null;
+    const elev = patch ? packHeights(this.elev, width, patch) : edit === null ? null : this.elev.slice();
+    const newLand = this.workerLandVer !== this.landVer || !this.workerHasTerrain;
+    // The flood guard and wave grid read the same land map.
+    const map = newLand ? this.land?.slice() ?? null : undefined;
+    const core = newLand ? this.landCore?.slice() ?? null : undefined;
+    const moved = [elev, map, core].filter(a => a != null).map(a => a.buffer);
+    this.worker.postMessage({
+      type: 'terrain', ver: ++this.terrainVer, elev, patch, map, core, guardBelow: this.guard?.below ?? 0,
+      width, height, mhhw: this.mhhw, seaBelow: this.seaBelow, cell: cell_m, waveFactor: this.waveFactor,
+    }, moved);
+    this.workerLandVer = this.landVer;
     this.workerHasTerrain = true;
   }
 
@@ -1136,7 +1251,8 @@ export class Engine {
       sunText: `${this.sunText()} · ${moonPhaseName(moonPhase(this.t))}`,
       wx: { ...wx, cloud: Math.round(wx.cloud * 100) / 100, rainMm: Math.round(wx.rainMm * 10) / 10, windMs: Math.round(wx.windMs * 10) / 10, windFrom: Math.round(wx.windFrom), visKm: Math.round(wx.visKm * 10) / 10 },
       quality: { mode: this.qualityMode, level: levelName(this.qualityLevel), fps: this.shownFps() },
-      exag: this.scene.exag,
+      exag: Math.round(this.scene.exag * 10) / 10,
+      exagAuto: this.autoExag,
       waveExag: this.scene.waveExag,
       waveSpeed: this.waveSpeed,
       layers: { imagery: this.scene.useImagery, swash: this.scene.showSwash, focus: this.scene.showFocus },
@@ -1159,87 +1275,8 @@ export class Engine {
   every(ms: number, run: () => void) {
     return this.jobs.every(ms, run);
   }
-  private camGround: number | null = null;
-  private camFloor: number | null = null;
-  /** Moving at a fixed altitude (see followGround); off: the view rides the ground. */
-  fixedAltitude = true;
-  private lastXZ: [number, number] | null = null;
-  private stillFor = 0;
-  private anchored = false;
-
-  /** Keep the orbit target on the ground and the eye above it, smoothly:
-   *  the target height follows the ground averaged over a patch that grows
-   *  with the camera distance (from high up, bumps don't move the view), and
-   *  eases there instead of snapping. The eye's floor rises quickly and
-   *  sinks slowly, so crossing a ridge doesn't make the view bob. The floor
-   *  lifts the drawn pitch (CameraRig.lift), never the pitch you chose, so
-   *  the view settles back once the ground falls away. */
-  private followGround(dt: number) {
-    const scene = this.scene, cam = scene.camera, exag = scene.exag;
-    const at = (x: number, z: number) => Math.max(scene.groundAt(x, z) ?? 0, this.level);
-    const ease = (cur: number | null, want: number, tau: number) => (cur === null || dt <= 0 ? want : cur + (want - cur) * (1 - Math.exp(-dt / tau)));
-    const [tx, , tz] = cam.target;
-    const r = Math.min(cam.distance * 0.15, 4000);
-    const g = (at(tx, tz) * 2 + at(tx + r, tz) + at(tx - r, tz) + at(tx, tz + r) + at(tx, tz - r)) / 6;
-    const first = this.camGround === null;
-    this.camGround = ease(this.camGround, g * exag, 0.3);
-    // Moving (drag, keys, glide) holds the eye's altitude: the target's height
-    // stays put instead of following the ground, so hills passing below don't
-    // bob the view. Stopped, the target settles back onto the ground under
-    // the middle of the view without the eye moving (anchor). Scripted moves
-    // (fly-to a place) and hand-over glides still ride the ground.
-    const moved = this.lastXZ !== null && Math.hypot(tx - this.lastXZ[0], tz - this.lastXZ[1]) > 1e-3;
-    this.lastXZ = [tx, tz];
-    this.stillFor = moved ? 0 : this.stillFor + dt;
-    if (moved) this.anchored = false;
-    const hold = this.fixedAltitude && !first && !scene.rig.moving && !scene.rig.easing;
-    if (scene.followY !== null) cam.target[1] = scene.followY;
-    else if (!scene.flying) {
-      if (!hold) { cam.target[1] = this.camGround; this.anchored = true; }
-      else if (this.stillFor > 0.25 && !this.anchored) this.anchored = this.anchor();
-    }
-    // The eye: the highest ground near it, plus a margin.
-    const [ex, ey, ez] = Scene.eyeOf(cam);
-    const m = 80;
-    const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + (scene.flying ? 4 : 60);
-    this.camFloor = ease(this.camFloor, under, this.camFloor !== null && under > this.camFloor ? 0.12 : 0.8);
-    if (hold && !scene.flying && scene.followY === null) {
-      // Holding altitude: a ridge ahead raises it (quickly) instead of tilting the view.
-      scene.rig.lift = 0;
-      if (ey < this.camFloor) cam.target[1] += (this.camFloor - ey) * (1 - Math.exp(-dt / 0.12));
-      return;
-    }
-    const need = ey < this.camFloor ? Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)) : -Infinity;
-    scene.rig.lift = Math.max(0, need - cam.pitch);
-  }
-
-  /** Put the orbit target on the ground where the view's centre meets it,
-   *  keeping the eye and the direction of view exactly where they are (only
-   *  the target and distance change, so nothing on screen moves). False if
-   *  the view's centre doesn't reach the ground (sky, horizon). */
-  private anchor(): boolean {
-    const scene = this.scene, cam = scene.camera, exag = scene.exag;
-    const [ex, ey, ez] = Scene.eyeOf(cam);
-    const dx = cam.target[0] - ex, dy = cam.target[1] - ey, dz = cam.target[2] - ez, L = Math.hypot(dx, dy, dz) || 1;
-    const ux = dx / L, uy = dy / L, uz = dz / L;
-    if (uy > -0.01) return true; // looking level or up: nothing to land on
-    const above = (t: number) => ey + uy * t - Math.max(scene.groundAt(ex + ux * t, ez + uz * t) ?? 0, this.level) * exag;
-    const far = Math.min(scene.maxDistance, (ey - (this.level - 50) * exag) / -uy);
-    let t0 = 0, t1 = -1;
-    for (let t = Math.max(20, L * 0.02); t <= far; t *= 1.06) {
-      if (above(t) <= 0) { t1 = t; break; }
-      t0 = t;
-    }
-    if (t1 < 0) return true;
-    for (let i = 0; i < 24; i++) { const m = (t0 + t1) / 2; if (above(m) > 0) t0 = m; else t1 = m; }
-    const d = Math.max(120, Math.min(scene.maxDistance, t1));
-    cam.target[0] = ex + ux * d;
-    cam.target[1] = ey + uy * d;
-    cam.target[2] = ez + uz * d;
-    cam.distance = d;
-    this.lastXZ = [cam.target[0], cam.target[2]];
-    return true;
-  }
+  /** Moving around the map by hand (nav.ts). */
+  readonly nav: MapNav;
 
   private frame = (nowMs: number) => {
     const dt = Math.min(0.1, Math.max(0, (nowMs - this.prev) / 1000));
@@ -1273,12 +1310,14 @@ export class Engine {
     scene.level = this.level;
     scene.runup = this.runup;
     this.updateSky();
+    this.autoRelief(nowMs, dt);
     this.requestLight(false);
     this.govern(nowMs);
-    this.jobs.tick(nowMs);
+    this.jobRan = this.jobs.tick(nowMs);
     for (const h of this.hooks) h(dt);
+    this.nav.update(dt);
     scene.rig.stepMove(nowMs);
-    this.followGround(dt);
+    this.nav.settle(dt, nowMs);
     scene.rig.apply(nowMs);
 
     this.updateFlood();

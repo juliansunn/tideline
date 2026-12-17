@@ -58,6 +58,52 @@ describe('Governor', () => {
     expect(g.level).toBe(3);
   });
 
+  it("doesn't sink when lower levels buy nothing", () => {
+    // CPU-bound: 40 ms whatever the level. Two steps down, undone, then left alone.
+    const g = new Governor(10, 0), c = { t: 0 };
+    run(g, c, 16.7, 2000);
+    const seen = new Set<number>();
+    const end = c.t + 60000;
+    while (c.t < end) { c.t += 40; g.frame(40, c.t); seen.add(g.level); }
+    expect(Math.max(...seen)).toBeLessThanOrEqual(4);
+    expect(g.level).toBe(0);
+  });
+
+  it('keeps stepping down while each step pays', () => {
+    // GPU-bound: frame time shrinks with each level; fits at level 4.
+    const g = new Governor(10, 0), c = { t: 0 };
+    run(g, c, 16.7, 2000);
+    const end = c.t + 30000;
+    while (c.t < end) { const dt = Math.max(16.7, 30 * 0.88 ** g.level); c.t += dt; g.frame(dt, c.t); }
+    expect(g.level).toBeGreaterThanOrEqual(4);
+    expect(g.level).toBeLessThanOrEqual(6);
+  });
+
+  it('tries past a step that buys nothing when the next one pays', () => {
+    // Level 1 scales something that isn't the cost; level 2 and below do help.
+    const g = new Governor(10, 0), c = { t: 0 };
+    run(g, c, 16.7, 2000);
+    const cost = (l: number) => (l <= 1 ? 19.6 : 16.7);
+    const end = c.t + 20000;
+    while (c.t < end) { const dt = cost(g.level); c.t += dt; g.frame(dt, c.t); }
+    expect(g.level).toBe(2);
+  });
+
+  it('ignores frames that are not steady (uploads, landing tiles)', () => {
+    const g = new Governor(10, 0), c = { t: 0 };
+    run(g, c, 16.7, 2000);
+    for (let k = 0; k < 600; k++) { const busy = k % 3 !== 0; const dt = busy ? 45 : 16.7; c.t += dt; g.frame(dt, c.t, !busy); }
+    expect(g.level).toBe(0);
+  });
+
+  it('judges every frame when nothing is steady for long', () => {
+    const g = new Governor(10, 0), c = { t: 0 };
+    run(g, c, 16.7, 2000);
+    const end = c.t + 40000;
+    while (c.t < end) { const dt = Math.max(16.7, 30 * 0.88 ** g.level); c.t += dt; g.frame(dt, c.t, false); }
+    expect(g.level).toBeGreaterThan(0);
+  });
+
   it('learns a 120 Hz display', () => {
     const g = new Governor(8, 0), c = { t: 0 };
     run(g, c, 8.3, 3000);
