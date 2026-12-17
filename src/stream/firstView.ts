@@ -89,7 +89,9 @@ export class FirstView {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
     this.renderer.setPixelRatio(devicePixelRatio);
     this.scene.background = new THREE.Color(0xc6ddeb);
-    void this.renderer.compileAsync(this.scene, this.view).catch(() => {});
+    // Kick off linking without polling its status. The preview may be
+    // disposed before the driver finishes, especially on a quick remount.
+    this.renderer.compile(this.scene, this.view);
     this.renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
     this.stop = attachOrbit(
       {

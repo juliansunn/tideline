@@ -164,9 +164,9 @@ export class World {
     return [(this.ci - 1) * dLon, (this.cj - 1) * dLat, (this.ci + 2) * dLon, (this.cj + 2) * dLat];
   }
 
-  /** Fetch the coarse 3×3 block (fast: one small request). */
+  /** Fetch the coarse 3×3 block for the first camera and simulation. */
   sketch() {
-    return this.loadCoarse(this.ci, this.cj);
+    return this.loadCoarse(this.ci, this.cj, this.simulationOnly);
   }
 
   /** First paint from what is in (the coarse block), then stream the tiles. */
@@ -202,7 +202,7 @@ export class World {
   }
 
   /** Coarse terrain resolves the promise; the coarse image paints when it lands. */
-  private async loadCoarse(i: number, j: number) {
+  private async loadCoarse(i: number, j: number, initialStream = false) {
     const k = key(i, j);
     this.trim(this.coarse);
     this.trim(this.coarseImg);
@@ -219,14 +219,22 @@ export class World {
         if (any) this.changed({ elev: false, image: true });
       });
     }
-    const elev = await this.workers.run({ kind: 'grid', band: this.opts.band, i, j, coarse: true }).then((r) => r.elev ?? null).catch(() => null);
-    if (elev) this.coarse.set(k, elev);
-    else {
-      // No NOAA coverage here (inland): coarser global heights instead.
+    const coastal = this.workers.run({ kind: 'grid', band: this.opts.band, i, j, coarse: true })
+      .then((r) => r.elev ?? null).catch(() => null);
+    // The stream can't start its terrain tree until the sketch is ready.
+    // Inland, both coastal DEM requests can take 90 s to report no data.
+    // Give NOAA a head start, then use whichever coarse grid arrives first.
+    let elev = initialStream
+      ? await Promise.race([coastal, new Promise<null>(resolve => setTimeout(() => resolve(null), 1500))])
+      : await coastal;
+    if (!elev && !this.disposed) {
       const { dLon, dLat } = this.opts;
-      const g = await terrariumGrid([(i - 1) * dLon, (j - 1) * dLat, (i + 2) * dLon, (j + 2) * dLat], COARSE.w, COARSE.h, 12);
-      if (g) this.coarse.set(k, g);
+      const fallback = terrariumGrid([(i - 1) * dLon, (j - 1) * dLat, (i + 2) * dLon, (j + 2) * dLat], COARSE.w, COARSE.h, 12);
+      // A missing grid can't win the race. Keep the other request alive.
+      const first = await Promise.race([coastal, fallback]);
+      elev = first ?? (await fallback) ?? (await coastal);
     }
+    if (elev && !this.disposed) this.coarse.set(k, elev);
   }
 
   private async image(i: number, j: number, coarse = false): Promise<ImageBitmap | null> {

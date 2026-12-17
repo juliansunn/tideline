@@ -173,3 +173,40 @@ rooms average together along each row. Static comparisons use a low
 sun over intertidal sand and matched dry and 6 mm/h views of a cliff
 and two tree shapes. Fine highlights fade at distance. The fixtures
 exclude streaming, the final HDR pass and traffic.
+
+## Streamed Lake Tahoe
+
+Run against local Next dev. Open the generated `index.html` to compare
+the final rippled water with sky-only reflections or MSAA enabled.
+
+```sh
+BASE=http://127.0.0.1:3197 node scripts/lake-bench.mjs check-out/tahoe-light
+```
+
+Chrome 159 on M5 Metal, fixed High, 640 × 360 CSS at 2×, 22% low cloud,
+experimental volume, frozen waves and wind clock. From 42 m above water
+at 38.966, −120.070, the mirror plane at 1,897.554 m matched the drawn
+terrain at the target within 3 mm. The mountain and tree line appear in
+the reflection and disappear in the sky-only control. MSAA softened the
+ridge edges. A few bright seams remain near shore. At 45% cloud cover
+the camera was in dense fog, obscuring most of the terrain.
+
+Initially the viewer was still waiting for the terrain sketch after
+120 s. The stream now starts its global fallback after 1.5 s if the
+coastal grid is pending. Full simulation tiles still follow the usual
+loading path. The first view and weather grid were both ready at 10.3 s
+on the 22% run. Streaming was still active after another 30 s.
+
+Each block warms 15 frames then records 60 animation frame intervals.
+The drawing buffer stayed at 1,280 × 720. Bloom stayed enabled.
+
+| Requested MSAA | Median ms | p95 ms | Intervals over 50 ms | Streaming events |
+|---|---:|---:|---:|---:|
+| 2× | 33.4 | 116.7 | 17 | 9 |
+| Off | 33.3 | 99.9 | 13 | 9 |
+| Off | 33.3 | 116.6 | 15 | 11 |
+| 2× | 16.7 | 116.7 | 9 | 8 |
+
+The machine was busy and every block included streaming activity.
+These intervals include presentation and scheduling. They cannot
+isolate the GPU cost of MSAA or the mirror depth copy.

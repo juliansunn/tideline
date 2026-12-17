@@ -1,7 +1,7 @@
 # Tideline graphics handoff · 2026-12-17
 
-Start from local `main` containing the cloud merge `1f16fe5` and the
-`visual/lake-and-street` follow-up. The older `perf/audit-3` worktree
+Start from local `main` containing the cloud merge `1f16fe5`, the
+lake and street pass `303e954` and the Tahoe follow-up. The older `perf/audit-3` worktree
 may have independent flight work in progress.
 Check `git status -sb`, `git log -5 --oneline` and `git worktree list`
 before editing. The original `visual/atmosphere` worktree predates the surf
@@ -49,16 +49,23 @@ targets and [benchmark notes](bench/README.md) for results.
   rain darkening across the ground, streamed tiles, rings and trees.
   Local comparison and playback in `check-out/motion.html`.
 
+## Streamed Tahoe on `visual/lake-benchmark`
+
+- [x] Unblocked the initial streamed sketch when the coastal DEM is slow.
+  The preview starts linking shaders without polling a disposed program.
+- [x] Compared the final rippled surface with sky-only reflections and
+  measured MSAA on/off at the same resolution. See the [Tahoe run](bench/clouds.md#streamed-lake-tahoe).
+  The timings varied too much to change the antialiasing defaults.
+
 ## Next steps in priority order
 
 1. [ ] Repeat the matched cases on a physical phone and an idle desktop.
    Targets remain 60 fps desktop, 30 fps phone and full detail within 5 s.
-2. [ ] Profile the mirror depth copy on mobile GPUs and inspect the final
-   rippled surface at a streamed mountain lake. Check cliffs and trees in
+2. [ ] Profile the mirror depth copy on mobile GPUs. Check cliffs and trees in
    motion at tile transitions. Keep the current cloud sample caps for now.
 3. [ ] The [surf benchmark](bench/README.md) attributes 12–14 ms to
-   antialiasing at 2× High. Compare MSAA off/on at matched resolution
-   with the new materials before changing `post.ts`. The temporal
+   antialiasing at 2× High. Isolate GPU cost from frame delivery and
+   streaming before changing `post.ts`. The temporal
    prototype improved most synthetic edges but slightly worsened the
    fastest upscaled pan. Test depth history, camera cuts, world shifts and
    motion masks for water, rain and clouds before enabling it live.
