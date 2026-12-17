@@ -17,7 +17,7 @@ export interface CameraMove {
   step(nowMs: number): boolean;
 }
 
-type Snapshot = { lon: number; lat: number; y: number; distance: number; yaw: number; pitch: number };
+type Snapshot = { lon: number; lat: number; y: number; distance: number; yaw: number; pitch: number; roll: number };
 
 const smoother = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -67,7 +67,7 @@ export class CameraRig {
     const p = this.scene.pose;
     if (!far || !p) return;
     const [lon, lat] = far.lonLat(p.target[0], p.target[2]);
-    this.ease = { from: { lon, lat, y: p.target[1], distance: p.distance, yaw: p.yaw, pitch: p.pitch }, t0: performance.now(), ms };
+    this.ease = { from: { lon, lat, y: p.target[1], distance: p.distance, yaw: p.yaw, pitch: p.pitch, roll: p.roll ?? 0 }, t0: performance.now(), ms };
   }
 
   /** Step the scripted move, if any. Call after input, before ground following. */
@@ -84,6 +84,7 @@ export class CameraRig {
     d.yaw = c.yaw;
     d.distance = c.distance;
     d.pitch = c.pitch;
+    d.roll = c.roll ?? 0;
     const e = this.ease, far = s.farField;
     if (e && far) {
       const t = (nowMs - e.t0) / e.ms;
@@ -99,6 +100,7 @@ export class CameraRig {
         d.distance = Math.exp(Math.log(f.distance) + (Math.log(d.distance) - Math.log(f.distance)) * k);
         d.yaw = f.yaw + wrap(d.yaw - f.yaw) * k;
         d.pitch = f.pitch + (d.pitch - f.pitch) * k;
+        d.roll = f.roll + wrap(d.roll - f.roll) * k;
       }
     }
     s.pose = d;

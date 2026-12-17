@@ -20,6 +20,7 @@ import { Cancelled, hostOf, loads } from './loadQueue';
 import { DETAIL_MAX, GROUND_MAP_GLSL } from './groundMap';
 import { budget, lowMemory } from './budget';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
+import { hitSolids, roofOf, type Hit, type Solids } from './solids';
 
 const Z = 14;
 const MAX_TILES = budget.detailTiles;
@@ -634,6 +635,8 @@ type Tile = {
   exag?: number;
   /** drivable roads (detailBuild.ts roadsOf), for the traffic layer */
   roads?: Float32Array | null;
+  /** what can be flown into (solids.ts) */
+  solids?: Solids | null;
   /** metres per degree when built (the local frame can be re-centred) */
   scale: [number, number];
   /** what drew the ground at a few points when built (see groundSig) */
@@ -923,6 +926,7 @@ export class Detail {
     if (!this.scene.farField) return null;
     if (log) { log.buildMs = out.ms; log.stages = out.stages; }
     tile.roads = out.roads;
+    tile.solids = out.solids;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
     const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;
     const tileSphere = new THREE.Sphere(new THREE.Vector3(tw / 2, 0, th / 2), Math.hypot(tw, th, 2000) / 2);
@@ -1053,6 +1057,35 @@ export class Detail {
       out.push({ key, roads: t.roads, ox, oz, kx: far.scale.x / t.scale[0], kz: far.scale.y / t.scale[1] });
     }
     return out;
+  }
+
+  /** The tiles with something to fly into at a local point (a building can stand out past its tile's edge). */
+  private solid<T>(x: number, z: number, ask: (s: Solids, tx: number, tz: number, ground: (px: number, pz: number) => number | null) => T | null): T[] {
+    const far = this.scene.farField, out: T[] = [];
+    if (!far || !this.enabled) return out;
+    // Only the tiles within 100 m.
+    const [lon0, lat0] = far.lonLat(x - 100, z - 100), [lon1, lat1] = far.lonLat(x + 100, z + 100);
+    for (let ty = tileY(lat0); ty <= tileY(lat1); ty++) for (let tx = tileX(lon0); tx <= tileX(lon1); tx++) {
+      const t = this.tiles.get(`${tx}/${ty}`), s = t?.solids;
+      if (!t || !s || t.fade < 1) continue;
+      const [ox, oz] = far.toLocal(lonOf(tx), latOf(ty)), kx = far.scale.x / t.scale[0], kz = far.scale.y / t.scale[1];
+      const px = (x - ox) / kx, pz = (z - oz) / kz;
+      if (px < -100 || pz < -100 || px > s.w + 100 || pz > s.h + 100) continue;
+      const a = ask(s, px, pz, (gx, gz) => this.scene.groundAt(ox + gx * kx, oz + gz * kz));
+      if (a != null) out.push(a);
+    }
+    return out;
+  }
+
+  /** What stands at a local point (y as drawn): a building, a big bridge, a tree or nothing. */
+  hitAt(x: number, y: number, z: number, trees = true): Hit | null {
+    return this.solid(x, z, (s, px, pz, ground) => hitSolids(s, px, y, pz, ground, this.scene.exag, trees))[0] ?? null;
+  }
+
+  /** The flat roof under a local point, no higher than y; null: none. */
+  roofAt(x: number, z: number, y: number): number | null {
+    const tops = this.solid(x, z, (s, px, pz, ground) => roofOf(s, px, pz, y, ground, this.scene.exag));
+    return tops.length ? Math.max(...tops) : null;
   }
 
   private drop(k: string) {

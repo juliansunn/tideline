@@ -18,6 +18,8 @@ export const BRIDGES = data as BigBridge[];
 export type TileFrame = { lon0: number; lat0: number; sx: number; sy: number; w: number; h: number };
 /** Writes one vertex: position (y = 0), absolute height, colour, size on screen. */
 export type Put = (x: number, z: number, h: number, c: readonly number[], size: number) => void;
+/** Told of each tower leg, cross beam and length of deck, for flying into: its outline and height range. */
+export type PutSolid = (ring: { x: number; z: number }[], h0: number, h1: number) => void;
 
 /** A bridge laid out along its own axis, in the tile's metres. */
 export type Laid = {
@@ -81,11 +83,11 @@ const lin = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 
 const rgb = (h: string) => [1, 3, 5].map((i) => lin(parseInt(h.slice(i, i + 2), 16) / 255));
 const STEEL = rgb('#868b8f'), CONCRETE = rgb('#c4bfb4'), STAY = rgb('#e4e4e0');
 
-export function addBigBridges(laid: Laid[], f: TileFrame, put: Put) {
-  for (const l of laid) addOne(l, f, put);
+export function addBigBridges(laid: Laid[], f: TileFrame, put: Put, solid?: PutSolid) {
+  for (const l of laid) addOne(l, f, put, solid);
 }
 
-function addOne(l: Laid, f: TileFrame, put: Put) {
+function addOne(l: Laid, f: TileFrame, put: Put, solid?: PutSolid) {
   const { b } = l;
   const mine = (x: number, z: number) => x >= 0 && z >= 0 && x < f.w && z < f.h;
   const susp = b.type === 'suspension';
@@ -101,6 +103,7 @@ function addOne(l: Laid, f: TileFrame, put: Put) {
   const box = (s: number, t: number, ds: number, dt: number, h0: number, h1: number, c: readonly number[], taper = 1) => {
     const ring = (h: number, k: number) => [[1, 1], [1, -1], [-1, -1], [-1, 1]].map(([i, j]) => ({ ...at(l, s + i * ds * k, t + j * dt * k), h }));
     const lo = ring(h0, 1), hi = ring(h1, taper);
+    solid?.(ring(h0, (1 + taper) / 2), h0, h1);
     for (let m = 0; m < 4; m++) {
       const n = (m + 1) % 4, shade = m % 2 ? 0.86 : 1;
       quad([lo[m], lo[n], hi[n], hi[m]], c.map((v) => v * shade));
@@ -137,6 +140,7 @@ function addOne(l: Laid, f: TileFrame, put: Put) {
       quad([{ ...A, h: h0 - d }, { ...B, h: h1 - d }, { ...B, h: h1 - 0.6 }, { ...A, h: h0 - 0.6 }], steel);
     }
     const P = [at(l, s, -half), at(l, s1, -half), at(l, s1, half), at(l, s, half)];
+    solid?.(P, (h0 + h1) / 2 - d, (h0 + h1) / 2);
     quad([{ ...P[0], h: h0 - d }, { ...P[1], h: h1 - d }, { ...P[2], h: h1 - d }, { ...P[3], h: h0 - d }], steel.map((v) => v * 0.75));
   }
 

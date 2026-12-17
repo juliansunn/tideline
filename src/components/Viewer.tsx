@@ -14,7 +14,7 @@ import { Clouds } from '@/sim/clouds';
 import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
-import { Aircraft } from '@/sim/aircraft';
+import { Aircraft, type FlightState } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
 import { Cars } from '@/sim/cars';
@@ -251,10 +251,12 @@ function attachWorld(engine: Engine, world: World, on: {
   const roads = new Cars(scene, detail, () => ({ t: engine.t, tz: engine.timeZone }));
   const layers: Session['layers'] = { labels, clouds, detail, traffic, roads };
   const plane = new Aircraft(scene);
+  plane.solids = detail;
   // The last ride and way of flying.
   try {
     const c = localStorage.getItem('tl-craft');
     if (c && CRAFTS.some((k) => k.id === c)) plane.setCraft(c as CraftId);
+    if (localStorage.getItem('tl-fly-view') === 'cockpit') plane.view = 'cockpit';
   } catch {}
   const offs: Array<() => void> = [];
   // The water map for the window's land grid (keeps sunken land behind levees dry; see flood.ts).
@@ -276,7 +278,7 @@ function attachWorld(engine: Engine, world: World, on: {
     roads.update();
   };
   const stopFlight = () => rig.cancelMove();
-  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __roads: roads });
+  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __roads: roads, __plane: plane, __detail: detail });
 
   // What's still loading, for the HUD ('' once everything is in): the
   // quadtree's wanted tiles, or the window's nine.
@@ -419,9 +421,50 @@ function instruments(plane: Aircraft) {
   return {
     craft: f.craft, onGround: f.onGround, crashed: f.crashed, throttle: Math.round(f.throttle * 100),
     knots: Math.round(f.knots), alt: Math.round(f.altFt), agl: Math.round(f.aglFt),
-    climb: Math.round(f.climbFpm / 50) * 50,
+    climb: Math.round(f.climbFpm / 50) * 50, view: f.view, holding: f.holding, struck: f.struck,
   };
 }
+
+/** The first flight, one thing to try at a time. Each ticks itself off once done. */
+const LESSONS = [
+  { keys: ['D'], say: 'to turn right', touch: 'Push the stick right to turn', hold: 0.8, did: (f: FlightState) => Math.abs(f.stick.roll) > 0.6 },
+  { keys: ['S'], say: 'to climb', touch: 'Pull the stick down to climb', hold: 0.8, did: (f: FlightState) => f.stick.pitch > 0.6 && Math.abs(f.stick.roll) < 0.4 },
+  { keys: ['W'], say: 'to go down', touch: 'Push the stick up to go down', hold: 0.5, did: (f: FlightState) => f.stick.pitch < -0.5 },
+  { keys: ['D', 'S'], say: 'together for a tight turn', touch: 'Pull down and right for a tight turn', hold: 0.8, did: (f: FlightState) => f.stick.pitch > 0.5 && Math.abs(f.stick.roll) > 0.5 },
+];
+
+const FlightCoach = memo(function FlightCoach({ plane }: { plane: Aircraft }) {
+  // Which lesson; past the last: the send-off. null: seen before, or not known yet.
+  const [step, setStep] = useState<number | null>(null);
+  useEffect(() => {
+    try { if (localStorage.getItem('tl-fly-coach') === '1') return; } catch {}
+    setStep(0);
+  }, []);
+  const done = () => { setStep(null); try { localStorage.setItem('tl-fly-coach', '1'); } catch {} };
+  useEffect(() => {
+    if (step === null) return;
+    if (step >= LESSONS.length) {
+      const id = window.setTimeout(done, 5000);
+      return () => window.clearTimeout(id);
+    }
+    let held = 0;
+    const id = window.setInterval(() => {
+      held = LESSONS[step].did(plane.state()) ? held + 0.1 : 0;
+      if (held >= LESSONS[step].hold) setStep(step + 1);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [step, plane]);
+  if (step === null) return null;
+  const l = LESSONS[step];
+  return (
+    <div className="flight-coach" role="status">
+      <p>{l ? <><span className="by-key">Hold {l.keys.map((k, i) => <Fragment key={k}>{i > 0 && ' + '}<kbd>{k}</kbd></Fragment>)} {l.say}</span><span className="by-touch">{l.touch}</span></> : 'You’ve got it. Have fun!'}</p>
+      <small>{l ? 'Let go any time: it flies itself level.' : <span className="by-key"><kbd>R</kbd> faster · <kbd>F</kbd> slower · <kbd>T</kbd> hold course · <kbd>C</kbd> change view</span>}</small>
+      <div className="dots" aria-hidden="true">{LESSONS.map((_, i) => <i key={i} className={i < step ? 'on' : ''} />)}</div>
+      {l && <button type="button" onClick={done}>Skip</button>}
+    </div>
+  );
+});
 
 const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
   const [f, setFlight] = useState(() => instruments(plane));
@@ -430,7 +473,7 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
       const next = instruments(plane);
       setFlight(prev => prev.craft === next.craft && prev.onGround === next.onGround && prev.crashed === next.crashed &&
         prev.throttle === next.throttle && prev.knots === next.knots && prev.alt === next.alt &&
-        prev.agl === next.agl && prev.climb === next.climb ? prev : next);
+        prev.agl === next.agl && prev.climb === next.climb && prev.view === next.view && prev.holding === next.holding && prev.struck === next.struck ? prev : next);
     }, 120);
     return () => window.clearInterval(id);
   }, [plane]);
@@ -460,10 +503,19 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
     setPicking(false);
     try { localStorage.setItem('tl-craft', id); } catch {}
   };
+  const changeView = () => { plane.view = plane.view === 'chase' ? 'cockpit' : 'chase'; setFlight(instruments(plane)); };
+  // The view is kept for next time, however it was changed (button or C).
+  useEffect(() => { try { localStorage.setItem('tl-fly-view', f.view); } catch {} }, [f.view]);
   const spec = craftSpec(f.craft);
-  const status = f.crashed ? 'CRASHED' : f.onGround ? 'LANDED' : null;
+  // The Skylark's dash has the instruments and the keys on it.
+  const dash = f.view === 'cockpit' && f.craft === 'skylark';
+  useEffect(() => {
+    document.body.classList.toggle('in-cockpit', dash && !f.crashed);
+    return () => document.body.classList.remove('in-cockpit');
+  }, [dash, f.crashed]);
+  const status = f.crashed ? (f.struck ? `CRASHED INTO A ${f.struck.toUpperCase()}` : 'CRASHED') : f.onGround ? 'LANDED' : null;
   return (
-    <div className="flight-hud" role="region" aria-label="Flight">
+    <div className={`flight-hud${dash ? ' dash' : ''}`} role="region" aria-label="Flight">
       {picking && (
         <div className="craft-picker" role="dialog" aria-label="Pick a ride">
           <div className="craft-grid">
@@ -477,11 +529,14 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
           </div>
         </div>
       )}
+      {!picking && !f.crashed && <FlightCoach plane={plane} />}
       <div className="flight-inst">
         <button type="button" className="ride" aria-expanded={picking} title="Pick a ride" onClick={() => setPicking((p) => !p)}>
           <img src={`/models/player/thumbs/${spec.id}.png`} alt="" width={48} height={36} />
           <small>{spec.name}</small>
         </button>
+        <button type="button" className="ride view" title="Change view (C)" onClick={changeView}>{f.view === 'chase' ? (f.craft === 'skylark' ? 'Cockpit' : 'Rider’s view') : 'Outside'}<small><kbd>C</kbd></small></button>
+        <button type="button" className="ride view" aria-pressed={f.holding} disabled={f.onGround || f.crashed} title="Keep this turn and climb with the stick let go, until you steer again (T)" onClick={() => { plane.toggleHold(); setFlight(instruments(plane)); }}>{f.holding ? 'Holding' : 'Hold course'}<small><kbd>T</kbd></small></button>
         <div><span>{f.knots}</span><small>kt</small></div>
         <div><span>{f.alt.toLocaleString()}</span><small>ft alt</small></div>
         <div><span>{f.agl.toLocaleString()}</span><small>ft above ground</small></div>
@@ -495,7 +550,7 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
         try { localStorage.setItem('tl-fly-keys', open ? '1' : '0'); } catch {}
       }}>
         <summary>Keys</summary>
-        <><kbd>S</kbd>/<kbd>W</kbd> nose up/down · <kbd>A</kbd>/<kbd>D</kbd> turn (let go: straight and level) · <kbd>R</kbd>/<kbd>F</kbd> faster/slower ·{!spec.stall && <> <kbd>H</kbd> stop and hover ·</>} <kbd>Space</kbd> boost · drag to look around · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> stop flying</>
+        <><kbd>S</kbd>/<kbd>W</kbd> nose up/down · <kbd>A</kbd>/<kbd>D</kbd> turn (let go: straight and level) · turn + <kbd>S</kbd> turn tighter · <kbd>R</kbd>/<kbd>F</kbd> faster/slower ·{!spec.stall && <> <kbd>H</kbd> stop and hover ·</>} <kbd>T</kbd> hold course (keeps the turn or climb till you steer) · <kbd>Space</kbd> boost · drag to look around · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> stop flying</>
       </details>
       <div className="flight-touch">
         <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>

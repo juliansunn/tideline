@@ -432,7 +432,8 @@ export class MapNav {
   settle(dt: number, nowMs: number) {
     const s = this.scene, c: OrbitCamera = s.camera;
     // Relief drawn taller or flatter: the view keeps its height over it.
-    if (this.exag && s.exag !== this.exag) c.target[1] *= s.exag / this.exag;
+    // (Flying, the aircraft has already seen to it: twice would shake the craft against the world.)
+    if (this.exag && s.exag !== this.exag && !s.flying) c.target[1] *= s.exag / this.exag;
     this.exag = s.exag;
     if (s.flying) { this.placing = true; return; } // landing puts the view somewhere new
     if (s.followY !== null) { c.target[1] = s.followY; this.placing = false; this.clear(dt); return; }

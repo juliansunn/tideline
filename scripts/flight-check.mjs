@@ -16,7 +16,10 @@ const hud = () => p.evaluate(() => [document.querySelector('.flight-inst')?.inne
 const shot = async (n) => { await p.screenshot({ path: `${OUT}/${n}.jpg`, type: 'jpeg', quality: 70 }); console.log(n.padEnd(12), await hud()); };
 await p.getByRole('button', { name: /Fly/ }).click();
 await p.waitForTimeout(3000); await shot('1-level');
-await p.keyboard.down('KeyD'); await p.waitForTimeout(1500); await shot('2-turning'); await p.keyboard.up('KeyD');
+await p.keyboard.down('KeyD'); await p.waitForTimeout(1500); await shot('2-turning');
+await p.keyboard.down('KeyS'); await p.waitForTimeout(1500); await shot('2b-tighter');
+await p.keyboard.press('KeyC'); await p.waitForTimeout(300); await shot('2c-rider'); await p.keyboard.press('KeyC');
+await p.keyboard.up('KeyS'); await p.keyboard.up('KeyD');
 await p.waitForTimeout(2000); await shot('3-let-go');
 await p.keyboard.down('KeyS'); await p.waitForTimeout(2000); await shot('4-climbing'); await p.keyboard.up('KeyS');
 await p.waitForTimeout(2000); await shot('5-level');

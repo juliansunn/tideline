@@ -11,6 +11,7 @@ import { DataUtils, ShapeUtils, Vector2 } from 'three';
 import { CANOPY_PX, canopySpots } from './canopy';
 import { offsetLine, roadStyle } from './roads';
 import { minRect, type Rect } from './geom';
+import { ABS, BRIDGE, FLAT, PIER, TALLER, packSolids, type Solids, type SolidsInput } from './solids';
 import { maskVector, OpenMask, photoTrees, treeLike } from './treeSpots';
 import { insetRing } from './sports';
 import { RoofAtlas, type Atlas } from './roofAtlas';
@@ -257,7 +258,7 @@ export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32A
  *  lampArm: per lamp, the unit direction (x, z) from the road out to its pole. */
 /** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
 /** roads: drivable roads for the traffic layer (roadsOf), packed. */
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
+export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** what can be flown into */ solids: Solids | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
@@ -267,6 +268,7 @@ export const transferables = (o: BuildOutput) => [
   ...(o.lampArm ? [o.lampArm] : []),
   ...(o.roads ? [o.roads] : []),
   ...(o.roofAtlas ? [o.roofAtlas.data] : []),
+  ...(o.solids ? (Object.values(o.solids).filter((v) => ArrayBuffer.isView(v)) as ArrayBufferView[]) : []),
 ].map((a) => a.buffer);
 
 function hsl(h: number, s: number, l: number): [number, number, number] {
@@ -281,6 +283,8 @@ type Sink = {
   ground: (px: number, py: number, ext: number) => number | null;
   exag: number;
   pos: number[]; col: number[]; fac: number[]; gnd: number[]; anc: number[]; siz: number[];
+  /** what can be flown into: an outline, the height it stands on (m above the sea), and its range over that */
+  solid?: (ring: { x: number; z: number }[], ground: number, bottom: number, top: number) => void;
 };
 
 /** Deck markings (roads.ts colours, sRGB as the deck's top): width (m), height over the deck (m). */
@@ -355,6 +359,12 @@ function addBridges(vt: VectorTile | null, k: Sink, laid: Laid[] = []) {
         if (qx < 0 || qy < 0 || qx >= ext || qy >= ext) continue; // the neighbouring tile draws it
         const d0 = deck[j], d1 = deck[j + 1];
         const A = Lf[j], B = Lf[j + 1], C = Rt[j + 1], E = Rt[j];
+        // Solid in lengths of 20 m or less, each at its own height (a long span climbs).
+        const nk = Math.max(1, Math.ceil(Math.hypot(B.x - A.x, B.y - A.y) / 20));
+        for (let q = 0; q < nk; q++) {
+          const f0 = q / nk, f1 = (q + 1) / nk, L = (P: Pt, Q: Pt, f: number) => ({ x: P.x + (Q.x - P.x) * f, z: P.y + (Q.y - P.y) * f });
+          k.solid?.([L(A, B, f0), L(A, B, f1), L(E, C, f1), L(E, C, f0)], d0 + (d1 - d0) * (f0 + f1) / 2, -1.4, 0.9);
+        }
         // deck
         add(A.x, 0, A.y, d0, top, mid.x, mid.y, size); add(B.x, 0, B.y, d1, top, mid.x, mid.y, size); add(C.x, 0, C.y, d1, top, mid.x, mid.y, size);
         add(A.x, 0, A.y, d0, top, mid.x, mid.y, size); add(C.x, 0, C.y, d1, top, mid.x, mid.y, size); add(E.x, 0, E.y, d0, top, mid.x, mid.y, size);
@@ -387,6 +397,7 @@ function addBridges(vt: VectorTile | null, k: Sink, laid: Laid[] = []) {
         ux /= l; uz /= l;
         const cx = mx(px, ext), cz = mz(py, ext), a = 0.8, b = half * 0.6, y0 = -(d - under) * exag - 1;
         const cs = [[a, b], [a, -b], [-a, -b], [-a, b]].map(([s1, t1]) => ({ x: cx + ux * s1 - uz * t1, z: cz + uz * s1 + ux * t1 }));
+        k.solid?.(cs, d, y0, -1.4);
         for (let m = 0; m < 4; m++) {
           const S = cs[m], T = cs[(m + 1) % 4];
           add(S.x, y0, S.z, d, CONCRETE, mid.x, mid.y, size); add(T.x, y0, T.z, d, CONCRETE, mid.x, mid.y, size); add(T.x, -1.4, T.z, d, CONCRETE, mid.x, mid.y, size);
@@ -447,6 +458,8 @@ function addPiers(piers: Pier[], k: Sink) {
     let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity;
     for (const p of M) { bx0 = Math.min(bx0, p.x); bx1 = Math.max(bx1, p.x); bz0 = Math.min(bz0, p.y); bz1 = Math.max(bz1, p.y); }
     const ax = (bx0 + bx1) / 2, az = (bz0 + bz1) / 2, size = Math.max(20, Math.hypot(bx1 - bx0, bz1 - bz0) * 0.5);
+    // The deck can be flown into, or landed on. (The rail and pilings are too slight to count.)
+    k.solid?.(M.map((p) => ({ x: p.x, z: p.y })), deck, -1.0, 0.05);
     const owned = (q: Pt) => q.x >= 0 && q.y >= 0 && q.x < ext && q.y < ext;
     // Deck top (triangles this tile owns: by centroid).
     const tris = ShapeUtils.triangulateShape(M.map((p) => new Vector2(p.x, p.y)), []);
@@ -658,7 +671,8 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
 
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
-  const out: BuildOutput = { buildings: null, trees: [], lamps: null, lampArm: null, roofAtlas: null, roads: null };
+  const out: BuildOutput = { buildings: null, trees: [], lamps: null, lampArm: null, roofAtlas: null, roads: null, solids: null };
+  const solids: SolidsInput['solids'] = [], treeSolids: number[] = [];
   // Where the time goes (ms per stage: town-load bench).
   const stages: Record<string, number> = {};
   let lapAt = performance.now();
@@ -771,6 +785,9 @@ export function buildTile(inp: BuildInput): BuildOutput {
           }
         }
         const y0 = minH ? minH : onDeck ? (base === 0 ? -10 : -0.5) : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
+        // A pitched roof counts up to partway from the eaves to the ridge.
+        const ridge = pitched ? pitched.roof.reduce((m, v, k) => (k % 3 === 1 ? Math.max(m, v) : m), y1) : y1;
+        solids.push({ ring: M, bottom: minH ? y0 : -50, top: y1 + (ridge - y1) * 0.6, ground: base, ax: ax0, az: az0, flags: (onDeck ? ABS : 0) | (pitched ? 0 : FLAT) });
         const vStart = pos.length / 3;
         let along = 0;
         for (let k = 0; k < ring.length - 1; k++) {
@@ -814,12 +831,14 @@ export function buildTile(inp: BuildInput): BuildOutput {
     : null));
   lap('overture');
   onDeck = false;
-  addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz }, laid);
+  addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz,
+    solid: (ring, g, bottom, top) => solids.push({ ring, bottom, top, ground: g, ax: ring[0].x, az: ring[0].z, flags: ABS | BRIDGE }) }, laid);
   addBigBridges(laid, { lon0, lat0, sx, sy, w: mx(1, 1), h: mz(1, 1) }, (px, pz, h, c, size) => {
     pos.push(px, 0, pz); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(h); anc.push(px, pz); siz.push(-size);
-  });
+  }, (ring, h0, h1) => solids.push({ ring, bottom: h0, top: h1, ground: 0, ax: ring[0].x, az: ring[0].z, flags: ABS | BRIDGE | TALLER }));
   const pv0 = pos.length / 3;
-  addPiers(piers, { ext: pierExt, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz });
+  addPiers(piers, { ext: pierExt, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz,
+    solid: (ring, g, bottom, top) => solids.push({ ring, bottom, top, ground: g, ax: ring[0].x, az: ring[0].z, flags: ABS | PIER | FLAT }) });
   // The decks take the photo too (planks, cars, the wear), like roofs.
   if (aImg && atlas && pos.length / 3 > pv0) {
     let u0 = 1, v0 = 1, u1 = 0, v1 = 0;
@@ -964,9 +983,12 @@ export function buildTile(inp: BuildInput): BuildOutput {
           aTint.set([c[0] * TREE_GAIN, c[1] * TREE_GAIN, c[2] * TREE_GAIN].map((v) => Math.min(0.6, v)), j * 3);
         }
       });
+      for (let j = 0; j < idx.length; j++) treeSolids.push(aInst[j * 4], aInst[j * 4 + 2], aInst[j * 4 + 1], aInst[j * 4 + 3], aShape[j * 3 + 2], s === 0 ? 1 : 0);
       out.trees.push({ aInst, aShape, aTint, aRank });
     }
   }
   lap('treeOut');
+  out.solids = packSolids({ w: mx(1, 1), h: mz(1, 1), solids, trees: treeSolids });
+  lap('solids');
   return out;
 }

@@ -17,6 +17,8 @@ export type CraftSpec = {
   stall: number;
   /** steepest bank (rad) and, hovering craft, fastest climb (m/s) */
   bank: number;
+  /** how fast it rolls (rad/s) */
+  roll: number;
   /** the climb angle that's hard work (rad): wings flap and propellers race up to it */
   gamma: number;
   climb: number;
@@ -31,16 +33,16 @@ export type CraftSpec = {
 };
 
 export const CRAFTS: CraftSpec[] = [
-  { id: 'skylark', name: 'Skylark', blurb: 'Little high-wing plane. Easy and steady.', cruise: 55, max: 80, stall: 24, bank: 0.95, gamma: 0.2, climb: 8, water: false, anim: 'prop', cam: 34 },
-  { id: 'pelican', name: 'Pelican', blurb: 'Floatplane. Lands on lakes and the bay.', cruise: 50, max: 72, stall: 22, bank: 0.85, gamma: 0.18, climb: 7, water: true, anim: 'prop', cam: 36 },
-  { id: 'biplane', name: 'Biplane', blurb: 'Two wings, open cockpit, very nimble.', cruise: 45, max: 68, stall: 19, bank: 1.1, gamma: 0.27, climb: 9, water: false, anim: 'prop', cam: 30 },
-  { id: 'swift', name: 'Swift', blurb: 'Small jet. Fast: covers the coast in minutes.', cruise: 150, max: 290, stall: 55, bank: 1.05, gamma: 0.3, climb: 40, water: false, anim: 'jet', cam: 42 },
-  { id: 'saucer', name: 'Saucer', blurb: 'Flying saucer. Hovers, spins and zips.', cruise: 60, max: 220, stall: 0, bank: 0.3, gamma: 0.6, climb: 30, water: true, arcade: true, anim: 'saucer', cam: 40 },
-  { id: 'chopper', name: 'Chopper', blurb: 'Helicopter. Stops and hovers anywhere (H), flies low and slow.', cruise: 40, max: 70, stall: 0, bank: 0.45, gamma: 0.3, climb: 8, water: true, arcade: true, anim: 'heli', cam: 30 },
-  { id: 'airtaxi', name: 'Air Taxi', blurb: 'Electric air taxi. Hovers on its rotors, then cruises fast on its wing.', cruise: 60, max: 95, stall: 0, bank: 0.55, gamma: 0.25, climb: 8, water: true, arcade: true, anim: 'evtol', cam: 34 },
-  { id: 'roc', name: 'Eagle', blurb: 'A giant eagle. Soars and glides.', cruise: 28, max: 55, stall: 9, bank: 1, gamma: 0.32, climb: 7, water: true, anim: 'wings', cam: 30 },
-  { id: 'unicorn', name: 'Unicorn', blurb: 'A winged unicorn with a rainbow mane.', cruise: 32, max: 60, stall: 9, bank: 0.95, gamma: 0.32, climb: 8, water: true, anim: 'wings', cam: 26 },
-  { id: 'dragon', name: 'Dragon', blurb: 'A friendly dragon. Big wings, strong flaps.', cruise: 38, max: 75, stall: 11, bank: 0.95, gamma: 0.3, climb: 10, water: true, anim: 'wings', cam: 38 },
+  { id: 'skylark', name: 'Skylark', blurb: 'Little high-wing plane. Easy and steady.', cruise: 55, max: 80, stall: 24, bank: 0.95, roll: 1.5, gamma: 0.2, climb: 8, water: false, anim: 'prop', cam: 34 },
+  { id: 'pelican', name: 'Pelican', blurb: 'Floatplane. Lands on lakes and the bay.', cruise: 50, max: 72, stall: 22, bank: 0.85, roll: 1.2, gamma: 0.18, climb: 7, water: true, anim: 'prop', cam: 36 },
+  { id: 'biplane', name: 'Biplane', blurb: 'Two wings, open cockpit, very nimble.', cruise: 45, max: 68, stall: 19, bank: 1.1, roll: 2.4, gamma: 0.27, climb: 9, water: false, anim: 'prop', cam: 30 },
+  { id: 'swift', name: 'Swift', blurb: 'Small jet. Fast: covers the coast in minutes.', cruise: 150, max: 290, stall: 55, bank: 1.05, roll: 2.8, gamma: 0.3, climb: 40, water: false, anim: 'jet', cam: 42 },
+  { id: 'saucer', name: 'Saucer', blurb: 'Flying saucer. Hovers, spins and zips.', cruise: 60, max: 220, stall: 0, bank: 0.3, roll: 2.5, gamma: 0.6, climb: 30, water: true, arcade: true, anim: 'saucer', cam: 40 },
+  { id: 'chopper', name: 'Chopper', blurb: 'Helicopter. Stops and hovers anywhere (H), flies low and slow.', cruise: 40, max: 70, stall: 0, bank: 0.45, roll: 1.4, gamma: 0.3, climb: 8, water: true, arcade: true, anim: 'heli', cam: 30 },
+  { id: 'airtaxi', name: 'Air Taxi', blurb: 'Electric air taxi. Hovers on its rotors, then cruises fast on its wing.', cruise: 60, max: 95, stall: 0, bank: 0.55, roll: 1.3, gamma: 0.25, climb: 8, water: true, arcade: true, anim: 'evtol', cam: 34 },
+  { id: 'roc', name: 'Eagle', blurb: 'A giant eagle. Soars and glides.', cruise: 28, max: 55, stall: 9, bank: 1, roll: 1.8, gamma: 0.32, climb: 7, water: true, anim: 'wings', cam: 30 },
+  { id: 'unicorn', name: 'Unicorn', blurb: 'A winged unicorn with a rainbow mane.', cruise: 32, max: 60, stall: 9, bank: 0.95, roll: 1.6, gamma: 0.32, climb: 8, water: true, anim: 'wings', cam: 26 },
+  { id: 'dragon', name: 'Dragon', blurb: 'A friendly dragon. Big wings, strong flaps.', cruise: 38, max: 75, stall: 11, bank: 0.95, roll: 1.4, gamma: 0.3, climb: 10, water: true, anim: 'wings', cam: 38 },
 ];
 
 export const craftSpec = (id: string): CraftSpec => CRAFTS.find((c) => c.id === id) ?? CRAFTS[0];

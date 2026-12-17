@@ -33,7 +33,8 @@ const SUN_HOLD = Math.cos((0.05 * Math.PI) / 180);
 
 export type Quality = { dpr: number; waterGrid: number; terrainStep: number };
 
-export type OrbitCamera = { target: [number, number, number]; yaw: number; pitch: number; distance: number };
+/** roll: the view tipped about where it looks (rad, + anticlockwise); left out, level. */
+export type OrbitCamera = { target: [number, number, number]; yaw: number; pitch: number; distance: number; roll?: number };
 export type Pick = { x: number; z: number; u: number; v: number; cell: number };
 
 /** A grid of UVs in [0,1]², indexed as triangles. Uses a custom `aUV` attribute, no positions. */
@@ -1376,6 +1377,7 @@ export class Scene {
     const eye = this.eye();
     v.position.set(...eye);
     v.lookAt(...this.drawn.target);
+    if (this.drawn.roll) v.rotateZ(this.drawn.roll);
     v.updateMatrixWorld();
     return eye;
   }
