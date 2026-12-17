@@ -4,13 +4,14 @@
 
 import * as THREE from 'three';
 import {
-  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, SOFT_ELEV_FS, SOFT_ELEV_VS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
+  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, SOFT_ELEV_FS, SOFT_ELEV_VS, TERRAIN_CLIP_DRY_FS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
   TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { DETAIL_MAX, GroundMap } from './groundMap';
 import { Post } from './post';
 import { changedRect, seabedRect, type Rect } from './textureEdits';
+import { LakeCells } from './lakeCells';
 import { Reflection } from './reflection';
 import { SunShadow, depthMaterial } from './shadows';
 import { MAP_INLAND, MAP_OCEAN } from './flood';
@@ -211,6 +212,9 @@ export class Scene {
   /** The water level the reflection was last drawn for (null: none on screen). */
   private reflLast: number | null = null;
   private landArr: Uint8Array | null = null;
+  private lakes: LakeCells | null = null;
+  /** Per LOD level: the ground's material with lakes, and without. */
+  private clipMats: { lake: THREE.RawShaderMaterial; dry: THREE.RawShaderMaterial }[] = [];
   private reflEye = new THREE.Vector3();
   private reflIvp = new THREE.Matrix4();
   private imageTex: THREE.Texture;
@@ -593,6 +597,7 @@ export class Scene {
       uShadowOff: { value: 1 },
       uLand: { value: this.landTex },
       uHasLand: { value: 0 },
+      uSeaHide: { value: 0 },
       uNight: { value: 0 },
       /** share of windows lit at night (sky.ts litShare) */
       uLit: { value: 0.2 },
@@ -799,7 +804,7 @@ export class Scene {
     this.updateTree(eye);
     if (!this.warmedTiles && q.drawnCount) {
       this.warmedTiles=true;
-      this.warm(q.group.children[0]);
+      for (const m of q.warmMeshes()) this.warm(m);
       this.warm(q.heightGroup.children[0]);
     }
   }
@@ -916,9 +921,13 @@ export class Scene {
     this.heightWindow = new THREE.Group();
     for (let l = 0; l < levels; l++) {
       const u = { ...this.uniforms, uLod: { value: l } };
-      const mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: TERRAIN_CLIP_VS, fragmentShader: TERRAIN_CLIP_FS, uniforms: u });
+      const ground = (fs: string) => new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: TERRAIN_CLIP_VS, fragmentShader: fs, uniforms: u });
+      const mats = { lake: ground(TERRAIN_CLIP_FS), dry: ground(TERRAIN_CLIP_DRY_FS) };
+      this.clipMats.push(mats);
+      // Both link now: whichever isn't drawn first would stall a frame later.
+      if (l === 0) for (const m of [mats.lake, mats.dry]) this.warm(new THREE.Mesh(blocks[0].g, m));
       this.clipBlocks.push(blocks.map((b) => {
-        const mesh = new THREE.Mesh(b.g, mat);
+        const mesh = new THREE.Mesh(b.g, mats.dry);
         mesh.frustumCulled = false;
         this.scene.add(mesh);
         return { mesh, i0: b.i0, i1: b.i1, j0: b.j0, j1: b.j1 };
@@ -931,7 +940,7 @@ export class Scene {
       hMesh.frustumCulled = false;
       hMesh.renderOrder = 100;
       this.heightWindow.add(hMesh);
-      this.disposables.push(mat, hMat);
+      this.disposables.push(mats.lake, mats.dry, hMat);
     }
     this.disposables.push(geom);
     // The full-resolution grid isn't drawn any more: free it.
@@ -970,6 +979,7 @@ export class Scene {
         const outside = tx1 < 0 || ty1 < 0 || tx0 > W || ty0 > H;
         const covered = keep > 0 && tx0 > c.eye[0] - keep && tx1 < c.eye[0] + keep && ty0 > c.eye[1] - keep && ty1 < c.eye[1] + keep;
         b.mesh.visible = !outside && !covered && this.inView(Math.max(0, tx0) * ex, y0, Math.max(0, ty0) * ez, Math.min(W, tx1) * ex, y1, Math.min(H, ty1) * ez);
+        if (b.mesh.visible) b.mesh.material = this.lakes?.any(tx0, ty0, tx1, ty1) ? this.clipMats[l].lake : this.clipMats[l].dry;
       }
     });
   }
@@ -1003,7 +1013,10 @@ export class Scene {
   /** The elevation array was edited in place (explore mode streaming). */
   elevChanged() {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    if (this.uniforms.uHasLand.value) this.sendChanged(this.landTex, gl.RED, gl.UNSIGNED_BYTE);
+    if (this.uniforms.uHasLand.value) {
+      const r = this.sendChanged(this.landTex, gl.RED, gl.UNSIGNED_BYTE);
+      if (r) this.lakes?.refresh(r.x0, r.y0, r.x1, r.y1);
+    }
     const edit = this.sendChanged(this.elevTex, gl.RED, gl.FLOAT);
     if (!edit) return null;
     const d = this.softDirty;
@@ -1300,6 +1313,7 @@ export class Scene {
       this.uniforms.uLand.value = this.landTex;
     }
     this.landArr = ok ? land : null;
+    this.lakes = ok ? new LakeCells(land, w, h) : null;
     this.uniforms.uHasLand.value = ok ? 1 : 0;
   }
 
@@ -1493,6 +1507,9 @@ export class Scene {
     const crest = this.swells.reduce((a, s) => a + (s ? 0.8 * s.h : 0), 0) * this.waveFade * this.waveExag * this.exag;
     const pitch = -Math.asin(THREE.MathUtils.clamp(this.view.getWorldDirection(this.tmpV).y, -1, 1));
     const bottom = gridBottom(pitch, tanHalf, eye[1] - this.level * this.exag, crest), span = 1.12 + bottom;
+    // Water is opaque past 4 m of depth; the rest is for the deepest trough.
+    const trough = this.swells.reduce((a, s) => a + (s ? 1.1 * s.h : 0), 0) * this.waveFade * this.waveExag;
+    u.uSeaHide.value = this.meshes.water.visible ? 5 + trough : 0;
     u.uGridBottom.value = bottom;
     u.uGridAngle.value = (tanHalf * span) / this.gridRows;
     u.uGridAspect.value = ((this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight)) * 2.24) / span;

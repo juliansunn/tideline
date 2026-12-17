@@ -811,6 +811,7 @@ export const TERRAIN_CLIP_HEIGHT_FS = withClip(TERRAIN_HEIGHT_FS);
 export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}${CLOSEUP_GLSL}
 in vec2 vUV;
 in vec3 vPos;
+in float vH;
 uniform sampler2D uMask;
 uniform sampler2D uImagery;
 uniform sampler2D uLight; // r: sun visibility (soft shadow), g: ambient occlusion
@@ -820,7 +821,9 @@ uniform float uRunup;
 uniform float uMhhw;
 uniform sampler2D uLand; // the water map's code per grid cell (flood.ts MAP_*): 3 inland water
 uniform float uHasLand;
+uniform float uSeaHide; // deeper than this (m) the bed can't be seen through the water mesh; 0: it can
 out highp vec4 fragColor;
+const bool LAKES = true; // (TERRAIN_CLIP_DRY_FS leaves them out)
 
 float inlandCell(ivec2 p) { return abs(texelFetch(uLand, clamp(p, ivec2(0), uSize - 1), 0).r * 255.0 - 3.0) < 0.5 ? 1.0 : 0.0; }
 // 0..1: how much of the ground here the map has as a lake or river.
@@ -841,6 +844,11 @@ vec3 ramp(float e) {
 
 void main() {
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
+  // Seabed under opaque water: never seen, so not shaded.
+  if (uSeaHide > 0.0 && vH < uLevel - uSeaHide && softElev(vUV) < uLevel - uSeaHide && texture(uMask, vUV).r > 0.99) {
+    fragColor = vec4(0.01, 0.06, 0.1, 1.0);
+    return;
+  }
   float e = shoreElev(elevSmooth(vUV), vUV, uLevel);
   vec2 cell = uExtent / vec2(uSize - 1);
   vec2 g = vUV * vec2(uSize - 1);
@@ -908,8 +916,8 @@ void main() {
   // Lakes and rivers: the photo of the water as the body, under the sky's
   // reflection and the sun's glitter. (The sea is the water mesh's.)
   float inland = (1.0 - smoothstep(0.2, 0.5, m.r)) * smoothstep(0.3, 0.12, slope);
-  if (inland > 0.01) inland *= inlandAt(vUV);
-  if (inland > 0.01) {
+  if (LAKES && inland > 0.01) inland *= inlandAt(vUV);
+  if (LAKES && inland > 0.01) {
     float lf = footAt(vPos);
     vec3 lake = waterShade(col * 0.8, rippleNormal(vPos.xz, lf), normalize(uEye - vPos), waterSlope2(lf), vPos, lf, e);
     col = mix(col, lake, smoothstep(0.3, 0.7, inland));
@@ -1387,3 +1395,5 @@ void main() {
 }`;
 
 export const TERRAIN_CLIP_FS = withClip(TERRAIN_FS);
+/** For blocks with no lake or river (lakeCells.ts): that code costs every pixel, used or not. */
+export const TERRAIN_CLIP_DRY_FS = TERRAIN_CLIP_FS.replace('const bool LAKES = true;', 'const bool LAKES = false;');

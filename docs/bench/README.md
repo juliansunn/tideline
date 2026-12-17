@@ -495,10 +495,35 @@ viewer, per-pixel waves versus interpolated, median ms:
 
 Waves now fade out between 400 and 1,000 m up (was 700 to 1,600). Turning
 them off altogether took 720 m from 121-144 to 85-100 ms, and 1,400 m from
-114-120 to 92-95 ms. At 720 m they are still partly on. With the water hidden, the town
-is about 60 ms of the 720 m view: that is the next target.
+114-120 to 92-95 ms. At 720 m they are still partly on.
 
 The mesh was laid out on the flat sea, so tall crests near a low eye lifted
 its near edge into view (a dark wedge, up to 7.7% of the screen).
 `gridBottom()` in scene.ts starts it closer. 96 checks, four views in both
 viewers: nothing missing.
+
+### Ground shading (2026-12-16)
+
+Measure by drawing in a loop and reading back a pixel after each frame, so the
+GPU has finished before the clock stops, with settings rotated in short bursts.
+Timing requestAnimationFrame right after a switch partly times the setting
+before it: that wrongly put ~60 ms on the town. Buildings, trees,
+lamps and vehicles together are worth 0 to 7 ms here. The ground's shader was
+about half of a street-level frame.
+
+- Lake shading is compiled out for ground with no lake (lakeCells.ts, DRY_FS in
+  quadTerrain.ts). Its presence alone cost time, even where it never ran.
+- Ground and sea tiles under opaque water are no longer shaded (uSeaHide).
+
+@2x, fixed High, median ms, old versus new in the same page:
+
+| View | Current viewer | runtime=stream |
+| --- | --- | --- |
+| Wharf | 47.4 to 34.1 | 42.4 to 34.4 |
+| Above the bay (eye 720 m) | 64.1 to 54.6 | 52.0 to 40.8 |
+| Street level, no lake near | 20.6 to 18.9 | 20.9 to 19.1 |
+| By the river | 27.9 to 26.6 | 19.8 to 19.3 |
+| Beach, 6 m surf | 66.7 to 66.3 | 52.7 to 52.9 |
+
+The same method on the water changes above: wharf 87.5 to 61.4, beach in 6 m
+surf 106.8 to 79.5, off the wharf in 6 m surf 76.4 to 61.9 (before this ground work).

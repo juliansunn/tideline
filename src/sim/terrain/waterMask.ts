@@ -70,6 +70,14 @@ export function maskAt(m: Uint8Array, u: number, v: number) {
   return ((m[y0 * n + x0] * (1 - tx) + m[y0 * n + x1] * tx) * (1 - ty) + (m[y1 * n + x0] * (1 - tx) + m[y1 * n + x1] * tx) * ty) / 255;
 }
 
+/** No ocean or lake (nor their soft edge) in a square of the mask: corner u, v, side s, in its uv. */
+export function dryMask(m: { ocean: Uint8Array; lake: Uint8Array }, u: number, v: number, s: number) {
+  const n = MASK_PX, at = (x: number) => Math.min(n - 1, Math.max(0, x));
+  const x0 = at(Math.floor(u * n) - 1), x1 = at(Math.ceil((u + s) * n)), y0 = at(Math.floor(v * n) - 1), y1 = at(Math.ceil((v + s) * n));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) if (m.ocean[y * n + x] || m.lake[y * n + x]) return false;
+  return true;
+}
+
 /** Whether ground at height e (m, in the scene's datum) is drawn as the sea.
  *  ocean, lake: the mask's values at the point, or -1 with no mask. */
 export function isSea(e: number, ocean: number, lake: number, sea: number, rise: number) {

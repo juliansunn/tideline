@@ -29,7 +29,7 @@ import { stats } from '../stats';
 import { NAIP_BLANK_BYTES, naipTileUrl } from '../../data/elevation';
 import type { FarField } from '../farField';
 import { tilesUrl } from '../labels';
-import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, isSea, mapCode, maskAt, type WaterMask } from './waterMask';
+import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, dryMask, isSea, mapCode, maskAt, type WaterMask } from './waterMask';
 import { LEVEE_HOLD_M } from '../flood';
 import { UploadQueue } from '../../stream/uploads';
 import { buildingJob } from '../../lib/areas';
@@ -237,9 +237,20 @@ uniform vec3 uPImgR;
 uniform float uHasPImg;
 uniform float uImgFade; // the coarser imagery's share: arrival, or its own imagery just landed
 uniform int uMask;
+uniform float uSeaHide;   // as in TERRAIN_FS
+uniform float uWaterEdge;
 out highp vec4 fragColor;
+const bool WATER = true;  // (DRY_FS leaves it out)
 ${SAMPLE}
 ${MASK}
+// Sea that the simulation's opaque water covers: never seen, so not shaded.
+bool underWaves(vec2 xz) {
+  if (uSeaHide <= 0.0) return false;
+  vec2 uv = xz / uExtent, edge = min(xz, uExtent - xz);
+  if (min(edge.x, edge.y) <= 0.4 * uWaterEdge) return false;
+  ivec2 t = clamp(ivec2(floor(uv * 3.0)), ivec2(0), ivec2(2));
+  return uTileFade[t.y * 3 + t.x] >= 0.999 && softElev(uv) < uLevel - uSeaHide;
+}
 vec3 ramp(float e) {
   if (e < 3.0) return vec3(0.74, 0.69, 0.56);
   return mix(vec3(0.40, 0.46, 0.32), vec3(0.52, 0.48, 0.40), clamp((e - 50.0) / 900.0, 0.0, 1.0));
@@ -254,9 +265,10 @@ void main() {
   float e = texE(uElevT, euv);
   vec2 w = waterAt(vUV);
   vec3 col;
-  if (isSea(e, w)) {
+  if (WATER && isSea(e, w)) {
+    if (underWaves(vPos.xz)) { fragColor = vec4(0.01, 0.06, 0.1, 1.0); return; }
     col = aerialOcean(vPos, V, uLevel, 0.0);
-  } else if (w.g > 0.5) {
+  } else if (WATER && w.g > 0.5) {
     float foot = footAt(vPos);
     vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
     col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, e);
@@ -283,6 +295,11 @@ void main() {
   }
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
+/** For tiles with no sea or lake: that code costs every pixel, used or not. */
+const DRY_FS = FS.replace('const bool WATER = true;', 'const bool WATER = false;');
+/** Where the geometry leaves out covered quadrants itself (no discard: early depth test). */
+const open = (fs: string) => fs.replace('if (masked(vUV)) discard;', '');
+const FS_OPEN = open(FS), DRY_FS_OPEN = open(DRY_FS);
 
 // Height pass for the ground map (what buildings and trees stand on).
 const HEIGHT_FS = /* glsl */ `
@@ -309,6 +326,9 @@ type Tile = {
   water: WaterMask | null;
   waterTex: THREE.Texture | null;
   waterSrc: Tile | null;
+  /** the mask tile its dryness was read from, and the verdict (see DRY_FS) */
+  drySrc: Tile | null;
+  dry: boolean;
   minE: number; maxE: number;
   elevSrc: Tile | null;
   imgSrc: Tile | null;
@@ -447,7 +467,7 @@ export class QuadTerrain {
     const key = keyOf(z, xx, y);
     let t = this.tiles.get(key);
     if (!t && make) {
-      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, water: null, waterTex: null, waterSrc: null, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, from: null, imgState: 'none', imgAt: -1e9, srcEpoch: -1, mask: 15 };
+      t = { z, x: xx, y, key, state: 'new', elev: null, elevTex: null, img: null, water: null, waterTex: null, waterSrc: null, drySrc: null, dry: false, minE: 0, maxE: 0, elevSrc: null, imgSrc: null, mesh: null, hMesh: null, mat: null, hMat: null, built: '', prio: 0, wantedAt: 0, drawnFrame: -10, appearAt: 0, appear: 0, from: null, imgState: 'none', imgAt: -1e9, srcEpoch: -1, mask: 15 };
       this.tiles.set(key, t);
     }
     return t;
@@ -758,6 +778,14 @@ export class QuadTerrain {
     const ws = this.waterOf(t);
     u.uHasWater.value = ws ? 1 : 0;
     if (ws) { u.uWaterT.value = ws.waterTex; rectIn(t, ws, u.uWaterR.value as THREE.Vector3); }
+    if (ws && t.drySrc !== ws) {
+      const r = u.uWaterR.value as THREE.Vector3;
+      t.drySrc = ws;
+      t.dry = dryMask(ws.water!, r.x, r.y, r.z);
+    }
+    // (A raised sea floods mapped land too.)
+    const fs = this.tileFs(!!ws && t.dry && (this.shared.uRise.value as number) <= 0);
+    if (t.mat!.fragmentShader !== fs) { t.mat!.fragmentShader = fs; t.mat!.needsUpdate = true; }
     const pw = p && this.waterOf(p);
     u.uHasPWater.value = pw ? 1 : 0;
     if (pw) { u.uPWaterT.value = pw.waterTex; rectIn(t, pw, u.uPWaterR.value as THREE.Vector3); }
@@ -772,6 +800,22 @@ export class QuadTerrain {
     u.uSkirt.value = Math.max(2, (this.texel0.value / 2 ** t.z * TILE_PX * 2) / this.n) * this.exag;
     t.mesh!.visible = true;
     t.hMesh!.visible = true;
+  }
+
+  /** The tiles' fragment shader, with or without water. */
+  private tileFs(dry: boolean) {
+    return this.masks ? (dry ? DRY_FS_OPEN : FS_OPEN) : dry ? DRY_FS : FS;
+  }
+
+  /** Both versions of the tile material, to link before they're needed. */
+  warmMeshes() {
+    const first = this.group.children[0] as THREE.Mesh | undefined;
+    if (!first) return [];
+    return [false, true].map((dry) => {
+      const mat = (first.material as THREE.RawShaderMaterial).clone();
+      mat.fragmentShader = this.tileFs(dry);
+      return new THREE.Mesh(first.geometry, mat);
+    });
   }
 
   private makeMesh(t: Tile) {
@@ -796,7 +840,7 @@ export class QuadTerrain {
       uPWaterT: { value: null }, uPWaterR: { value: new THREE.Vector3(0, 0, 1) }, uHasPWater: { value: 0 },
       uCell: { value: new THREE.Vector2(10, 10) },
     };
-    const mat = new THREE.RawShaderMaterial({ defines: this.linear ? {LINEAR_HEIGHT:1} : {}, glslVersion: THREE.GLSL3, vertexShader: tileVS(false), fragmentShader: this.masks ? FS.replace('if (masked(vUV)) discard;', '') : FS, uniforms });
+    const mat = new THREE.RawShaderMaterial({ defines: this.linear ? {LINEAR_HEIGHT:1} : {}, glslVersion: THREE.GLSL3, vertexShader: tileVS(false), fragmentShader: this.tileFs(false), uniforms });
     // A hair behind the coast simulation's water where the two overlap.
     mat.polygonOffset = true;
     mat.polygonOffsetFactor = 1;
