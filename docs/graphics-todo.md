@@ -66,6 +66,15 @@ targets and [benchmark notes](bench/README.md) for results.
   win from dropping the final depth resolve. Live MSAA stays unchanged.
 - [x] Match the five-level bloom chain and final colour pass in WebGPU
   against WebGL2. See [HDR parity](webgpu-renderer.md).
+- [x] Match lake colour across the window, horizon rings and streamed
+  terrain. Fade ocean detail at missing neighbours and overlap water at
+  tile edges. Waves, tides and flooding still use the same simulation.
+  With the dev server running, use
+  `BASE=http://127.0.0.1:3000 node scripts/water-tiles.mjs check-out/water`.
+  The Chrome check forces Terrarium elevations, fixes the camera and
+  weather, then shows zero, five and nine detailed tiles. Compare the
+  `rings`, `split` and `full` images for Tahoe and Monterey Bay. Land
+  sharpness and nearshore detail should still change.
 
 ## Next steps in priority order
 

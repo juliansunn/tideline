@@ -252,12 +252,11 @@ const bool WATER = true;  // (DRY_FS leaves it out)
 ${SAMPLE}
 ${MASK}
 // Sea that the simulation's opaque water covers: never seen, so not shaded.
-bool underWaves(vec2 xz) {
-  if (uSeaHide <= 0.0) return false;
-  vec2 uv = xz / uExtent, edge = min(xz, uExtent - xz);
+bool underWaves(vec3 pos) {
+  if (uSeaHide <= 0.0 || uEye.y <= uLevel * uExag) return false;
+  vec2 uv = seaUV(pos, uLevel), edge = min(uv, 1.0 - uv) * uExtent;
   if (min(edge.x, edge.y) <= 0.4 * uWaterEdge) return false;
-  ivec2 t = clamp(ivec2(floor(uv * 3.0)), ivec2(0), ivec2(2));
-  return uTileFade[t.y * 3 + t.x] >= 0.999 && softElev(uv) < uLevel - uSeaHide;
+  return waterCovered(uv) && softElev(uv) < uLevel - uSeaHide;
 }
 vec3 ramp(float e) {
   if (e < 3.0) return vec3(0.74, 0.69, 0.56);
@@ -292,12 +291,10 @@ void main() {
   vec2 w = waterAt(vUV);
   vec3 col;
   if (WATER && isSea(e, w)) {
-    if (underWaves(vPos.xz)) { fragColor = vec4(0.01, 0.06, 0.1, 1.0); return; }
+    if (underWaves(vPos)) { fragColor = vec4(0.01, 0.06, 0.1, 1.0); return; }
     col = aerialOcean(vPos, V, uLevel, 0.0);
   } else if (WATER && w.g > 0.5) {
-    float foot = footAt(vPos);
-    vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, e);
+    col = inlandWater(vPos, V, e);
   } else {
     vec3 n = arrivingNormal(euv);
     vec3 albedo = ramp(e);
