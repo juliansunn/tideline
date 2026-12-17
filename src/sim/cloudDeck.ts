@@ -7,11 +7,12 @@
 // (clouds.ts) takes over as you climb past ~40 km.
 //
 // Cost: one request per ~25 km moved (or half hour), a 5 x 5 texture, one
-// transparent sheet whose shader is one fbm; hidden (free) when the sky is
-// clear or the camera is high.
+// transparent sheet by default, optional volume (cloudVolume.ts). Both
+// are hidden when the sky is clear or the camera is high.
 
 import * as THREE from 'three';
-import { COMMON } from './shaders';
+import { COMMON, SKY_VS } from './shaders';
+import { cloudNoise, VOLUME_FS } from './cloudVolume';
 import type { Scene } from './scene';
 import type { WeatherGrid } from '../data/weatherGrid';
 import { frameAt, sampleFrame, totalCover, type LocalWeather } from './weatherField';
@@ -59,24 +60,42 @@ void main() {
   float a = smoothstep(0.0, 0.12, min(e.x, e.y)) * uOpacity;
   // Flying through the deck: it thins rather than slicing the view.
   a *= smoothstep(40.0, 350.0, abs(uEye.y - vPos.y));
-  if (cover < 0.03 || a < 0.01) discard;
   // Cloud-scale noise (cells a few km), drifting with the wind (faster aloft).
-  vec2 p = vPos.xz / 2600.0 - uWind * uTime * (2.0 / 2600.0);
-  float n = fbm(p) * 0.75 + vnoise(p * 4.7 + 3.1) * 0.25;
+  vec2 p = (vPos.xz + uOceanOffset) / 2600.0 - uWind * uTime * (2.0 / 2600.0);
+  // Measure the footprint before any discard so derivatives have all four
+  // neighbours. Near the horizon one pixel can span several cloud cells.
+  float px = max(length(dFdx(p)), length(dFdy(p)));
+  if (cover < 0.03 || a < 0.01) discard;
+  float detail = mix(vnoise(p * 4.7 + 3.1), 0.5, smoothstep(0.25, 0.6, px * 4.7));
+  float n = fbmAA(p, px) * 0.75 + detail * 0.25;
   float th = 1.0 - cover;
   float dens = smoothstep(th - 0.12, th + 0.16, n + (cover - 0.5) * 0.35);
   a *= dens;
   if (a < 0.01) discard;
   float rain = smoothstep(0.3, 6.0, f.a * 25.5); // mm/h
   float sunUp = max(uSun.y, 0.0);
+  // Treat density as a height field. Match the first two fbm cells for
+  // their analytic slopes. Finer octaves would shimmer at grazing angles.
+  vec2 slope = 0.5 * vnoiseSlope(p) + 0.5075 * vnoiseSlope(p * 2.03 + 17.1);
+  float side = -dot(slope, uSun.xz);
+  float relief = side * inversesqrt(1.0 + dot(slope, slope)) * (1.0 - smoothstep(0.08, 0.28, px));
+  float thick = smoothstep(0.24, 0.78, n);
   vec3 col;
   if (uEye.y > vPos.y) {
-    // Tops: bright in the sun, a little shading in the lumps.
+    // Sun-facing slopes catch low light even when the tops are nearly level.
     col = vec3(0.97) * (uAmbient * 0.75 + uSunColor * (0.35 + 0.65 * sunUp)) * (0.82 + 0.25 * n);
+    col += uSunColor * (0.31 * relief + 0.12 * (thick - 0.5));
   } else {
     // The base: greyer where thick, darker where it rains.
     float shade = mix(0.92, 0.5, dens * cover) * (1.0 - 0.35 * rain);
+    // Dense cores absorb light even when the whole sky is overcast.
+    shade *= 1.10 - 0.26 * thick;
     col = vec3(shade) * (uAmbient * 1.15 + uSunColor * 0.22);
+    // Thin edges transmit more light looking toward the sun. Use the true
+    // sun here so moonlight never produces a daytime silver lining.
+    float forward = max(dot(normalize(vPos - uEye), uSunDisc), 0.0);
+    float rim = (1.0 - dens) * (0.08 + 0.62 * pow(forward, 8.0));
+    col += uSunColor * (1.0 - rain) * (0.13 * relief + rim * smoothstep(-0.02, 0.08, uSunDisc.y));
   }
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos) * 0.75), a * 0.94);
 }`;
@@ -100,6 +119,7 @@ function grid(n: number) {
 export class CloudDeck {
   private mesh: THREE.Mesh;
   private mat: THREE.RawShaderMaterial;
+  private noise: THREE.Data3DTexture | null = null;
   private tex: THREE.DataTexture | null = null;
   private grid: WeatherGrid | null = null;
   private frame: Float32Array | null = null;
@@ -115,10 +135,12 @@ export class CloudDeck {
     const far = scene.farField!;
     this.mat = new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS,
+      forceSinglePass: true,
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
       uniforms: {
         ...scene.shared,
         uField: { value: null },
+        uCloudNoise: { value: null },
         uN: { value: 5 },
         uBox: { value: new THREE.Vector4() },
         uOrigin: { value: far.origin },
@@ -132,6 +154,20 @@ export class CloudDeck {
     this.mesh.renderOrder = 4;
     this.mesh.visible = false;
     scene.layers.add(this.mesh);
+  }
+
+  /** Swap geometry and shader together. Keep the active weather grid, clock
+   * and layer visibility, including any in-flight forecast request. */
+  setVolumetric(volume: boolean) {
+    if (volume === !!this.noise) return;
+    this.noise?.dispose();
+    this.noise = volume ? cloudNoise() : null;
+    this.mat.uniforms.uCloudNoise.value = this.noise;
+    this.mat.vertexShader = volume ? SKY_VS : VS;
+    this.mat.fragmentShader = volume ? VOLUME_FS : FS;
+    this.mat.needsUpdate = true;
+    this.mesh.geometry.dispose();
+    this.mesh.geometry = grid(volume ? 2 : 40);
   }
 
   private async fetch(lat: number, lon: number) {
@@ -213,6 +249,7 @@ export class CloudDeck {
     this.scene.layers.remove(this.mesh);
     this.mesh.geometry.dispose();
     this.mat.dispose();
+    this.noise?.dispose();
     this.tex?.dispose();
   }
 }
