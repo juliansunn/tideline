@@ -22,8 +22,9 @@ export function cloudNoise() {
 }
 
 export const VOLUME_FS = /* glsl */ `${COMMON}
-in vec2 vNdc;
-uniform mat4 uInvViewProj, projectionMatrix, viewMatrix;
+in vec3 vRay;
+in vec2 vClipZW;
+uniform mat4 projectionMatrix;
 uniform vec4 uBox, uOrigin;
 uniform vec2 uScale;
 uniform sampler2D uField, uOpaqueDepth;
@@ -37,7 +38,7 @@ float cell(vec3 p) {
 }
 // Broken cumulus have a broad, fairly level base and narrow towards the
 // anvil. Measure height above the curved base as a fraction of layer depth.
-float cloudShape(vec3 p, float h, float cover, float coarse) {
+float cloudShape(vec3 p, float h, float cover, float coarse, float baseStrength) {
   // Rotate the octaves so their interpolation grids do not line up.
   const mat3 turn = mat3(0.0,0.8,0.6, -0.8,0.36,-0.48, -0.6,-0.48,0.64);
   vec3 q = turn * p;
@@ -46,14 +47,17 @@ float cloudShape(vec3 p, float h, float cover, float coarse) {
   float n = 0.54 * cell(p) + 0.46 * 0.5;
   n += (0.28 - 0.14 * coarse) * (cell(q * 2.17 + 13.1) - 0.5);
   if (coarse < 1.0) n += 0.18 * (1.0 - coarse) * (cell(turn * q * 4.39 + 4.7) - 0.5);
-  float profile = 0.22 * h * h + 0.28 * max(0.0, 1.0 - 8.0 * h);
+  float profile = 0.22 * h * h + baseStrength * 0.28 * max(0.0, 1.0 - 8.0 * h);
   return n + 0.62 * (cover - 0.5) - 0.47 - profile;
 }
 
 void main() {
-  // A point on the view ray, also valid for the oblique reflection camera.
-  vec4 point = uInvViewProj * vec4(vNdc, 0.0, 1.0);
-  vec3 ray = normalize(point.xyz - uEye * point.w);
+  float invLength = inversesqrt(dot(vRay, vRay));
+  vec3 ray = vRay * invLength;
+  // At distance d along the ray, clip.zw = zw * d + (bias, 0).
+  // This includes the tilted near plane in the reflection projection.
+  vec2 zw = vClipZW * invLength;
+  float bias = projectionMatrix[3][2];
   float scale = uAltY / 1400.0;
   float depth = 1300.0 * scale;
   const float range = 42000.0;
@@ -61,8 +65,14 @@ void main() {
   float rise = abs(ray.y) < 1e-5 ? 1e-5 : ray.y;
   vec2 t = (uAltY + vec2(-140.0, depth) - uEye.y) / rise;
   float start = max(0.0, min(t.x, t.y));
+  float entry = start;
   float stop = min(range, max(t.x, t.y));
-  if (start >= stop) discard;
+  if (uReflPass > 0.5) {
+    // The mirrored eye is underwater. Only integrate past the lake surface.
+    if (zw.x + zw.y <= 0.0) discard;
+    entry = max(start, -bias / (zw.x + zw.y));
+  }
+  if (entry >= stop) discard;
 
   // Keep the unclipped step sequence so terrain cannot shift the noise
   // in front of it. Shorten only the interval straddling the surface.
@@ -70,9 +80,10 @@ void main() {
   if (uClipClouds) {
     float z = texelFetch(uOpaqueDepth, ivec2(gl_FragCoord.xy), 0).r;
     if (z < 1.0) {
-      float viewZ = -projectionMatrix[3][2] / (2.0 * z - 1.0 + projectionMatrix[2][2]);
-      limit = min(stop, viewZ / (mat3(viewMatrix) * ray).z);
-      if (limit <= start) discard;
+      // Subtract before normalizing to preserve precision for distant terrain.
+      float denom = (2.0 * z - 1.0) * vClipZW.y - vClipZW.x;
+      limit = min(stop, bias / (denom * invLength));
+      if (limit <= entry) discard;
     }
   }
 
@@ -106,11 +117,12 @@ void main() {
     float local = mix(start, stop, k * (0.17 + 0.83 * k));
     float fixedT = anchor + k * (1650.0 + k * (7200.0 + k * k * (range - 8850.0)));
     float nextT = mix(local, fixedT, grazing);
+    float begin = max(prev, entry);
     float end = min(nextT, limit);
-    float d = mix(prev, end, phase);
-    float stepM = end - prev;
+    float stepLength = (nextT - prev) / scale;
     prev = nextT;
-    if (d < start || d > stop) continue;
+    if (end <= begin) continue;
+    float d = mix(begin, end, phase);
     vec3 pos = uEye + ray * d;
     float h = (pos.y - uAltY + d*d * (1.0 - ray.y*ray.y) / 12742000.0) / depth;
     if (h <= 0.0 || h >= 1.0) continue;
@@ -122,9 +134,11 @@ void main() {
     float cover = max(f.r, f.g * 0.85);
     if (cover < 0.03) continue;
     vec3 p = vec3((pos.xz + offset) / 1550.0, 0.83 * h + 7.2);
-    float stepLength = stepM / scale;
     float coarse = smoothstep(140.0, 950.0, stepLength);
-    float shape = cloudShape(p, h, cover, coarse);
+    // A long interval can cross the entire base taper in one sample.
+    // Filter the sharp underside over the vertical footprint of the step.
+    float baseWidth = clamp(abs(ray.y) * stepLength / 1300.0, 0.06, 0.38);
+    float shape = cloudShape(p, h, cover, coarse, 1.0 - smoothstep(0.06, 0.20, baseWidth));
     if (shape < -0.14) continue;
     if (stepLength < 400.0) {
       shape += (0.11 * (cell(p * 10.3) - 0.5) + 0.065 * (cell(p * 23.5) - 0.5))
@@ -132,17 +146,18 @@ void main() {
     }
     // At the horizon a step can be over a kilometre. Soften unresolved
     // transitions and limit the optical weight of any one distant sample.
-    float density = smoothstep(-0.045 - coarse * 0.06, 0.18 + coarse * 0.1, shape) * smoothstep(0.0, 0.06, h)
+    float density = smoothstep(-0.045 - coarse * 0.06, 0.18 + coarse * 0.1, shape) * smoothstep(0.0, baseWidth, h)
                   * (1.0 - smoothstep(0.78, 1.0, h)) * edge;
     if (density < 0.001) continue;
     float rain = smoothstep(0.3, 6.0, f.a * 25.5);
     float sh = h + 0.32 * sunUp;
-    float shade = cloudShape(p + vec3(0.27 * uSun.xz, 0.266 * sunUp), sh, cover, coarse);
+    float shade = cloudShape(p + vec3(0.27 * uSun.xz, 0.266 * sunUp), sh, cover, coarse, 1.0);
     float shadow = smoothstep(-0.07, 0.17, shade) * (1.0 - smoothstep(0.75, 1.0, sh));
     float direct = (1.0 - 0.87 * shadow) * (1.0 - 0.44 * density);
     vec3 scatter = uAmbient * (0.63 + 0.46 * h) * (1.0 - 0.46 * rain)
                  + uSunColor * (0.075 + direct * (0.56 + 0.74 * forward));
-    float opticalStep = min(stepLength, 380.0);
+    // A partially visible interval gets its fraction of the optical cap.
+    float opticalStep = (end - begin) / scale * min(1.0, 380.0 / stepLength);
     float absorbed = transmission * (1.0 - exp(-density * opticalStep * 0.006));
     light += scatter * absorbed;
     weightedDistance += d * absorbed;
@@ -151,10 +166,8 @@ void main() {
   }
   float alpha = 1.0 - transmission;
   if (alpha < 0.005) discard;
-  // First-hit depth also handles the canvas and reflection fallback.
-  vec3 front = uEye + ray * hit;
-  vec4 clip = projectionMatrix * viewMatrix * vec4(front, 1.0);
-  gl_FragDepth = clamp(0.5 + 0.5 * clip.z / clip.w, 0.0, 1.0);
+  // First-hit depth also handles the direct canvas fallback.
+  gl_FragDepth = clamp(0.5 + 0.5 * (zw.x + bias / hit) / zw.y, 0.0, 1.0);
   // Fade distant detail into the horizon continuously, independently of
   // the first sample used for the depth test.
   vec3 centre = uEye + ray * (weightedDistance / alpha);

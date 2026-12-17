@@ -433,21 +433,27 @@ vec3 applyFog(vec3 col, vec3 pos) {
 export const SKY_VS = /* glsl */ `
 precision highp float;
 in vec2 aUV;
-out vec2 vNdc;
+uniform mat4 projectionMatrix, viewMatrix;
+out vec3 vRay;
+out vec2 vClipZW;
 void main() {
-  vNdc = aUV * 2.0 - 1.0;
+  vec2 ndc = aUV * 2.0 - 1.0;
+  // The oblique lake camera can put the far plane behind the eye.
+  // Build the forward ray from the unchanged x/y rows of the perspective
+  // projection. Interpolate before normalizing, including off-axis views.
+  vec2 focal = vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
+  vec3 viewRay = vec3((ndc + projectionMatrix[2].xy) / focal, -1.0);
+  vRay = transpose(mat3(viewMatrix)) * viewRay;
+  vClipZW = (projectionMatrix * vec4(viewRay, 0.0)).zw;
   // On the far plane: drawn after everything opaque, it only fills what's left (depth test).
-  gl_Position = vec4(vNdc, 1.0, 1.0);
+  gl_Position = vec4(ndc, 1.0, 1.0);
 }`;
 
 export const SKY_FS = /* glsl */ `${COMMON}
-in vec2 vNdc;
-uniform mat4 uInvViewProj;
+in vec3 vRay;
 out highp vec4 fragColor;
 void main() {
-  vec4 a = uInvViewProj * vec4(vNdc, -1.0, 1.0);
-  vec4 b = uInvViewProj * vec4(vNdc, 1.0, 1.0);
-  vec3 dir = normalize(b.xyz / b.w - a.xyz / a.w);
+  vec3 dir = normalize(vRay);
   vec3 c = skyColor(dir);
   // The sun's disc (~0.3° across, a little over true size), limb-darkened,
   // far brighter than anything else: the post pass blooms it.
@@ -459,7 +465,10 @@ void main() {
     c += sunWarm() * 28.0 * limb * (1.0 - smoothstep(0.8, 1.0, x)) * (1.0 - uCloud) * smoothstep(-0.01, 0.005, dir.y) * (1.0 - uReflPass); // (the water's glitter is its reflection)
   }
   // Below the horizon: deep haze, so the cut-away block floats in air.
-  if (dir.y < 0.0) c = mix(uFogColor, uFogColor * 0.62, smoothstep(0.0, -0.6, dir.y));
+  if (dir.y < 0.0) {
+    vec3 below = uFogColor * (1.0 - 0.38 * smoothstep(0.0, 0.6, -dir.y));
+    c = mix(c, below, smoothstep(0.0, 0.04, -dir.y));
+  }
   // Zoomed far out: the sky above the Earth's limb turns to space, with a
   // thin bright band of air along the horizon.
   float space = smoothstep(30000.0, 400000.0, uEye.y);

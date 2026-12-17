@@ -120,7 +120,8 @@ export class CloudDeck {
   private mesh: THREE.Mesh;
   private mat: THREE.RawShaderMaterial;
   private noise: THREE.Data3DTexture | null = null;
-  private depthCopy: THREE.WebGLRenderTarget | null = null;
+  // Keep the smaller mirror separate to avoid resizing twice every frame.
+  private depthCopies: THREE.WebGLRenderTarget[] = [];
   private tex: THREE.DataTexture | null = null;
   private grid: WeatherGrid | null = null;
   private frame: Float32Array | null = null;
@@ -168,8 +169,8 @@ export class CloudDeck {
     const src = renderer.getRenderTarget();
     const u = this.mat.uniforms;
     u.uClipClouds.value = false;
-    // Direct canvas and the smaller oblique mirror use the first-hit test.
-    if (!src?.depthBuffer || src.stencilBuffer || u.uReflPass?.value) return;
+    // The direct canvas still uses first-hit depth.
+    if (!src?.depthBuffer || src.stencilBuffer) return;
     const gl = renderer.getContext() as WebGL2RenderingContext;
     // Three r187 uses a separate draw framebuffer for explicit MSAA.
     const props = renderer.properties.get(src) as {
@@ -179,7 +180,8 @@ export class CloudDeck {
     const read = props.__webglMultisampledFramebuffer ?? props.__webglFramebuffer;
     if (!read) return;
     const { width, height } = src;
-    const dst = this.depthCopy ??= new THREE.WebGLRenderTarget(width, height, {
+    const slot = u.uReflPass?.value ? 1 : 0;
+    const dst = this.depthCopies[slot] ??= new THREE.WebGLRenderTarget(width, height, {
       format: THREE.RedFormat, depthTexture: new THREE.DepthTexture(width, height),
     });
     dst.setSize(width, height);
@@ -199,8 +201,8 @@ export class CloudDeck {
   setVolumetric(volume: boolean) {
     if (volume === !!this.noise) return;
     this.noise?.dispose();
-    this.depthCopy?.dispose();
-    this.depthCopy = null;
+    this.depthCopies.forEach(target => target.dispose());
+    this.depthCopies.length = 0;
     this.mat.uniforms.uOpaqueDepth.value = null;
     this.noise = volume ? cloudNoise() : null;
     this.mat.uniforms.uCloudNoise.value = this.noise;
@@ -290,7 +292,7 @@ export class CloudDeck {
     this.scene.layers.remove(this.mesh);
     this.mesh.geometry.dispose();
     this.mat.dispose();
-    this.depthCopy?.dispose();
+    this.depthCopies.forEach(target => target.dispose());
     this.noise?.dispose();
     this.tex?.dispose();
   }

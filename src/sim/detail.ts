@@ -255,16 +255,19 @@ void main() {
   if (vFacade.x >= 0.0 && cell.y >= 0.0) {
     vec2 f = fract(cell);
     vec2 edge = vec2(0.32, 0.30) - abs(f - vec2(0.5, 0.55));
-    vec2 coverage = clamp(edge / px + 0.5, 0.0, 1.0);
+    // Average each axis independently. At a grazing angle the panes
+    // merge horizontally long before the floors merge vertically.
+    vec2 resolved = 1.0 - smoothstep(vec2(0.20), vec2(0.58), px);
+    vec2 coverage = mix(vec2(0.64, 0.60), clamp(edge / px + 0.5, 0.0, 1.0), resolved);
     float win = coverage.x * coverage.y;
-    float aa = clamp(1.5 - 2.0 * max(px.x, px.y), 0.0, 1.0);
-    win = mix(0.35, win, aa);
+    float aa = min(resolved.x, resolved.y);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
     if (day * aa * win > 0.0) {
       // A narrow reveal around each pane. Fade before the frame breaks into dots.
       float close = 1.0 - smoothstep(0.04, 0.14, max(px.x, px.y));
       vec2 inset = clamp((edge - 0.025) / px + 0.5, 0.0, 1.0);
-      float mullion = clamp((0.012 - abs(f.x - 0.5)) / px.x + 0.5, 0.0, 1.0);
+      // A subpixel bar covers at most its actual width in pixels.
+      float mullion = min(0.024 / px.x, clamp((0.012 - abs(f.x - 0.5)) / px.x + 0.5, 0.0, 1.0));
       float glass = mix(win, inset.x * inset.y * (1.0 - mullion), close);
       albedo *= 1.0 - day * close * (win - glass) * 0.62;
       // Interior brightness is fixed to the room. Reflect the sky above
@@ -275,7 +278,9 @@ void main() {
       float fresnel = grazing * grazing * grazing * grazing * grazing;
       float shade = hash(floor(cell) + vSeed * 91.7);
       // Roller blinds vary in height and vanish with the frame.
-      float blind = smoothstep(0.70 - 0.32 * shade, 0.74 - 0.32 * shade, f.y) * close;
+      float blindEdge = 0.72 - 0.32 * shade;
+      float blur = max(0.02, px.y * 0.5);
+      float blind = smoothstep(blindEdge - blur, blindEdge + blur, f.y) * close;
       vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
       vec3 env = mix(uAmbient * 0.4, sky, smoothstep(-0.12, 0.12, R.y));
       float glint = pow(max(dot(R, uSunDisc), 0.0), 128.0) * sh * (1.0 - uCloud);
@@ -291,9 +296,10 @@ void main() {
       float on = step(h, share);
       float h2 = hash(room * 1.37 + vSeed * 13.1);
       vec3 tint = mix(vec3(1.0, 0.74, 0.42), vec3(0.85, 0.9, 1.0), step(0.75, h2)) * (0.55 + 0.6 * fract(h2 * 9.7));
-      vec3 nearGlow = tint * win * on;
-      vec3 farGlow = vec3(1.0, 0.8, 0.55) * 0.3 * share;
-      glowC = mix(farGlow, nearGlow, aa) * uNight * 0.9;
+      // Fade room-to-room variation before a pixel spans adjacent rooms.
+      // Keep the floor pattern through the same coverage as daytime glass.
+      vec3 average = vec3(0.925, 0.82, 0.71) * 0.85 * share;
+      glowC = mix(average, tint * on, aa) * win * uNight * 0.9;
     }
   }
   vec3 col = mix(farLook(far), litColor(albedo, n, sh) + spec, vLook) + glowC;
