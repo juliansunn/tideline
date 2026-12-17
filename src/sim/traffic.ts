@@ -695,14 +695,9 @@ class PlaneCard {
     c.addEventListener('pointermove', (e) => { this.pointer = e.pointerType === 'mouse' ? [e.clientX, e.clientY] : null; }, o);
     c.addEventListener('pointerleave', () => { this.pointer = null; }, o);
     c.addEventListener('pointerdown', (e) => { this.down = [e.clientX, e.clientY, performance.now()]; }, o);
-    c.addEventListener('pointerup', (e) => {
-      const d = this.down;
-      this.down = null;
-      if (!d) return;
-      const moved = Math.hypot(e.clientX - d[0], e.clientY - d[1]);
-      if (moved > 6 && this.following) { this.following = false; this.fill(true); } // a drag: the view is yours again
-    }, o);
-    // Taps (orbit.ts): a plane under the finger takes the tap, before the
+    c.addEventListener('pointerup', () => { this.down = null; }, o);
+    c.addEventListener('pan', () => { if (this.following) { this.following = false; this.scene.followY = null; this.fill(true); } }, o); // a drag: the view is yours again
+    // Taps (nav.ts): a plane under the finger takes the tap, before the
     // ground probe sees it (a capture listener on the target runs first).
     c.addEventListener('tap', (e) => {
       const { x, y } = (e as CustomEvent<{ x: number; y: number }>).detail;

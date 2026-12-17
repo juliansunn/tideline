@@ -1,6 +1,6 @@
 // Three.js renderer: sky, terrain, projected-grid water and the cut-away
 // walls of the region block. The camera is an orbit around a target (see
-// orbit.ts); picking ray-marches the heightmap so it matches the shader.
+// nav.ts); picking ray-marches the heightmap so it matches the shader.
 
 import * as THREE from 'three';
 import {
@@ -328,6 +328,8 @@ export class Scene {
   }
   /** Flying: the camera target is the aircraft, not the ground. */
   flying = false;
+  /** Flying: how far the view is turned from straight behind (a drag), springing back once let go. */
+  readonly flyLook = { yaw: 0, pitch: 0, held: false };
   /** Set while following live traffic: the orbit target's height (drawn units), instead of the ground's. */
   followY: number | null = null;
   /** How far the view reaches: the camera distance, or the eye's height
@@ -1479,20 +1481,6 @@ export class Scene {
     const top = e[y0 * w + x0] * (1 - tx) + e[y0 * w + x1] * tx;
     const bottom = e[y1 * w + x0] * (1 - tx) + e[y1 * w + x1] * tx;
     return top * (1 - ty) + bottom * ty;
-  }
-
-  /** Where a screen point's ray meets the level plane at height y (world units), or null above the horizon. */
-  rayToPlane(clientX: number, clientY: number, y: number): [number, number] | null {
-    this.syncCamera();
-    const rect = this.canvas.getBoundingClientRect();
-    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, 1 - ((clientY - rect.top) / rect.height) * 2);
-    const ray = new THREE.Raycaster();
-    ray.setFromCamera(ndc, this.view);
-    const { origin: o, direction: d } = ray.ray;
-    if (d.y > -1e-3) return null;
-    const s = (y - o.y) / d.y;
-    if (s < 0) return null;
-    return [o.x + d.x * s, o.z + d.z * s];
   }
 
   /** Ray-march from a screen point to the terrain or water surface. */

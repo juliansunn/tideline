@@ -15,18 +15,18 @@ function fakeScene() {
 }
 
 describe('camera rig', () => {
-  test('ground lift raises the drawn pitch but never the chosen one', () => {
+  test('taking over mid-glide carries on from the view as drawn', () => {
     const s = fakeScene(), rig = new CameraRig(s);
-    rig.lift = 0.4;
     rig.apply(0);
-    expect(s.pose!.pitch).toBeCloseTo(0.7);
-    expect(s.camera.pitch).toBe(0.3);
-    rig.lift = 0; // the ground fell away: back to the pitch you chose
-    rig.apply(16);
-    expect(s.pose!.pitch).toBeCloseTo(0.3);
-    rig.lift = 5; // capped
-    rig.apply(32);
-    expect(s.pose!.pitch).toBeCloseTo(1.45);
+    rig.easeFromHere(1000);
+    const t0 = performance.now();
+    Object.assign(s.camera, { target: [5000, 450, 0], distance: 38, yaw: 3, pitch: 0.2 });
+    rig.apply(t0 + 500);
+    const drawn = structuredClone(s.pose!);
+    rig.takeOver();
+    rig.apply(t0 + 516);
+    expect(s.pose).toEqual(drawn);
+    expect(rig.easing).toBe(false);
   });
 
   test('an ease glides from the old view to the new one, then lets go', () => {

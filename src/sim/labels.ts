@@ -79,6 +79,14 @@ export class Labels {
       e.preventDefault();
       scene.canvas.dispatchEvent(new WheelEvent('wheel', e));
     }, { passive: false });
+    const o = { capture: true, signal: this.off.signal };
+    scene.canvas.addEventListener('pointerdown', () => { this.pressed = null; }, o);
+    scene.canvas.addEventListener('tap', (e) => {
+      if (!this.pressed) return;
+      e.stopImmediatePropagation();
+      this.pressed();
+      this.pressed = null;
+    }, o);
   }
 
   /** Which tiles to show: a 3×3 block at a zoom that suits the camera's
@@ -155,15 +163,21 @@ export class Labels {
     this.tiles.delete(key);
   }
 
+  /** What a tap does if it began on a label. */
+  private pressed: (() => void) | null = null;
+  private off = new AbortController();
+
   private element(l: Label) {
     const el = document.createElement('button');
     el.type = 'button';
     el.className = `wl wl-${l.layer === 'place' ? 'place wl-' + l.kind : l.kind}`;
     el.textContent = l.name;
-    el.onclick = (e) => {
-      e.stopPropagation();
-      this.onPick({ name: l.name.replace(/^▲ /, ''), kind: l.kind, lat: l.lat, lon: l.lon });
-    };
+    const pick = () => { if (!this.scene.flying) this.onPick({ name: l.name.replace(/^▲ /, ''), kind: l.kind, lat: l.lat, lon: l.lon }); };
+    // A label is in the way of the map, not a hole in it: drags that
+    // start on one go to the canvas (nav.ts), and a tap there comes back.
+    const canvas = this.scene.canvas;
+    el.onpointerdown = (e) => { canvas.dispatchEvent(new PointerEvent('pointerdown', e)); this.pressed = pick; };
+    el.onclick = (e) => { e.stopPropagation(); if (e.detail === 0) pick(); }; // from the keyboard
     this.host.appendChild(el);
     return el;
   }
@@ -262,6 +276,7 @@ export class Labels {
   }
 
   dispose() {
+    this.off.abort();
     this.host.remove();
     this.labels.clear();
     this.tiles.clear();

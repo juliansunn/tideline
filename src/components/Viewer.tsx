@@ -269,10 +269,7 @@ function attachWorld(engine: Engine, world: World, on: {
     traffic.update();
     roads.update();
   };
-  // Grabbing the view stops a fly-to.
   const stopFlight = () => rig.cancelMove();
-  scene.canvas.addEventListener('pointerdown', stopFlight);
-  scene.canvas.addEventListener('wheel', stopFlight, { passive: true });
   if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __roads: roads });
 
   // What's still loading, for the HUD ('' once everything is in): the
@@ -380,58 +377,9 @@ function attachWorld(engine: Engine, world: World, on: {
     const [lon, lat] = far.lonLat(scene.camera.target[0], scene.camera.target[2]);
     if (Number.isFinite(lat) && Number.isFinite(lon)) on.moved(lat, lon);
   }));
-  // Keys, in the frame loop with a short ease in and out (not on/off):
-  // W A S D or the arrows move along the view, Q E turn, R F tilt, + − zoom, Shift faster.
-  const keys = new Set<string>();
-  const MOVE_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'Equal', 'Minus', 'NumpadAdd', 'NumpadSubtract', 'ShiftLeft', 'ShiftRight'];
-  const kv = { f: 0, r: 0, turn: 0, tilt: 0, zoom: 0 };
-  offs.push(engine.addFrameHook((dt) => {
-    if (scene.flying) { keys.clear(); return; } // the aircraft has the keys
-    const has = (...k: string[]) => k.some((c) => keys.has(c));
-    const want = {
-      f: (has('KeyW', 'ArrowUp') ? 1 : 0) - (has('KeyS', 'ArrowDown') ? 1 : 0),
-      r: (has('KeyD', 'ArrowRight') ? 1 : 0) - (has('KeyA', 'ArrowLeft') ? 1 : 0),
-      turn: (has('KeyE') ? 1 : 0) - (has('KeyQ') ? 1 : 0),
-      tilt: (has('KeyR') ? 1 : 0) - (has('KeyF') ? 1 : 0),
-      zoom: (has('Minus', 'NumpadSubtract') ? 1 : 0) - (has('Equal', 'NumpadAdd') ? 1 : 0),
-    };
-    const ease = 1 - Math.exp(-Math.min(0.05, dt) / 0.12);
-    let any = false;
-    for (const k of Object.keys(kv) as (keyof typeof kv)[]) {
-      kv[k] += (want[k] - kv[k]) * ease;
-      if (Math.abs(kv[k]) < 0.002) kv[k] = 0;
-      any ||= kv[k] !== 0;
-    }
-    if (!any) return;
-    const cam = scene.camera, s = Math.min(0.05, dt), fast = has('ShiftLeft', 'ShiftRight') ? 3 : 1;
-    const v = cam.distance * 0.6 * s * fast;
-    cam.target[0] += (Math.cos(cam.yaw) * kv.r - Math.sin(cam.yaw) * kv.f) * v;
-    cam.target[2] += (-Math.sin(cam.yaw) * kv.r - Math.cos(cam.yaw) * kv.f) * v;
-    cam.yaw -= kv.turn * 1.4 * s;
-    cam.pitch = Math.min(1.45, Math.max(0.08, cam.pitch + kv.tilt * 0.6 * s));
-    cam.distance = Math.min(scene.maxDistance, Math.max(120, cam.distance * Math.exp(kv.zoom * 1.6 * s)));
-  }));
-  const down = (e: KeyboardEvent) => {
-    if ((e.target as HTMLElement).closest('input, select, textarea, [role="slider"]')) return;
-    if (scene.flying || e.metaKey || e.ctrlKey || e.altKey) return;
-    if (!MOVE_KEYS.includes(e.code)) return;
-    if (e.code.startsWith('Arrow')) e.preventDefault();
-    rig.cancelMove();
-    keys.add(e.code);
-  };
-  const up = (e: KeyboardEvent) => keys.delete(e.code);
-  const blur = () => keys.clear();
-  window.addEventListener('keydown', down);
-  window.addEventListener('keyup', up);
-  window.addEventListener('blur', blur);
   const detach = () => {
     for (const off of offs) off();
-    window.removeEventListener('keydown', down);
-    window.removeEventListener('keyup', up);
-    window.removeEventListener('blur', blur);
     stopFlight();
-    scene.canvas.removeEventListener('pointerdown', stopFlight);
-    scene.canvas.removeEventListener('wheel', stopFlight);
     scene.onRender = null;
     plane.dispose();
     labels.dispose();
@@ -475,7 +423,7 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
     try { localStorage.setItem('tl-craft', id); } catch {}
   };
   const spec = craftSpec(f.craft);
-  const status = f.onGround ? 'ON GROUND' : null;
+  const status = f.crashed ? 'CRASHED' : f.onGround ? 'LANDED' : null;
   return (
     <div className="flight-hud" role="region" aria-label="Flight">
       {picking && (
@@ -502,14 +450,14 @@ function FlightHud({ f, plane }: { f: FlightState; plane: Aircraft }) {
         <div><span>{f.climbFpm > 0 ? '+' : ''}{Math.round(f.climbFpm / 50) * 50}</span><small>ft/min</small></div>
         <div className="thr"><i style={{ height: `${f.throttle * 100}%` }} /><small>speed</small></div>
       </div>
-      {status && <div className="flight-status">{status}</div>}
+      {status && <div className={`flight-status${f.crashed ? ' bad' : ''}`}>{status}</div>}
       <details className="flight-keys" open={keysOpen} onToggle={(e) => {
         const open = e.currentTarget.open;
         setKeysOpen(open);
         try { localStorage.setItem('tl-fly-keys', open ? '1' : '0'); } catch {}
       }}>
         <summary>Keys</summary>
-        <><kbd>S</kbd>/<kbd>W</kbd> nose up/down (it holds) · <kbd>A</kbd>/<kbd>D</kbd> turn · <kbd>Shift</kbd>/<kbd>Ctrl</kbd> or <kbd>1</kbd>–<kbd>0</kbd> speed ·{!spec.stall && <> <kbd>H</kbd> stop and hover ·</>} <kbd>Space</kbd> zoom · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> land here</>
+        <><kbd>S</kbd>/<kbd>W</kbd> nose up/down · <kbd>A</kbd>/<kbd>D</kbd> turn (let go: straight and level) · <kbd>R</kbd>/<kbd>F</kbd> faster/slower ·{!spec.stall && <> <kbd>H</kbd> stop and hover ·</>} <kbd>Space</kbd> boost · drag to look around · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> stop flying</>
       </details>
       <div className="flight-touch">
         <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>
