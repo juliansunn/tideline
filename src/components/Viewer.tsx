@@ -213,6 +213,7 @@ function roadNote(t: number, tz: string | undefined) {
 }
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
 type Session = {
+  deck: CloudDeck;
   layers: Record<LayerKey, { enabled: boolean }> & { traffic: Traffic };
   plane: Aircraft;
   /** Glide the camera to a place (cancels any flight in progress). */
@@ -407,7 +408,7 @@ function attachWorld(engine: Engine, world: World, on: {
     roads.dispose();
     world.dispose();
   };
-  return { layers, plane, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };
+  return { layers, deck, plane, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };
 }
 
 /** Instruments, the ride picker, controls help and a touch stick while flying. */
@@ -629,6 +630,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   const headingRef = useRef<HTMLSpanElement>(null);
   const [chromeHidden, setChromeHidden] = useState(false);
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
+  const [volume, setVolume] = useState(false);
+  const volumeRef = useRef(false);
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
   const [flying, setFlying] = useState(false);
@@ -799,6 +802,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       stream?.connect(engine.scene);
       const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); stream?.reveal(); offReady(); } });
       sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, conditions:setConditions, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
+      sessionRef.current.deck.setVolumetric(volumeRef.current);
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
       // Everything below is optional and arrives after first paint.
@@ -1073,6 +1077,15 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
                 <label className="check" title={title}>
                   <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
                 </label>
+                {k === 'clouds' && layerOn.clouds && (
+                  <label className="check sub" title="Fly through forecast clouds. Uses more GPU time.">
+                    <input type="checkbox" checked={volume} onChange={(e) => {
+                      volumeRef.current = e.target.checked;
+                      setVolume(e.target.checked);
+                      sessionRef.current?.deck.setVolumetric(e.target.checked);
+                    }} /> Volumetric clouds (experimental)
+                  </label>
+                )}
                 {k === 'roads' && layerOn.roads && s && <p className="check-note">{roadNote(s.t, engine()?.timeZone)}</p>}
                 {k === 'traffic' && layerOn.traffic && (
                   <label className="check sub" title="Draw planes larger, each in a ring, so they're easy to spot">

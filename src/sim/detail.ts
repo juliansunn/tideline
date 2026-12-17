@@ -235,14 +235,54 @@ void main() {
     far = texture(uRoofTex, vRoofUv).rgb;
     albedo = ph;
   }
+  float sh = sunShadow(vPos, n);
   vec3 glowC = vec3(0.0);
-  if (vFacade.x >= 0.0 && vFacade.y > 0.6) {
-    vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
+  vec3 spec = vec3(0.0);
+  float day = smoothstep(-0.08, 0.04, uSunDisc.y);
+  float wet = uRain * day;
+  albedo *= 1.0 - wet * (0.09 + 0.18 * max(n.y, 0.0));
+  if (wet > 0.0 && n.y > 0.45) {
+    // The smoother water film on a roof reflects more sky at grazing angles.
+    vec3 V = normalize(uEye - vPos);
+    vec3 R = reflect(-V, n);
+    float grazing = 1.0 - clamp(dot(n, V), 0.0, 1.0);
+    vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
+    spec = wet * n.y * sky * (0.05 + 0.34 * grazing * grazing * grazing);
+  }
+  // Compute derivatives before clipping the lowest row at the foundation.
+  vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
+  vec2 px = max(fwidth(cell), vec2(0.0001));
+  if (vFacade.x >= 0.0 && cell.y >= 0.0) {
     vec2 f = fract(cell);
-    float win = step(0.18, f.x) * step(f.x, 0.82) * step(0.25, f.y) * step(f.y, 0.85);
-    float aa = clamp(1.5 - 2.0 * max(fwidth(cell.x), fwidth(cell.y)), 0.0, 1.0);
+    vec2 edge = vec2(0.32, 0.30) - abs(f - vec2(0.5, 0.55));
+    vec2 coverage = clamp(edge / px + 0.5, 0.0, 1.0);
+    float win = coverage.x * coverage.y;
+    float aa = clamp(1.5 - 2.0 * max(px.x, px.y), 0.0, 1.0);
     win = mix(0.35, win, aa);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
+    if (day * aa * win > 0.0) {
+      // A narrow reveal around each pane. Fade before the frame breaks into dots.
+      float close = 1.0 - smoothstep(0.04, 0.14, max(px.x, px.y));
+      vec2 inset = clamp((edge - 0.025) / px + 0.5, 0.0, 1.0);
+      float mullion = clamp((0.012 - abs(f.x - 0.5)) / px.x + 0.5, 0.0, 1.0);
+      float glass = mix(win, inset.x * inset.y * (1.0 - mullion), close);
+      albedo *= 1.0 - day * close * (win - glass) * 0.62;
+      // Interior brightness is fixed to the room. Reflect the sky above
+      // the horizon and a much dimmer street below it, without another pass.
+      vec3 V = normalize(uEye - vPos);
+      vec3 R = reflect(-V, n);
+      float grazing = 1.0 - clamp(dot(n, V), 0.0, 1.0);
+      float fresnel = grazing * grazing * grazing * grazing * grazing;
+      float shade = hash(floor(cell) + vSeed * 91.7);
+      // Roller blinds vary in height and vanish with the frame.
+      float blind = smoothstep(0.70 - 0.32 * shade, 0.74 - 0.32 * shade, f.y) * close;
+      vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
+      vec3 env = mix(uAmbient * 0.4, sky, smoothstep(-0.12, 0.12, R.y));
+      float glint = pow(max(dot(R, uSunDisc), 0.0), 128.0) * sh * (1.0 - uCloud);
+      float k = glass * day * aa;
+      albedo = mix(albedo, vec3(0.06 + 0.09 * shade + 0.10 * blind * shade), k);
+      spec = k * (env * (0.32 + 0.50 * fresnel) + uSunColor * glint * 0.65);
+    }
     if (uNight > 0.01) {
       float share = uLit * mix(0.3, 1.7, fract(vSeed * 7.13)) * step(0.15, fract(vSeed * 3.71));
       float roomW = 1.0 + floor(fract(vSeed * 5.31) * 3.0);
@@ -256,7 +296,7 @@ void main() {
       glowC = mix(farGlow, nearGlow, aa) * uNight * 0.9;
     }
   }
-  vec3 col = mix(farLook(far), litColor(albedo, n, sunShadow(vPos, n)), vLook) + glowC;
+  vec3 col = mix(farLook(far), litColor(albedo, n, sh) + spec, vLook) + glowC;
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
