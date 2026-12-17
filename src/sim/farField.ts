@@ -175,7 +175,8 @@ void main() {
   fragColor = vec4(vH, 0.0, 0.0, 1.0);
 }`;
 
-const FS = /* glsl */ `${COMMON}
+const FS = /* glsl */ `#define NOISE_TEX
+${COMMON}
 in vec2 vUV;
 in vec3 vPos;
 in vec2 vLonLat;

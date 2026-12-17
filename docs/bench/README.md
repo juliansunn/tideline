@@ -527,3 +527,31 @@ about half of a street-level frame.
 
 The same method on the water changes above: wharf 87.5 to 61.4, beach in 6 m
 surf 106.8 to 79.5, off the wharf in 6 m surf 76.4 to 61.9 (before this ground work).
+
+### Big surf (2026-12-17)
+
+In 6 m surf at the beach the water's pixels were ~45 of ~85 ms. The shaders
+that draw the sea (water mesh, horizon rings, streaming tiles) now read their
+noise from a table (noiseLattice.ts, NOISE_TEX) instead of four sin hashes a
+sample. All three must use the same noise: they share the far sea's colour.
+
+@2x, fixed High, other work running on the laptop, median ms, old versus new
+in the same page:
+
+| View | Current viewer | runtime=stream |
+| --- | --- | --- |
+| Beach, 6 m surf | 84.5 to 72.1 | 88.2 to 76.3 |
+| Close to the surf | 74.9 to 66.2 | 66.0 to 59.0 |
+| 6 km up | 33.3 to 28.4 | 40.9 to 37.0 |
+| Wharf; offshore in 6 m surf | within noise | within noise |
+
+Tried and left out:
+
+- A denser water mesh in place of per-pixel waves: 640 cells cost 3 ms more
+  than it saved, 800 cells 10 ms more.
+- Hiding more of the seabed by the breaking limit: at the default wave
+  exaggeration the safe depth only goes from 22 to 19 m, no gain.
+- Leaving out the swell crossfade or the sky: 0 to 3 ms, within noise.
+
+What's left is spread thin over the water's shading (foam ~8 ms, the rest a few
+ms each). Antialiasing is 12 to 14 ms of this view.

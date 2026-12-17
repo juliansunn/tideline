@@ -4,6 +4,7 @@
 import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
 import { CLIP_GLSL } from './clipmap';
 import { CLOSEUP_GLSL } from './closeup';
+import { NOISE_N } from './noiseLattice';
 //
 // World space: x east (m), y up (m, vertically exaggerated), z south (m).
 // Grid row 0 is the north edge, so z = v * extentY.
@@ -99,17 +100,26 @@ bool tileHidden(vec2 uv, vec2 frag) {
   float f = uTileFade[t.y * 3 + t.x];
   return f < 0.999 && f <= hash(floor(frag)) * 0.998 + 0.001;
 }
+// A noise cell's corner values: (0,0), (1,0), (0,1), (1,1). One fetch from a
+// table (noiseLattice.ts) in the shaders that define NOISE_TEX. Those that draw
+// the sea all do, so its colour matches where the water mesh, the horizon rings
+// and the tiles meet. The terrain has no texture unit to spare for it.
+#ifdef NOISE_TEX
+uniform sampler2D uNoise;
+vec4 corners(vec2 i) { return texelFetch(uNoise, ivec2(i) & ${NOISE_N - 1}, 0); }
+#else
+vec4 corners(vec2 i) { return vec4(hash(i), hash(i + vec2(1, 0)), hash(i + vec2(0, 1)), hash(i + vec2(1, 1))); }
+#endif
 float vnoise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+  vec2 f = fract(p), u = f * f * (3.0 - 2.0 * f);
+  vec4 c = corners(floor(p));
+  return mix(mix(c.x, c.y, u.x), mix(c.z, c.w, u.x), u.y);
 }
-// vnoise's gradient in closed form: 4 hashes, where differencing it takes 16.
+// vnoise's gradient in closed form: one cell, where differencing it takes four.
 vec2 vnoiseSlope(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
-  float a = hash(i), b = hash(i + vec2(1, 0)), c = hash(i + vec2(0, 1)), d = hash(i + vec2(1, 1));
-  return du * vec2(mix(b - a, d - c, u.y), mix(c - a, d - b, u.x));
+  vec2 f = fract(p), u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+  vec4 c = corners(floor(p));
+  return du * vec2(mix(c.y - c.x, c.w - c.z, u.y), mix(c.z - c.x, c.w - c.y, u.x));
 }
 // Scales it to the strength the water's chop was tuned at (differences over 0.7).
 const float CHOP = 0.62;
@@ -1046,7 +1056,8 @@ void main() {
   gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
 }`;
 
-export const WATER_FS = /* glsl */ `${COMMON}${WAVES}${WATER_EDGE}
+export const WATER_FS = /* glsl */ `#define NOISE_TEX
+${COMMON}${WAVES}${WATER_EDGE}
 in vec2 vUV;
 in vec3 vPos;
 in vec4 vTx;

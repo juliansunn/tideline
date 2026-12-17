@@ -12,6 +12,7 @@ import { DETAIL_MAX, GroundMap } from './groundMap';
 import { Post } from './post';
 import { changedRect, seabedRect, type Rect } from './textureEdits';
 import { LakeCells } from './lakeCells';
+import { NOISE_N, noiseLattice } from './noiseLattice';
 import { Reflection } from './reflection';
 import { SunShadow, depthMaterial } from './shadows';
 import { MAP_INLAND, MAP_OCEAN } from './flood';
@@ -526,11 +527,17 @@ export class Scene {
       this.prevTex.push(makeWaveTex());
     }
 
+    const noiseTex = new THREE.DataTexture(noiseLattice(), NOISE_N, NOISE_N, THREE.RGBAFormat, THREE.UnsignedByteType);
+    noiseTex.minFilter = noiseTex.magFilter = THREE.NearestFilter;
+    noiseTex.needsUpdate = true;
+    this.disposables.push(noiseTex);
+
     // One set of uniform objects shared by every material: one update feeds all.
     this.uniforms = {
       uFloatLinear: { value: linear },
       uElev: { value: this.elevTex },
       uElevSoft: { value: this.elevTex },
+      uNoise: { value: noiseTex },
       uThinD: { value: 900 },
       uMask: { value: this.maskTex },
       uLight: { value: this.lightTex },

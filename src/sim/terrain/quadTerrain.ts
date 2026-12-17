@@ -224,7 +224,8 @@ void main() {
   ${height ? 'gl_Position = mapClip(p.xz);' : 'gl_Position = projectionMatrix * modelViewMatrix * vec4(xz.x, y * uExag - aSkirt * uSkirt - drop, xz.y, 1.0);'}
 }`;
 
-const FS = /* glsl */ `${COMMON}
+const FS = /* glsl */ `#define NOISE_TEX
+${COMMON}
 in vec2 vUV;
 in vec3 vPos;
 in float vH;
