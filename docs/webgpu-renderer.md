@@ -5,7 +5,7 @@ Keep WebGL2 for the live viewer while measuring where frame time goes. The
 per-frame simulation feeding the water mesh directly would give the renderer
 migration a concrete benefit to test.
 
-## Reproduce the final-pass check
+## Reproduce the HDR comparison
 
 From the project root with Node 24, dependencies and Chrome installed, run
 
@@ -13,18 +13,21 @@ From the project root with Node 24, dependencies and Chrome installed, run
 node --experimental-transform-types scripts/webgpu-post.mjs
 ```
 
-The script runs the actual final fragment shader from `src/sim/post.ts` on
-WebGL2 and a fullscreen WGSL triangle on WebGPU. Both sample the same 64 × 32
-half-float HDR texture and half-resolution bloom texture. Inputs sweep through
-the tone mapping knee, bright colored highlights and negative channels. Both
-passes blend bloom, compress highlights and dither the 8-bit result.
+The script loads the viewer’s `Post` class from `src/sim/post.ts` in Chrome
+and compares it with fullscreen WGSL passes. Both use identical 128 × 73
+half-float inputs. The odd height exercises rounding at each downsample.
+Two controls disable bloom or supply it directly. Two more cases build
+the full five-level pyramid with a highlight threshold and additive
+upsampling before tone mapping and dithering. One sweeps through the
+knee, negative channels and extreme highlights. The other places sparse
+glints on a dark field and checks that light reaches neighbouring pixels.
 
-On Apple hardware in local Chrome, all 4,096 pixels matched exactly in RGB
-across bloom strengths 0 and 0.12. The check allows a maximum channel error of
-one 8-bit step and a mean below 0.1 to accommodate rounding. It requires a
-WebGPU adapter and compares finite synthetic inputs in each API's native row
-order. It excludes invalid floats, bloom pyramid generation, canvas presentation,
-frame timing and the rest of the scene.
+Chrome 159 on Apple M5 matched all 37,376 RGB pixels exactly in the final
+8-bit output. The comparison allows a maximum channel error of one step
+and a mean below 0.1 for rounding. Each API uses its native row order.
+The check requires a WebGPU adapter and covers finite inputs. Intermediate
+half-float buffers, scene rendering, presentation, frame time and upload
+stalls remain unmeasured.
 
 ## What still needs engineering
 

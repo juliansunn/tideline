@@ -1,12 +1,14 @@
 // Streamed Lake Tahoe, fixed forecast and camera. Capture the final water
 // surface and compare MSAA at the same drawing-buffer size.
-// BASE=http://127.0.0.1:3197 node scripts/lake-bench.mjs check-out/tahoe
+// BASE=http://127.0.0.1:3197 node scripts/lake-bench.mjs check-out/tahoe [--gpu]
+import { profileLake } from './lake-gpu.mjs';
 import { chromium } from 'playwright-core';
 import { mkdir, writeFile } from 'node:fs/promises';
 
-const dir = process.argv[2] ?? 'check-out/tahoe';
+const gpu = process.argv.includes('--gpu');
+const dir = process.argv.slice(2).find(arg => !arg.startsWith('--')) ?? 'check-out/tahoe';
 const base = process.env.BASE ?? 'http://127.0.0.1:3000';
-const frames = Number(process.env.FRAMES ?? 60);
+const frames = Number(process.env.FRAMES ?? (gpu ? 40 : 60));
 const cover = Number(process.env.COVER ?? 22);
 if (!Number.isInteger(frames) || frames < 1 || !(cover >= 0 && cover <= 100)) throw Error('Expected positive FRAMES and COVER from 0 to 100');
 const viewport = { width: 640, height: 360 };
@@ -16,8 +18,9 @@ const browser = await chromium.launch({ channel: 'chrome', args: ['--use-angle=m
 try {
   const page = await browser.newPage({ viewport, deviceScaleFactor: 2 });
   page.on('crash', () => console.log('Browser tab crashed'));
-  page.on('pageerror', error => console.error(error.message));
-  page.on('console', m => { if (/Shader Error|GL_INVALID|VALIDATE_STATUS/.test(m.text())) console.error(m.text()); });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', m => { if (/Shader Error|GL_INVALID|VALIDATE_STATUS/.test(m.text())) errors.push(m.text()); });
   await page.route('**/v1/forecast?**', route => {
     const params = new URL(route.request().url()).searchParams;
     if (!params.get('latitude')?.includes(',')) return route.continue();
@@ -61,9 +64,18 @@ try {
       ground: s.groundWithSource(x, z), mirror: s.reflLast, time: e.t, settled: window.__tlStats.settled(),
       samples: s.post?.samples, eye: s.eye(), cloud: window.__tlDeck.mesh.visible };
   }, { ...location, cover });
+  if (errors.length) throw Error(errors[0]);
   console.log(setup);
   const report = { setup, location, viewport, chrome: browser.version(), runs: [] };
-  for (const aa of [true, false, false, true]) {
+  if (gpu) {
+    report.gpuTiming = await page.evaluate(profileLake, frames);
+    if (errors.length) throw Error(errors[0]);
+    const { wallMs, elapsedMs, samples, mirror, summary } = report.gpuTiming;
+    console.log({ wallMs, elapsedMs, samples, mirror });
+    console.table(summary);
+    await writeFile(dir + '/gpu.json', JSON.stringify(report, null, 2));
+  }
+  for (const aa of gpu ? [] : [true, false, false, true]) {
     const run = await page.evaluate(async ({ aa, frames }) => {
       const s = window.__tideline.scene, stats = window.__tlStats;
       const tick = () => new Promise(requestAnimationFrame);
@@ -104,6 +116,7 @@ try {
     }, mode);
     await writeFile(dir + '/' + mode + '.png', Buffer.from(png, 'base64'));
   }
+  if (errors.length) throw Error(errors[0]);
   const review = `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Lake Tahoe · Tideline</title>

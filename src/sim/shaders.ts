@@ -100,6 +100,38 @@ bool tileHidden(vec2 uv, vec2 frag) {
   float f = uTileFade[t.y * 3 + t.x];
   return f < 0.999 && f <= hash(floor(frag)) * 0.998 + 0.001;
 }
+// The seafloor, curved horizon rings and flat water surface can hit
+// different tiles on one ray. Test coverage where the water actually draws.
+vec2 seaUV(vec3 pos, float level) {
+  float t = (uEye.y - level * uExag) / max(uEye.y - pos.y, 0.001);
+  return mix(uEye.xz, pos.xz, t) / uExtent;
+}
+// Blend detailed water at the nearest sides and corner.
+// A tile beside a missing neighbour meets the same surface as the outer
+// window edge. As the neighbour loads, the band disappears with its fade.
+float waterTile(ivec2 t) {
+  if (any(lessThan(t, ivec2(0))) || any(greaterThan(t, ivec2(2)))) return 0.0;
+  return uTileFade[t.y * 3 + t.x];
+}
+float waterDetail(vec2 uv, float width) {
+  vec2 grid = clamp(uv * 3.0, 0.0, 2.999999);
+  ivec2 t = ivec2(grid);
+  vec2 f = fract(grid);
+  vec2 edge = min(f, 1.0 - f) * (uExtent / 3.0);
+  float own = waterTile(t);
+  if (min(edge.x, edge.y) >= width) return own;
+  ivec2 stepTo = ivec2(step(vec2(0.5), f)) * 2 - 1;
+  vec2 k = smoothstep(vec2(0.0), vec2(width), edge);
+  float x = mix(waterTile(t + ivec2(stepTo.x, 0)), 1.0, k.x);
+  float z = mix(waterTile(t + ivec2(0, stepTo.y)), 1.0, k.y);
+  float corner = mix(waterTile(t + stepTo), 1.0, max(k.x, k.y));
+  return min(min(own, corner), min(x, z));
+}
+// Keep the coarse surface behind the outermost 80 m of exposed water.
+// The curved rings and the wave grid don't rasterize the same boundary.
+bool waterCovered(vec2 uv) {
+  return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))) && waterDetail(uv, 80.0) >= 0.999;
+}
 // A noise cell's corner values: (0,0), (1,0), (0,1), (1,1). One fetch from a
 // table (noiseLattice.ts) in the shaders that define NOISE_TEX. Those that draw
 // the sea all do, so its colour matches where the water mesh, the horizon rings
@@ -407,6 +439,15 @@ float footAt(vec3 pos) {
   vec3 v = uEye - pos;
   float d = length(v);
   return d * uPixelAngle / max(abs(v.y) / d, 0.04);
+}
+// Aerial photos of the same lake can be taken on different days and
+// contain baked-in glare, boats and tile seams. Shade mapped water from
+// the same light and world coordinates at every terrain resolution.
+vec3 inlandWater(vec3 pos, vec3 V, float h) {
+  float foot = footAt(pos);
+  vec2 xz = pos.xz + uOceanOffset;
+  vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
+  return waterShade(body, rippleNormal(xz, foot), V, waterSlope2(foot), pos, foot, h);
 }
 // Same optical model on both sides of the detailed window. Water colour
 // varies over kilometres, while wind streaks affect smaller scales. These
@@ -856,6 +897,7 @@ uniform float uRunup;
 uniform float uMhhw;
 uniform sampler2D uLand; // the water map's code per grid cell (flood.ts MAP_*): 3 inland water
 uniform float uHasLand;
+uniform float uWaterEdge;
 uniform float uSeaHide; // deeper than this (m) the bed can't be seen through the water mesh; 0: it can
 out highp vec4 fragColor;
 const bool LAKES = true; // (TERRAIN_CLIP_DRY_FS leaves them out)
@@ -881,6 +923,7 @@ void main() {
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
   // Seabed under opaque water: never seen, so not shaded.
   if (uSeaHide > 0.0 && vH < uLevel - uSeaHide && softElev(vUV) < uLevel - uSeaHide && texture(uMask, vUV).r > 0.99) {
+    if (uWaterEdge > 0.0 && uEye.y > uLevel * uExag && !waterCovered(seaUV(vPos, uLevel))) discard;
     fragColor = vec4(0.01, 0.06, 0.1, 1.0);
     return;
   }
@@ -954,14 +997,10 @@ void main() {
 
   // m.r: 1 sea now, ~0.38 intertidal (dry now, reached by the sea at MHHW), 0 never reached.
   if (m.r < 0.2 && e < uLevel) col = mix(col, vec3(0.36, 0.42, 0.52), 0.45);
-  // Lakes and rivers: the photo of the water as the body, under the sky's
-  // reflection and the sun's glitter. (The sea is the water mesh's.)
-  float inland = (1.0 - smoothstep(0.2, 0.5, m.r)) * smoothstep(0.3, 0.12, slope);
-  if (LAKES && inland > 0.01) inland *= inlandAt(vUV);
-  if (LAKES && inland > 0.01) {
-    float lf = footAt(vPos);
-    vec3 lake = waterShade(col * 0.8, rippleNormal(vPos.xz, lf), normalize(uEye - vPos), waterSlope2(lf), vPos, lf, e);
-    col = mix(col, lake, smoothstep(0.3, 0.7, inland));
+  // Keep the shoreline and the flood simulation's sea mask.
+  if (LAKES && m.r < 0.5 && slope < 0.3) {
+    float inland = (1.0 - smoothstep(0.2, 0.5, m.r)) * (1.0 - smoothstep(0.12, 0.3, slope)) * inlandAt(vUV);
+    if (inland > 0.3) col = mix(col, inlandWater(vPos, normalize(uEye - vPos), e), smoothstep(0.3, 0.7, inland));
   }
   // A film of water on soaked sand mirrors the sky and catches the sun.
   if (soaked > 0.01 && rel > -0.05 && flatK > 0.0) {
@@ -1032,14 +1071,13 @@ void main() {
 // A projected grid: vertices are spread evenly over the screen and cast onto
 // the water plane, so detail goes where the camera looks (crests and lips up
 // close, cheap far away). Fragments outside the region are discarded.
-// Explore: 1 inside the window, 0 at its edge over the last WATER_EDGE_M (no edge on spot pages).
+// Match the surrounding ocean at the edge of loaded tiles (no edge on spot pages).
 const WATER_EDGE = /* glsl */ `
 uniform float uWaterEdge;
 uniform float uAerial;
 float windowEdgeK(vec2 xz) {
   if (uWaterEdge <= 0.0) return 1.0;
-  vec2 e = min(xz, uExtent - xz);
-  return smoothstep(0.0, uWaterEdge, min(e.x, e.y));
+  return waterDetail(xz / uExtent, uWaterEdge);
 }
 `;
 export const WATER_VS = /* glsl */ `${COMMON}${WAVES}${WATER_EDGE}

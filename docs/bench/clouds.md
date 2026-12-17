@@ -210,3 +210,64 @@ The drawing buffer stayed at 1,280 × 720. Bloom stayed enabled.
 The machine was busy and every block included streaming activity.
 These intervals include presentation and scheduling. They cannot
 isolate the GPU cost of MSAA or the mirror depth copy.
+
+## Tahoe GPU timing
+
+```sh
+BASE=http://127.0.0.1:3197 node scripts/lake-bench.mjs check-out/gpu --gpu
+```
+
+Chrome 159, M5 Metal, same High Tahoe view as above. Each run replays one
+streamed snapshot synchronously in 40 rotating, reversed groups. No new
+tiles can land between draws. WebGL2 elapsed queries include the HDR scene
+and its resolve at 1280 × 720 or the complete mirror draw at 480 × 270.
+They exclude postprocessing, presentation and the one-pixel target read
+after each query. Reading the target keeps the queue short. A canvas read
+left overlapping timings on this machine. Discard runs with GL errors,
+clock discontinuities or summed durations exceeding wall time by over 5%.
+
+Median paired differences in ms, with the middle 50% in parentheses.
+Each comparison changes one setting. The mirror control reuses the same
+depth texture on a fixed scene, preserving the clipped cloud rays.
+
+| Cost | Run 1 | Run 2 |
+|---|---:|---:|
+| 2× MSAA vs single sample | 1.30 (0.42 to 2.19) | 1.39 (−0.64 to 2.29) |
+| Resolving and storing MSAA depth vs colour only | 0.31 (−1.34 to 1.30) | −0.90 (−3.37 to 1.50) |
+| Mirror depth copy vs reuse | −0.11 (−1.09 to 0.74) | 1.03 (−1.01 to 3.32) |
+
+The half-float colour buffers matched bit for bit when skipping the final
+depth resolve. Both depth comparisons changed sign. Keep the live settings.
+These measurements cover a lake with experimental clouds, not the surf
+benchmark. The two snapshots had different terrain detail (z17 and z15).
+The second run included the cliff lighting change. Compare within each run.
+An earlier startup emitted a GL program error under heavy load. It did
+not recur during tracing or either recorded run. The cause is unresolved.
+
+The desktop Santa Cruz rerun also ran under load. Town detail exceeded
+30 s again. Layer / volume p95 in ms was 100 / 83.4 clear, 49.9 / 50
+storm, 116.7 / 83.4 flight and 99.9 / 83.3 reflection. Repeat on an idle
+desktop and a physical phone before comparing frame budgets.
+
+## Cliff and canopy transitions
+
+```sh
+node scripts/cliff-check.mjs check-out/cliff
+```
+
+The fixture holds the sloping mesh fixed and pans one pixel per frame to
+isolate changes in lighting. It uses the streamed land fragment shader
+with synthetic height maps. Values are RMS differences in the 8-bit green
+channel after alignment. The first comparison uses the same camera.
+
+| Previous elevation grid | Instant swap | First blended frame | Largest step during pan |
+|---|---:|---:|---:|
+| Parent (2× spacing) | 12.47 | 0.003 | 0.65 |
+| Ancestor (4× spacing) | 29.59 | 0.000 | 1.45 |
+
+Rock coverage and shading now follow the 0.6 s arrival fade. The extra
+height samples apply only while a tile arrives with different elevation
+data. A second pass writes 60 frames with two tree shapes. Nearby trees
+now pick up lighting as the crown grows. Previously the full-size crown
+still looked flat halfway through its one-second fade. Check a streamed
+flight separately for geometry, photo replacement and tree placement.

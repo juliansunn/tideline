@@ -483,8 +483,9 @@ void main() {
   float keep = clamp((share - aRank) / ${THIN_RAMP.toFixed(2)}, 0.0, 1.0);
   float px = aInst.w * aShape.z * 0.7 * grow / (uPixelAngle * dist);
   float r = length(base.xz - uEye.xz), rw = uFadeR.y - uFadeR.x;
-  // The photo's look first (FAR_LOOK), then shrinking away.
-  vLook = smoothstep(2.0, 7.0, px) * (1.0 - smoothstep(uFadeR.x - rw, uFadeR.x, r)) * smoothstep(0.5, 1.0, uFade);
+  // Keep distant trees close to the photo. Near the eye, bring shading
+  // in as the crown grows so full-size trees never appear as flat cutouts.
+  vLook = smoothstep(2.0, 7.0, px) * (1.0 - smoothstep(uFadeR.x - rw, uFadeR.x, r)) * smoothstep(0.10, 0.65, uFade);
   keep *= smoothstep(0.6, 1.6, px);
   keep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, r);
   keep *= smoothstep(0.0, 0.5, uFade);

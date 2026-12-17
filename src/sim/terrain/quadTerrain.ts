@@ -230,6 +230,13 @@ in vec2 vUV;
 in vec3 vPos;
 in float vH;
 uniform vec2 uCell;      // local metres per height texel, east and south
+uniform float uAppear;
+uniform sampler2D uParT;
+uniform vec3 uParR;
+uniform float uFrom;
+uniform sampler2D uFromT;
+uniform vec3 uFromR;
+uniform vec3 uFromA;
 uniform sampler2D uImgT;
 uniform vec3 uImgR;
 uniform float uHasImg;
@@ -245,18 +252,35 @@ const bool WATER = true;  // (DRY_FS leaves it out)
 ${SAMPLE}
 ${MASK}
 // Sea that the simulation's opaque water covers: never seen, so not shaded.
-bool underWaves(vec2 xz) {
-  if (uSeaHide <= 0.0) return false;
-  vec2 uv = xz / uExtent, edge = min(xz, uExtent - xz);
+bool underWaves(vec3 pos) {
+  if (uSeaHide <= 0.0 || uEye.y <= uLevel * uExag) return false;
+  vec2 uv = seaUV(pos, uLevel), edge = min(uv, 1.0 - uv) * uExtent;
   if (min(edge.x, edge.y) <= 0.4 * uWaterEdge) return false;
-  ivec2 t = clamp(ivec2(floor(uv * 3.0)), ivec2(0), ivec2(2));
-  return uTileFade[t.y * 3 + t.x] >= 0.999 && softElev(uv) < uLevel - uSeaHide;
+  return waterCovered(uv) && softElev(uv) < uLevel - uSeaHide;
 }
 vec3 ramp(float e) {
   if (e < 3.0) return vec3(0.74, 0.69, 0.56);
   return mix(vec3(0.40, 0.46, 0.32), vec3(0.52, 0.48, 0.40), clamp((e - 50.0) / 900.0, 0.0, 1.0));
 }
 float lum(vec3 c) { return max(c.r, max(c.g, c.b)); }
+vec3 landNormal(sampler2D heights, vec2 uv, vec2 cell) {
+  float s = 1.0 / ${TILE_PX.toFixed(1)};
+  float dx = (texE(heights, uv + vec2(s, 0.0)) - texE(heights, uv - vec2(s, 0.0))) * uExag / (2.0 * cell.x);
+  float dz = (texE(heights, uv + vec2(0.0, s)) - texE(heights, uv - vec2(0.0, s))) * uExag / (2.0 * cell.y);
+  return normalize(vec3(-dx, 1.0, -dz));
+}
+vec3 arrivingNormal(vec2 uv) {
+  vec3 n = landNormal(uElevT, uv, uCell);
+  // Match the previous tile's lighting and rock coverage while the mesh
+  // grows in. No extra height reads on settled or shared-height tiles.
+  if (uAppear <= 0.0) return n;
+  vec3 rect = uFrom > 0.5 ? vec3(uFromR.xy + uFromA.xy * uFromR.z, uFromA.z * uFromR.z) : uParR;
+  if (rect.z == uElevR.z) return n;
+  vec2 oldUV = rect.xy + vUV * rect.z;
+  vec2 cell = uCell * (uElevR.z / rect.z);
+  vec3 old = uFrom > 0.5 ? landNormal(uFromT, oldUV, cell) : landNormal(uParT, oldUV, cell);
+  return normalize(mix(n, old, uAppear));
+}
 void main() {
   if (masked(vUV)) discard;
   vec3 view = uEye - vPos;
@@ -267,17 +291,12 @@ void main() {
   vec2 w = waterAt(vUV);
   vec3 col;
   if (WATER && isSea(e, w)) {
-    if (underWaves(vPos.xz)) { fragColor = vec4(0.01, 0.06, 0.1, 1.0); return; }
+    if (underWaves(vPos)) { fragColor = vec4(0.01, 0.06, 0.1, 1.0); return; }
     col = aerialOcean(vPos, V, uLevel, 0.0);
   } else if (WATER && w.g > 0.5) {
-    float foot = footAt(vPos);
-    vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-    col = waterShade(body, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, e);
+    col = inlandWater(vPos, V, e);
   } else {
-    float s = 1.0 / ${TILE_PX.toFixed(1)};
-    float dx = (texE(uElevT, euv + vec2(s, 0.0)) - texE(uElevT, euv - vec2(s, 0.0))) * uExag / (2.0 * uCell.x);
-    float dz = (texE(uElevT, euv + vec2(0.0, s)) - texE(uElevT, euv - vec2(0.0, s))) * uExag / (2.0 * uCell.y);
-    vec3 n = normalize(vec3(-dx, 1.0, -dz));
+    vec3 n = arrivingNormal(euv);
     vec3 albedo = ramp(e);
     vec3 img = vec3(0.0);
     float has = 0.0;

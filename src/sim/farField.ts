@@ -200,11 +200,19 @@ vec3 ramp(float e) {
   return mix(vec3(0.40, 0.46, 0.32), vec3(0.52, 0.48, 0.40), clamp((e - 50.0) / 900.0, 0.0, 1.0));
 }
 void main() {
+  bool overlap = false;
   if (vLonLat.x > uHole.x && vLonLat.x < uHole.z && vLonLat.y > uHole.y && vLonLat.y < uHole.w) {
     if (uHoleIsWin < 0.5) discard;
-    vec2 wuv = vec2((vLonLat.x - uHole.x) / (uHole.z - uHole.x), (uHole.w - vLonLat.y) / (uHole.w - uHole.y));
-    ivec2 t = clamp(ivec2(floor(wuv * 3.0)), ivec2(0), ivec2(2));
-    if (uTileFade[t.y * 3 + t.x] >= 0.999) discard;
+    // The window is flat and the rings curve away beneath it. Leave a
+    // narrow overlap under water at exposed edges to cover subpixel gaps.
+    vec2 wuv = vPos.xz / uExtent;
+    if (waterTile(clamp(ivec2(wuv * 3.0), ivec2(0), ivec2(2))) >= 0.999) {
+      if (waterCovered(wuv)) {
+        if (vPos.y > uLevel * uExag || uEye.y <= uLevel * uExag) discard;
+        if (waterCovered(seaUV(vPos, uLevel))) discard;
+      }
+      overlap = true;
+    }
   }
   vec3 view = uEye - vPos;
   float dist = length(view);
@@ -218,6 +226,12 @@ void main() {
   if (e <= SEA + uRise) {
     col = aerialOcean(vPos, V, uLevel, 0.0);
   } else {
+    float lake = uHasLake > 0.5 ? texture(uRingLake, vUV).r : 0.0;
+    if (overlap && lake < 0.7) discard;
+    if (lake >= 0.7) {
+      fragColor = vec4(applyFog(inlandWater(vPos, V, e), vPos), 1.0);
+      return;
+    }
     float dx = (re(vUV + vec2(px.x, 0.0)) - re(vUV - vec2(px.x, 0.0))) * uExag / (2.0 * uRingCell.x);
     float dz = (re(vUV + vec2(0.0, px.y)) - re(vUV - vec2(0.0, px.y))) * uExag / (2.0 * uRingCell.y);
     vec3 n = normalize(vec3(-dx, 1.0, -dz));
@@ -235,12 +249,7 @@ void main() {
     float lambert = max(dot(n, uSun), 0.0);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1 * rainDarkening(step(uLevel, e));
-    // Lakes (the water map, levelled: levelLakes): the photo as the body.
-    float lake = uHasLake > 0.5 ? texture(uRingLake, vUV).r : 0.0;
-    if (lake > 0.3) {
-      float foot = footAt(vPos);
-      col = mix(col, waterShade(col * 0.8, rippleNormal(vPos.xz, foot), V, waterSlope2(foot), vPos, foot, e), smoothstep(0.3, 0.7, lake));
-    }
+    if (lake > 0.3) col = mix(col, inlandWater(vPos, V, e), smoothstep(0.3, 0.7, lake));
   }
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
