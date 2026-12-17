@@ -1,7 +1,8 @@
 # Tideline graphics handoff · 2026-12-17
 
-Start from the latest branch containing `1621bd7` (local merge into
-`perf/audit-3`). Claude's surf optimization followed in `565c6d3`.
+Start from local `main` containing the cloud merge `1f16fe5` and the
+`visual/lake-and-street` follow-up. The older `perf/audit-3` worktree
+may have independent flight work in progress.
 Check `git status -sb`, `git log -5 --oneline` and `git worktree list`
 before editing. The original `visual/atmosphere` worktree predates the surf
 optimization. Coordinate with Claude on antialiasing, streaming, shared shaders
@@ -33,22 +34,35 @@ targets and [benchmark notes](bench/README.md) for results.
 
 - [x] Clip the march to opaque depth in the HDR main view. Compare
   `check-out/final/peaks.png` with `check-out/depth/peak-msaa.png`.
-  Kept the first-hit path for the mirror and direct canvas.
+  The direct canvas retains the first-hit path.
+
+## Lake and street pass on `visual/lake-and-street`
+
+- [x] Captured slow turns above the deck and over three lake elevations.
+  Fixed the inverted reflected sky, clipped the volume between water and
+  terrain, and filtered the cloud base over long steps. See the
+  [motion notes](bench/clouds.md#lake-and-street-motion).
+- [x] Moved along a street at low sun and at night. Filtered thin window
+  bars and blinds and kept floors visible as adjacent panes merge.
+- [x] Compared wet sand, rock and foliage under fixed lighting. Added
+  sand film detail, layered rock, rain stains and leaf clusters. Matched
+  rain darkening across the ground, streamed tiles, rings and trees.
+  Local comparison and playback in `check-out/motion.html`.
 
 ## Next steps in priority order
 
 1. [ ] Repeat the matched cases on a physical phone and an idle desktop.
    Targets remain 60 fps desktop, 30 fps phone and full detail within 5 s.
-2. [ ] Check the remaining bands in slow turns and the first-hit fallback
-   over mountain lakes. Verify the depth copy on mobile GPUs before
-   considering a lower sample cap or resolution.
-3. [ ] Check for glints and aliasing in a moving oblique street view.
-   Then evaluate wet sand, rock and vegetation materials.
-4. [ ] Review Claude's latest MSAA results before changing `post.ts`. The
-   temporal prototype improved most synthetic edges but slightly worsened the
+2. [ ] Profile the mirror depth copy on mobile GPUs and inspect the final
+   rippled surface at a streamed mountain lake. Check cliffs and trees in
+   motion at tile transitions. Keep the current cloud sample caps for now.
+3. [ ] The [surf benchmark](bench/README.md) attributes 12–14 ms to
+   antialiasing at 2× High. Compare MSAA off/on at matched resolution
+   with the new materials before changing `post.ts`. The temporal
+   prototype improved most synthetic edges but slightly worsened the
    fastest upscaled pan. Test depth history, camera cuts, world shifts and
    motion masks for water, rain and clouds before enabling it live.
-5. [ ] Extend [WebGPU parity testing](webgpu-renderer.md) to sky, water and
+4. [ ] Extend [WebGPU parity testing](webgpu-renderer.md) to sky, water and
    the HDR chain. Only the final color pass has matched WebGL2 so far.
    Compare frame time and upload stalls before deciding on migration.
 

@@ -234,7 +234,7 @@ void main() {
     albedo = rockFace(vPos, n, albedo, dist);
     float lambert = max(dot(n, uSun), 0.0);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
-    col = albedo * light * 1.1;
+    col = albedo * light * 1.1 * rainDarkening(step(uLevel, e));
     // Lakes (the water map, levelled: levelLakes): the photo as the body.
     float lake = uHasLake > 0.5 ? texture(uRingLake, vUV).r : 0.0;
     if (lake > 0.3) {

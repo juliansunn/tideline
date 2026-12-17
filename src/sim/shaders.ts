@@ -162,24 +162,40 @@ float rockShare(float slope, vec3 photo) {
   float veg = smoothstep(0.01, 0.06, photo.g - max(photo.r, photo.b) * 0.97);
   return smoothstep(0.32, 0.62, slope) * (1.0 - 0.75 * veg * smoothstep(0.78, 0.5, slope)); // sheer walls: rock whatever the photo smeared down them
 }
+// Blend two fixed projections. Projecting onto the local tangent moves the
+// texture by metres when the normal changes slightly on a distant cliff.
+float rockNoise(vec2 xz, float y, float weight, float px) {
+  float a = 0.0, b = 0.0;
+  if (weight < 1.0) a = fbmAA(vec2(xz.x, y), px);
+  if (weight > 0.0) b = fbmAA(vec2(xz.y, y), px);
+  return mix(a, b, weight);
+}
 vec3 rockFace(vec3 p, vec3 n, vec3 photo, float dist) {
   float share = rockShare(1.0 - n.y, photo) * 0.9;
   if (share <= 0.0) return photo;
-  vec2 f = n.xz / max(length(n.xz), 1e-4);
-  float u = dot(p.xz, vec2(-f.y, f.x));        // across the face (m)
+  vec2 xz = p.xz + uOceanOffset;
+  float weight = smoothstep(-0.45, 0.45, abs(n.x) - abs(n.z));
   float v = p.y / max(uExag, 1.0);             // up it (m, true scale)
   float px = dist * uPixelAngle;               // metres per pixel
-  float streak = fbmAA(vec2(u * 0.09, v * 0.012), px * 0.09);
-  float fine = fbmAA(vec2(u * 0.7, v * 0.25), px * 0.7);
-  float stain = smoothstep(0.55, 0.85, fbmAA(vec2(u * 0.05, v * 0.003 + 3.1), px * 0.05));
+  float streak = rockNoise(xz * 0.09, v * 0.012, weight, px * 0.09);
+  float fine = rockNoise(xz * 1.2, v * 0.85, weight, px * 1.2);
+  float stain = smoothstep(0.51, 0.79, streak);
+  // Sediment layers follow height, with a little dip along the outcrop.
+  float strata = fbmAA(vec2((xz.x + xz.y) * 0.08, v * 0.46 + streak), px * 0.46);
+  float layer = v * 0.63 + 1.2 * streak + 0.9 * strata + 0.11 * fine;
+  float joint = abs(fract(layer) - 0.5);
+  float cracks = (1.0 - smoothstep(0.0, 0.055 + 0.3 * px, joint))
+               * smoothstep(0.42, 0.65, fine) * (1.0 - smoothstep(0.04, 0.22, px));
   float L = max(dot(photo, vec3(0.299, 0.587, 0.114)), 0.05);
   vec3 tone = photo / L;                       // the photo's hue, without its smeared light and dark
   tone.b = min(tone.b, tone.r);                // only warm casts (sandstone, iron stains): blue is shade,
   tone.g = min(tone.g, max(tone.r, tone.b));   // green the trees smeared down it
   tone = mix(vec3(1.0), clamp(tone, 0.7, 1.4), 0.45);
-  vec3 rock = vec3(0.50, 0.49, 0.46) * tone * (0.78 + 0.34 * streak + 0.16 * (fine - 0.5));
-  return mix(photo, rock * (1.0 - 0.3 * stain), share);
+  vec3 rock = vec3(0.50, 0.49, 0.46) * tone * (0.96 + 0.43 * (fine - 0.47) + 0.24 * (strata - 0.47) - 0.15 * cracks);
+  return mix(photo, rock * (1.0 - (0.24 + 0.32 * uRain) * stain), share);
 }
+// Match the ground, streamed tiles and the photo that distant trees fade into.
+float rainDarkening(float exposed) { return 1.0 - 0.22 * uRain * exposed; }
 // Cloud cover over the sky dome: fbm on a plane overhead, drifting with the wind.
 float cloudAt(vec3 r) {
   float cc = mix(uCloud, uCloudHi, uDeckOn);
@@ -907,7 +923,13 @@ void main() {
   float rel = e - uLevel;
   float runLoc = uShowSwash ? uRunup * max(m.g * 1.8, 0.3) : 0.0;
   float shoreK = max(smoothstep(0.15, 0.35, m.r), smoothstep(0.0, 0.06, m.g));
-  float ragged = shoreK > 0.0 ? (vnoise(vPos.xz * 0.3) - 0.5) * 0.3 + (vnoise(vPos.xz * 1.7) - 0.5) * 0.08 : 0.0;
+  vec2 beach = vPos.xz + uOceanOffset;
+  float ragged = 0.0;
+  if (shoreK > 0.0) {
+    float foot = footAt(vPos);
+    ragged = (vnoise(beach * 0.3) - 0.5) * 0.3 * (1.0 - smoothstep(0.8, 2.0, foot));
+    if (foot < 0.35) ragged += (vnoise(beach * 1.7) - 0.5) * 0.08 * (1.0 - smoothstep(0.14, 0.35, foot));
+  }
   float hiTide = max(uMhhw - uLevel, 0.0);
   float soaked = smoothstep(runLoc * 0.85 + 0.12, runLoc * 0.3, rel + ragged) * shoreK;
   float damp = smoothstep(hiTide + runLoc * 0.5 + 0.35, hiTide * 0.4, rel + ragged * 1.5) * shoreK;
@@ -919,7 +941,7 @@ void main() {
   vec3 light = uAmbient * (0.55 + 0.45 * ao) * (0.65 + 0.45 * sky) + uSunColor * lambert * 0.95;
   vec3 col = albedo * light * 1.1;
   // Rain darkens the ground.
-  col *= 1.0 - 0.22 * uRain * step(uLevel, e);
+  col *= rainDarkening(step(uLevel, e));
   // Night: a faint warm glow where the imagery looks built-up (the lamps
   // themselves are real ones along the roads: detail.ts).
   if (uNight > 0.05 && uUseImagery && e > 1.0) {
@@ -942,10 +964,17 @@ void main() {
     col = mix(col, lake, smoothstep(0.3, 0.7, inland));
   }
   // A film of water on soaked sand mirrors the sky and catches the sun.
-  if (soaked > 0.01 && rel > -0.05) {
+  if (soaked > 0.01 && rel > -0.05 && flatK > 0.0) {
     vec3 Vw = normalize(uEye - vPos);
-    vec3 nw = normalize(mix(n, vec3(0.0, 1.0, 0.0), 0.7));
-    float fw = 0.04 + 0.96 * pow(1.0 - max(dot(nw, Vw), 0.0), 5.0);
+    vec3 nw = mix(n, vec3(0.0, 1.0, 0.0), 0.7);
+    // Tiny ridges break up the reflection where the film is thin.
+    float foot = footAt(vPos);
+    if (foot < 0.16) {
+      float detail = 1.0 - smoothstep(0.055, 0.16, foot);
+      nw.xz += vnoiseSlope(beach * 3.6) * (0.04 - 0.026 * soaked) * detail;
+    }
+    nw = normalize(nw);
+    float fw = 0.04 + 0.96 * pow(1.0 - clamp(dot(nw, Vw), 0.0, 1.0), 5.0);
     vec3 Rw = reflect(-Vw, nw);
     float sw = max(dot(Rw, uSun), 0.0);
     col = mix(col, skyColor(Rw), fw * soaked * 0.7 * flatK);

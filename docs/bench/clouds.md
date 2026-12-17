@@ -144,3 +144,32 @@ Town detail again exceeded the 30 s wait. No physical phone connected.
 | Storm | 50 / 3 | 50 / 2 |
 | Flight | 50.1 / 9 | 50.1 / 9 |
 | Reflection | 50 / 4 | 66.6 / 16 |
+
+## Lake and street motion
+
+Local `check-out/motion.html` compares 25 frames per turn at 800 × 448
+in Chrome. The fixtures use the viewer shaders, a 48° vertical field of
+view, and synthetic geometry. The camera turns 5.16° across each sequence.
+The street camera also moves 6 m. These are visual comparisons. The earlier
+timings predate the new mirror depth copy and material work.
+
+The lake fixture shows the actual half-float reflection target upright
+before ripple distortion, with the eye 340 m above the lake. At 1,100 m
+the old depth test cut a jagged line across reflected peaks. At 1,950 m
+the mirrored eye included cloud below water. At 2,850 m the whole deck
+should be hidden, but it still appeared in the mirror. The new sky rays
+use the horizontal and vertical projection scales so the tilted far plane
+can no longer flip the sky. Each cloud interval only contributes between
+the water plane and opaque depth. Separate targets avoid reallocating on
+every switch between main and mirror. Reflections still use ten steps.
+
+At 3,000 m the hard bands across the underside of the deck softened.
+Some streaks remain near the mirror horizon. The direct canvas still
+uses first-hit depth. Volume stays optional pending device measurements.
+
+At 8° sun elevation, the glint spans several windows. The finer frames
+fade while the floor pattern persists. In the night sequence, distant
+rooms average together along each row. Static comparisons use a low
+sun over intertidal sand and matched dry and 6 mm/h views of a cliff
+and two tree shapes. Fine highlights fade at distance. The fixtures
+exclude streaming, the final HDR pass and traffic.

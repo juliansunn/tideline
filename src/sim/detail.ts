@@ -468,6 +468,7 @@ out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
 out vec3 vFar;
+out vec4 vCrown;
 out float vLook;
 void main() {
   vec4 base = modelMatrix * vec4(aInst.x, 0.0, aInst.z, 1.0);
@@ -501,6 +502,9 @@ void main() {
   vPos = w.xyz;
   vN = n;
   vCol = color * aTint;
+  // Local metres keep the foliage fixed while the tile origin moves.
+  // The crown vertices are white before tinting, the trunk is brown.
+  vCrown = vec4(position * aInst.w + aRank * 37.0, color.r);
   vFar = aTint / ${TREE_GAIN.toFixed(2)}; // the canopy's photo colour (detailBuild.ts)
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
@@ -510,12 +514,33 @@ in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
 in vec3 vFar;
+in vec4 vCrown;
 in float vLook;
 out highp vec4 fragColor;
 ${LIT}
+// Interpolate between horizontal slices so the pattern doesn't stretch
+// into stripes on the sides of the crown.
+float foliage(vec3 p) {
+  vec2 shift = vec2(19.7, 31.3);
+  vec2 q = p.xz + floor(p.y) * shift;
+  return mix(vnoise(q), vnoise(q + shift), smoothstep(0.0, 1.0, fract(p.y))) - 0.5;
+}
 void main() {
   vec3 nt = normalize(vN);
-  vec3 col = mix(farLook(vFar), litColor(vCol, nt, sunShadow(vPos, nt)), vLook);
+  float sh = sunShadow(vPos, nt);
+  vec3 nearCol = litColor(vCol, nt, sh);
+  float px = length(uEye - vPos) * uPixelAngle;
+  if (vCrown.w > 0.5 && px < 0.48 && uReflPass < 0.5) {
+    // Clusters of leaves and needles. Fade each scale before it sparkles.
+    float fade = 1.0 - smoothstep(0.2, 0.48, px);
+    float bunch = foliage(vCrown.xyz * vec3(1.25, 1.65, 1.25)) * fade;
+    if (px < 0.10) bunch += foliage(vCrown.xyz * 6.0) * 0.8 * (1.0 - smoothstep(0.04, 0.10, px));
+    nearCol *= 1.0 + 0.44 * bunch;
+    // Broad highlights on the wet, exposed tops of clusters.
+    float top = smoothstep(-0.15, 0.75, nt.y) * fade;
+    nearCol += uRain * top * (0.055 + 0.06 * bunch) * (uAmbient + uSunColor * sh * max(dot(nt, uSun), 0.0));
+  }
+  vec3 col = mix(farLook(vFar), nearCol, vLook) * rainDarkening(1.0);
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
 }`;
 
