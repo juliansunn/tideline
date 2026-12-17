@@ -804,7 +804,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, conditions:setConditions, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
       sessionRef.current.deck.setVolumetric(volumeRef.current);
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
-      if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads });
+      if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads, __tlDeck: sessionRef.current.deck });
       // Everything below is optional and arrives after first paint.
       void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
         if (m && !cancelled) setMeta((prev) => (prev ? { ...prev, sources: sources(data.tides.method, m.datum_source) } : prev));

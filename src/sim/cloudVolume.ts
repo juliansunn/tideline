@@ -26,7 +26,8 @@ in vec2 vNdc;
 uniform mat4 uInvViewProj, projectionMatrix, viewMatrix;
 uniform vec4 uBox, uOrigin;
 uniform vec2 uScale;
-uniform sampler2D uField;
+uniform sampler2D uField, uOpaqueDepth;
+uniform bool uClipClouds;
 uniform highp sampler3D uCloudNoise;
 uniform float uN, uOpacity, uAltY;
 out highp vec4 fragColor;
@@ -36,12 +37,15 @@ float cell(vec3 p) {
 }
 // Broken cumulus have a broad, fairly level base and narrow towards the
 // anvil. Measure height above the curved base as a fraction of layer depth.
-float cloudShape(vec3 p, float h, float cover) {
+float cloudShape(vec3 p, float h, float cover, float coarse) {
   // Rotate the octaves so their interpolation grids do not line up.
   const mat3 turn = mat3(0.0,0.8,0.6, -0.8,0.36,-0.48, -0.6,-0.48,0.64);
   vec3 q = turn * p;
-  float n = 0.54 * cell(p) + 0.28 * cell(q * 2.17 + 13.1)
-          + 0.18 * cell(turn * q * 4.39 + 4.7);
+  // A long step spans several of the smaller cells. Fade their
+  // deviations from the mean for both the density and the sun probe.
+  float n = 0.54 * cell(p) + 0.46 * 0.5;
+  n += (0.28 - 0.14 * coarse) * (cell(q * 2.17 + 13.1) - 0.5);
+  if (coarse < 1.0) n += 0.18 * (1.0 - coarse) * (cell(turn * q * 4.39 + 4.7) - 0.5);
   float profile = 0.22 * h * h + 0.28 * max(0.0, 1.0 - 8.0 * h);
   return n + 0.62 * (cover - 0.5) - 0.47 - profile;
 }
@@ -60,6 +64,18 @@ void main() {
   float stop = min(range, max(t.x, t.y));
   if (start >= stop) discard;
 
+  // Keep the unclipped step sequence so terrain cannot shift the noise
+  // in front of it. Shorten only the interval straddling the surface.
+  float limit = stop;
+  if (uClipClouds) {
+    float z = texelFetch(uOpaqueDepth, ivec2(gl_FragCoord.xy), 0).r;
+    if (z < 1.0) {
+      float viewZ = -projectionMatrix[3][2] / (2.0 * z - 1.0 + projectionMatrix[2][2]);
+      limit = min(stop, viewZ / (mat3(viewMatrix) * ray).z);
+      if (limit <= start) discard;
+    }
+  }
+
   vec2 uv0 = (uOrigin.xy + (uEye.xz - uOrigin.zw) * vec2(1.0,-1.0) / uScale - uBox.xy) / (uBox.zw - uBox.xy);
   vec2 duv = ray.xz * vec2(1.0,-1.0) / (uScale * (uBox.zw - uBox.xy));
   vec2 offset = uOceanOffset - uWind * (2.0 * uTime);
@@ -70,20 +86,31 @@ void main() {
   vec3 light = vec3(0.0);
   float hit = stop;
   float weightedDistance = 0.0;
-  // Quadratic spacing concentrates samples near the aircraft when inside.
+  // For steep rays, concentrate samples within the deck. Near the
+  // horizon even a small tilt moves the entry and exit by kilometres.
+  // Anchor those steps to the eye to avoid sweeping stripes across clouds.
   int count = uReflPass > 0.5 ? 10 : 24;
-  // Screen-space noise breaks up horizon bands without a moving
-  // seed (a stationary view must not sparkle). Use less at steep angles.
-  float jitter = hash(gl_FragCoord.xy);
-  float phase = mix(0.5, jitter, 0.68 * smoothstep(1200.0, 8500.0, (stop - start) / scale));
-  float prev = start;
+  // Keep a small, evenly distributed offset to hide steps. Moving a
+  // whole ray by most of a cell made distant clouds sparkle during pans.
+  float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float phase = 0.5 + (jitter - 0.5) * 0.045 * smoothstep(1200.0, 8500.0, (stop - start) / scale);
+  float grazing = 1.0 - smoothstep(0.28, 0.95, abs(ray.y));
+  // Well outside the deck (including most water reflections), start
+  // at entry so a thin distant layer still gets enough samples.
+  float outside = max(uAltY - uEye.y, uEye.y - uAltY - depth);
+  float anchor = start * smoothstep(450.0, 1250.0, outside / scale);
+  float prev = mix(start, anchor, grazing);
   for (int i = 0; i < 24; i++) {
-    if (i >= count || transmission < 0.015) break;
+    if (prev >= limit || i >= count || transmission < 0.015) break;
     float k = float(i + 1) / float(count);
-    float nextT = mix(start, stop, k * (0.17 + 0.83 * k));
-    float d = mix(prev, nextT, phase);
-    float stepM = nextT - prev;
+    float local = mix(start, stop, k * (0.17 + 0.83 * k));
+    float fixedT = anchor + k * (1650.0 + k * (7200.0 + k * k * (range - 8850.0)));
+    float nextT = mix(local, fixedT, grazing);
+    float end = min(nextT, limit);
+    float d = mix(prev, end, phase);
+    float stepM = end - prev;
     prev = nextT;
+    if (d < start || d > stop) continue;
     vec3 pos = uEye + ray * d;
     float h = (pos.y - uAltY + d*d * (1.0 - ray.y*ray.y) / 12742000.0) / depth;
     if (h <= 0.0 || h >= 1.0) continue;
@@ -95,24 +122,27 @@ void main() {
     float cover = max(f.r, f.g * 0.85);
     if (cover < 0.03) continue;
     vec3 p = vec3((pos.xz + offset) / 1550.0, 0.83 * h + 7.2);
-    float shape = cloudShape(p, h, cover);
+    float stepLength = stepM / scale;
+    float coarse = smoothstep(140.0, 950.0, stepLength);
+    float shape = cloudShape(p, h, cover, coarse);
     if (shape < -0.14) continue;
-    shape += (0.11 * (cell(p * 10.3) - 0.5) + 0.065 * (cell(p * 23.5) - 0.5))
-           * (1.0 - smoothstep(100.0, 400.0, stepM / scale));
+    if (stepLength < 400.0) {
+      shape += (0.11 * (cell(p * 10.3) - 0.5) + 0.065 * (cell(p * 23.5) - 0.5))
+             * (1.0 - smoothstep(100.0, 400.0, stepLength));
+    }
     // At the horizon a step can be over a kilometre. Soften unresolved
     // transitions and limit the optical weight of any one distant sample.
-    float coarse = smoothstep(140.0, 950.0, stepM / scale);
     float density = smoothstep(-0.045 - coarse * 0.06, 0.18 + coarse * 0.1, shape) * smoothstep(0.0, 0.06, h)
                   * (1.0 - smoothstep(0.78, 1.0, h)) * edge;
     if (density < 0.001) continue;
     float rain = smoothstep(0.3, 6.0, f.a * 25.5);
     float sh = h + 0.32 * sunUp;
-    float shade = cloudShape(p + vec3(0.27 * uSun.xz, 0.266 * sunUp), sh, cover);
+    float shade = cloudShape(p + vec3(0.27 * uSun.xz, 0.266 * sunUp), sh, cover, coarse);
     float shadow = smoothstep(-0.07, 0.17, shade) * (1.0 - smoothstep(0.75, 1.0, sh));
     float direct = (1.0 - 0.87 * shadow) * (1.0 - 0.44 * density);
     vec3 scatter = uAmbient * (0.63 + 0.46 * h) * (1.0 - 0.46 * rain)
                  + uSunColor * (0.075 + direct * (0.56 + 0.74 * forward));
-    float opticalStep = min(stepM / scale, 380.0);
+    float opticalStep = min(stepLength, 380.0);
     float absorbed = transmission * (1.0 - exp(-density * opticalStep * 0.006));
     light += scatter * absorbed;
     weightedDistance += d * absorbed;
@@ -121,8 +151,7 @@ void main() {
   }
   float alpha = 1.0 - transmission;
   if (alpha < 0.005) discard;
-  // One representative depth for the integrated layer. Opaque foreground
-  // occludes clouds without writing cloud depth over subsequent transparencies.
+  // First-hit depth also handles the canvas and reflection fallback.
   vec3 front = uEye + ray * hit;
   vec4 clip = projectionMatrix * viewMatrix * vec4(front, 1.0);
   gl_FragDepth = clamp(0.5 + 0.5 * clip.z / clip.w, 0.0, 1.0);

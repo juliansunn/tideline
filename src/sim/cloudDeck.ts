@@ -120,6 +120,7 @@ export class CloudDeck {
   private mesh: THREE.Mesh;
   private mat: THREE.RawShaderMaterial;
   private noise: THREE.Data3DTexture | null = null;
+  private depthCopy: THREE.WebGLRenderTarget | null = null;
   private tex: THREE.DataTexture | null = null;
   private grid: WeatherGrid | null = null;
   private frame: Float32Array | null = null;
@@ -140,6 +141,8 @@ export class CloudDeck {
       uniforms: {
         ...scene.shared,
         uField: { value: null },
+        uOpaqueDepth: { value: null },
+        uClipClouds: { value: false },
         uCloudNoise: { value: null },
         uN: { value: 5 },
         uBox: { value: new THREE.Vector4() },
@@ -153,7 +156,42 @@ export class CloudDeck {
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 4;
     this.mesh.visible = false;
+    this.mesh.onBeforeRender = renderer => {
+      if (this.noise) this.captureDepth(renderer);
+    };
     scene.layers.add(this.mesh);
+  }
+
+  // The transparent deck draws after opaque geometry. Resolve depth alone
+  // before marching, without reading pixels back or sampling a bound target.
+  private captureDepth(renderer: THREE.WebGLRenderer) {
+    const src = renderer.getRenderTarget();
+    const u = this.mat.uniforms;
+    u.uClipClouds.value = false;
+    // Direct canvas and the smaller oblique mirror use the first-hit test.
+    if (!src?.depthBuffer || src.stencilBuffer || u.uReflPass?.value) return;
+    const gl = renderer.getContext() as WebGL2RenderingContext;
+    // Three r187 uses a separate draw framebuffer for explicit MSAA.
+    const props = renderer.properties.get(src) as {
+      __webglFramebuffer?: WebGLFramebuffer;
+      __webglMultisampledFramebuffer?: WebGLFramebuffer;
+    };
+    const read = props.__webglMultisampledFramebuffer ?? props.__webglFramebuffer;
+    if (!read) return;
+    const { width, height } = src;
+    const dst = this.depthCopy ??= new THREE.WebGLRenderTarget(width, height, {
+      format: THREE.RedFormat, depthTexture: new THREE.DepthTexture(width, height),
+    });
+    dst.setSize(width, height);
+    renderer.setRenderTarget(dst);
+    try {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+      gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+    } finally {
+      renderer.setRenderTarget(src);
+    }
+    u.uOpaqueDepth.value = dst.depthTexture;
+    u.uClipClouds.value = true;
   }
 
   /** Swap geometry and shader together. Keep the active weather grid, clock
@@ -161,6 +199,9 @@ export class CloudDeck {
   setVolumetric(volume: boolean) {
     if (volume === !!this.noise) return;
     this.noise?.dispose();
+    this.depthCopy?.dispose();
+    this.depthCopy = null;
+    this.mat.uniforms.uOpaqueDepth.value = null;
     this.noise = volume ? cloudNoise() : null;
     this.mat.uniforms.uCloudNoise.value = this.noise;
     this.mat.vertexShader = volume ? SKY_VS : VS;
@@ -249,6 +290,7 @@ export class CloudDeck {
     this.scene.layers.remove(this.mesh);
     this.mesh.geometry.dispose();
     this.mat.dispose();
+    this.depthCopy?.dispose();
     this.noise?.dispose();
     this.tex?.dispose();
   }
