@@ -1,0 +1,72 @@
+# Tideline graphics handoff · 2026-12-17
+
+Start from the latest branch containing `1621bd7` (local merge into
+`perf/audit-3`). Claude's surf optimization followed in `565c6d3`.
+Check `git status -sb`, `git log -5 --oneline` and `git worktree list`
+before editing. The original `visual/atmosphere` worktree predates the surf
+optimization. Coordinate with Claude on antialiasing, streaming, shared shaders
+and GPU benchmark timing. Read [the performance plan](perf-plan-3.md) for
+targets and [benchmark notes](bench/README.md) for results.
+
+## In the viewer
+
+- [x] Keep browser delivery. Three.js uses WebGL2 for rendering and optional
+  WebGPU for wave calculations, with a CPU fallback.
+- [x] Improved default cloud lighting and distant detail filtering. The
+  optional volume uses a 3D noise texture, forecast grid and wind.
+  Open `/explore/36.9547,-122.0251` and choose **World settings → Layers →
+  Live clouds → Volumetric clouds (experimental)**. Clear weather or missing
+  grid data can leave the deck invisible.
+- [x] Added window reflections, frames, blinds and wet building surfaces in
+  `src/sim/detail.ts`. Typecheck and 223 tests passed at the merge with the
+  performance edits present. Chrome checks used controlled weather and buildings.
+
+## Cloud pass on `visual/cloud-pass` · based on `565c6d3`
+
+- [x] Measured the streamed viewer on desktop and a CPU-throttled proxy.
+  See [results and commands](bench/clouds.md). Full town detail missed the
+  target and the proxy shares the laptop GPU. Volume stays opt-in.
+- [x] Reduced shimmer and filtered unresolved detail for long steps. Added
+  aligned pan checks, peak views and an isolated sky cost measurement.
+- [x] Captured streamed San Francisco in daylight, low sun and darkness,
+  plus dry and wet roof views. Local comparison at `check-out/review.html`.
+
+- [x] Clip the march to opaque depth in the HDR main view. Compare
+  `check-out/final/peaks.png` with `check-out/depth/peak-msaa.png`.
+  Kept the first-hit path for the mirror and direct canvas.
+
+## Next steps in priority order
+
+1. [ ] Repeat the matched cases on a physical phone and an idle desktop.
+   Targets remain 60 fps desktop, 30 fps phone and full detail within 5 s.
+2. [ ] Check the remaining bands in slow turns and the first-hit fallback
+   over mountain lakes. Verify the depth copy on mobile GPUs before
+   considering a lower sample cap or resolution.
+3. [ ] Check for glints and aliasing in a moving oblique street view.
+   Then evaluate wet sand, rock and vegetation materials.
+4. [ ] Review Claude's latest MSAA results before changing `post.ts`. The
+   temporal prototype improved most synthetic edges but slightly worsened the
+   fastest upscaled pan. Test depth history, camera cuts, world shifts and
+   motion masks for water, rain and clouds before enabling it live.
+5. [ ] Extend [WebGPU parity testing](webgpu-renderer.md) to sky, water and
+   the HDR chain. Only the final color pass has matched WebGL2 so far.
+   Compare frame time and upload stalls before deciding on migration.
+
+## Reproduce locally
+
+Run from the repository root with Node 24, Chrome and dependencies installed.
+The last five checks run independently of the Next development server.
+
+```sh
+npm run typecheck
+npm test -- --maxWorkers=2
+node scripts/cloud-check.mjs /tmp/layer.png
+node scripts/cloud-check.mjs /tmp/volume.png --volume
+node scripts/material-check.mjs /tmp/buildings.png
+node scripts/temporal-check.mjs
+node --experimental-transform-types scripts/webgpu-post.mjs
+```
+
+The interactive comparison is local only in
+`../tideline-atmosphere/check-out/Tideline.html`. Preserve it before removing
+that worktree. The screenshot scripts above are tracked in Git.
