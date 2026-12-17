@@ -1,10 +1,7 @@
-// The camera rig. Input and controllers (orbit drag, WASD glide, the
-// aircraft) write the logical camera, scene.camera: where you asked to look.
+// The camera rig. Input and controllers (nav.ts, the aircraft) write the
+// logical camera, scene.camera: where you asked to look.
 // Once per frame the rig turns that into the pose that is drawn, scene.pose:
 //
-//  - ground clearance: a pitch lift that rises quickly when the eye would dip
-//    into a hill and relaxes back to the pitch you chose once it's clear (it
-//    never overwrites your pitch);
 //  - moves: scripted camera motion (fly-to a place), stepped in the frame
 //    loop so it never lands between frames, and cancelled by any input;
 //  - eases: when one controller hands over to another (take-off, landing),
@@ -24,13 +21,10 @@ type Snapshot = { lon: number; lat: number; y: number; distance: number; yaw: nu
 
 const smoother = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
-const MAX_PITCH = 1.45;
 
 export class CameraRig {
   private move: CameraMove | null = null;
   private ease: { from: Snapshot; t0: number; ms: number } | null = null;
-  /** Extra pitch (radians) that keeps the eye clear of the ground. */
-  lift = 0;
   private readonly drawn: OrbitCamera = { target: [0, 0, 0], yaw: 0, pitch: 0, distance: 1 };
 
   constructor(private scene: Scene) {}
@@ -43,6 +37,18 @@ export class CameraRig {
   /** Stop a scripted move where it is (any user input does this). */
   cancelMove() {
     this.move = null;
+  }
+
+  /** Input takes the view as it's drawn now: scripted moves and glides end here. */
+  takeOver() {
+    this.move = null;
+    const p = this.scene.pose, c = this.scene.camera;
+    if (!this.ease || !p) return;
+    this.ease = null;
+    c.target = [...p.target];
+    c.yaw = p.yaw;
+    c.pitch = p.pitch;
+    c.distance = p.distance;
   }
 
   get moving() {
@@ -77,7 +83,7 @@ export class CameraRig {
     d.target[2] = c.target[2];
     d.yaw = c.yaw;
     d.distance = c.distance;
-    d.pitch = Math.min(MAX_PITCH, c.pitch + this.lift);
+    d.pitch = c.pitch;
     const e = this.ease, far = s.farField;
     if (e && far) {
       const t = (nowMs - e.t0) / e.ms;

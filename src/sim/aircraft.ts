@@ -1,11 +1,13 @@
 // The rides of Fly mode: original craft built in Blender (craft.ts), all
-// flown one way: steered, not piloted. Up and down set a climb or descent
-// rate and letting go holds the height; left and right set the turn itself
-// (the bank is drawn to match) and letting go flies straight; speed holds
-// itself; hills ahead are climbed over unless you ask to go down, and the
-// ground is met gently (never a crash). Hovering craft (helicopter, air taxi,
-// saucer) go down to zero speed and hover (H). Every input eases towards its
-// target instead of jumping.
+// flown one way. The stick sets the attitude: hold it and the craft climbs,
+// dives or banks; let go and it flies straight and level. Speed is set apart
+// and holds itself, give or take what a dive adds and a climb costs. Hovering
+// craft (helicopter, air taxi, saucer) rise and sink, and stop in the air (H).
+//
+// The ground does one thing: it's there to hit. Nothing steers round hills or
+// softens a descent. Touch down level and gently to land; anything harder, or
+// water in a craft that can't float, is a crash, and a few seconds later
+// you're back in the air a little way before it.
 //
 // Position is kept in lon/lat so it stays put when the detailed window
 // re-centres under it. Heights are in drawn units (terrain × exaggeration).
@@ -16,13 +18,42 @@ import type { Scene } from './scene';
 import { KIND, craftSpec, loadCraft, type CraftId, type CraftModel, type CraftSpec } from './craft';
 
 const G = 9.81;
-/** Easy: clearance (m) kept over the ground ahead unless asked down. */
-const CLEAR = 60;
-/** Left / right: share of each craft's full-bank turn rate a full stick gives (gentle). */
-const TURN = 0.6;
-/** Up / down: steepest climb or dive (rad, ~40°) for planes, and how fast the setting moves (full range per second, per unit of stick). */
-const STEEP = 0.7;
-const SET_RATE = 1.6;
+/** Steepest climb or dive, full stick (rad, ~45°). */
+const STEEP = 0.8;
+/** Hardest touchdown (m/s into the ground) that is still a landing, and the steepest bank for one. */
+const LAND = 9, LAND_HOVER = 11, LAND_BANK = 0.45;
+/** Seconds from a crash to flying again. */
+const CRASH_S = 2.6;
+
+// The fireball of a crash: a ball that swells, reddens and thins into smoke.
+const BOOM_VS = /* glsl */ `${COMMON}
+in vec3 position;
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 modelMatrix;
+uniform float uT;
+out vec3 vPos;
+out vec3 vDir;
+void main() {
+  vDir = position;
+  float lump = 1.0 + 0.22 * sin(position.x * 5.0 + uT * 3.0) * sin(position.y * 6.0 - uT * 4.0) + 0.15 * sin(position.z * 9.0);
+  vec4 w = modelMatrix * vec4(position * lump, 1.0);
+  vPos = w.xyz;
+  gl_Position = projectionMatrix * viewMatrix * w;
+}`;
+const BOOM_FS = /* glsl */ `${COMMON}
+in vec3 vPos;
+in vec3 vDir;
+uniform float uT;
+out highp vec4 fragColor;
+void main() {
+  float facing = abs(dot(normalize(uEye - vPos), normalize(vDir)));
+  float heat = exp(-uT * 2.6);
+  vec3 smoke = vec3(0.13, 0.12, 0.11) * (uAmbient + uSunColor * 0.4);
+  vec3 col = mix(smoke, mix(vec3(1.6, 0.25, 0.03), vec3(5.0, 2.6, 0.7), facing * heat), smoothstep(0.02, 0.5, heat));
+  float a = smoothstep(0.0, 0.55, facing) * (1.0 - smoothstep(1.0, 2.5, uT)) * 0.92;
+  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), a);
+}`;
 
 const VS = /* glsl */ `${COMMON}
 in vec3 position;
@@ -125,7 +156,7 @@ export type FlightState = {
   knots: number; altFt: number; aglFt: number; climbFpm: number;
   /** the speed asked for, 0..1 of the craft's range */
   throttle: number;
-  onGround: boolean; view: 'chase' | 'cockpit'; lat: number; lon: number;
+  onGround: boolean; crashed: boolean; view: 'chase' | 'cockpit'; lat: number; lon: number;
 };
 
 const KEYS = new Set([...Array.from({ length: 10 }, (_, i) => `Digit${i}`), 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'Space', 'KeyC', 'KeyH']);
@@ -148,24 +179,23 @@ export class Aircraft {
   private y = 0;
   private q = new THREE.Quaternion();
   private vel = new THREE.Vector3();
-  // Easy mode's own state: heading, bank, climb, speed and the speed asked for.
   private heading = 0;
   private bank = 0;
-  private climbE = 0;
+  /** Climb angle (rad; planes) and climb rate (m/s). */
   private gamma = 0;
-  /** Easy: the turn rate (rad/s) and climb rate asked for (eased), seconds a landing
-   *  stays allowed after asking down, and the lean into speed changes. */
+  private rise = 0;
+  /** Turn rate (rad/s), and the lean into speed changes. */
   private turn = 0;
-  private climbWant = 0;
-  /** Up / down setting, -1..1: moved by the stick, and held where it's left
-   *  (planes: the climb angle, out to ±STEEP; hovering craft: the climb rate). */
-  private climbSet = 0;
   private exagSeen = 0;
-  private descending = 0;
   private prevSpeed = 0;
   private lean = 0;
   private rotor = 0;
   private rotorRate = 0;
+  /** Seconds since the crash, or -1; and where it flew safely of late, to carry on from. */
+  private crashT = -1;
+  private trail: { lon: number; lat: number; y: number; heading: number }[] = [];
+  private trailT = 0;
+  private boom: THREE.Mesh;
   /** Smoothed stick, -1..1 (keys ease in and out). */
   private input = { pitch: 0, roll: 0, yaw: 0 };
   private speed = 0;
@@ -178,6 +208,7 @@ export class Aircraft {
   private onGround = false;
   private camYaw = 0;
   private camPitch = 0.2;
+  private camLift = 0;
   private prop = 0;
   private spin = 0;
   private flap = 0;
@@ -208,6 +239,13 @@ export class Aircraft {
       m.matrixAutoUpdate = false;
       this.group.add(m);
     }
+    this.boom = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 4), new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3, vertexShader: BOOM_VS, fragmentShader: BOOM_FS, transparent: true, depthWrite: false, uniforms: { ...scene.shared, uT: { value: 0 } },
+    }));
+    this.boom.frustumCulled = false;
+    this.boom.renderOrder = 4;
+    this.boom.visible = false;
+    this.group.add(this.boom);
     this.group.visible = false;
     scene.layers.add(this.group);
     this.setCraft('skylark');
@@ -233,12 +271,12 @@ export class Aircraft {
       this.glass.geometry = m.glass ?? new THREE.BufferGeometry();
     }).catch(() => {});
     const sp = this.spec;
-    this.speedT = sp.cruise;
-    if (this.scene.flying) {
+    this.speedT = this.onGround ? 0 : sp.cruise;
+    if (this.scene.flying && !this.onGround) {
       this.speed = sp.cruise;
       this.vel.copy(this.forward()).multiplyScalar(sp.cruise);
-      this.scene.camera.distance = sp.cam;
     }
+    if (this.scene.flying) this.scene.camera.distance = sp.cam;
   }
 
   private forward() {
@@ -252,6 +290,7 @@ export class Aircraft {
   }
 
   private minSpeed() {
+    if (this.onGround) return 0;
     return this.spec.stall ? this.spec.stall * 1.3 : 0;
   }
 
@@ -261,18 +300,21 @@ export class Aircraft {
     if (!far || s.flying) return;
     const cam = s.camera;
     [this.lon, this.lat] = far.lonLat(cam.target[0], cam.target[2]);
-    const g = Math.max(s.groundAt(cam.target[0], cam.target[2]) ?? 0, s.level) * s.exag;
-    this.y = g + 450;
     this.heading = cam.yaw;
+    this.y = this.clearAhead(cam.target[0], cam.target[2]);
     this.q.setFromEuler(this.euler.set(0, cam.yaw, 0, 'YXZ'));
     this.speed = this.speedT = this.spec.cruise;
     this.vel.copy(this.forward()).multiplyScalar(this.speed);
-    this.bank = this.climbE = this.gamma = 0;
-    this.turn = this.climbWant = this.climbSet = this.descending = this.lean = 0;
+    this.bank = this.gamma = this.rise = this.turn = this.lean = 0;
+    this.crashT = -1;
+    this.trail = [];
+    this.trailT = 0;
+    this.exagSeen = s.exag;
+    Object.assign(s.flyLook, { yaw: 0, pitch: 0, held: false });
     this.prevSpeed = this.speed;
     this.input = { pitch: 0, roll: 0, yaw: 0 };
-    this.throttle = this.speedRange();
     this.onGround = false;
+    this.throttle = this.speedRange();
     this.camYaw = cam.yaw;
     this.camPitch = 0.2;
     this.prevDistance = cam.distance;
@@ -310,12 +352,11 @@ export class Aircraft {
     e.preventDefault();
     if (e.code === 'KeyC' && !e.repeat) this.view = this.view === 'chase' ? 'cockpit' : 'chase';
     // H: as slow as it goes (hovering craft stop and hover).
-    if (e.code === 'KeyH') { this.speedT = this.minSpeed(); this.throttle = 0; }
+    if (e.code === 'KeyH') this.speedT = this.minSpeed();
     // 1-9, 0: 10-90 %, 100 % of the speed range.
     const digit = /^Digit(\d)$/.exec(e.code);
     if (digit) {
       const f = digit[1] === '0' ? 1 : Number(digit[1]) / 10;
-      this.throttle = f;
       this.speedT = this.minSpeed() + (this.spec.max - this.minSpeed()) * f;
     }
     this.keys.add(e.code);
@@ -341,9 +382,15 @@ export class Aircraft {
     const ex = this.scene.exag;
     if (this.exagSeen && ex !== this.exagSeen) this.y *= ex / this.exagSeen;
     this.exagSeen = ex;
-    const prevY = this.y;
-    this.step(dt);
-    this.climb = (this.y - prevY) / dt;
+    if (this.crashT >= 0) {
+      this.crashT += dt;
+      this.climb = 0;
+      if (this.crashT > CRASH_S) this.again();
+    } else {
+      const prevY = this.y;
+      this.step(dt);
+      this.climb = (this.y - prevY) / dt;
+    }
     this.animate(dt);
     this.follow(dt);
   }
@@ -351,7 +398,9 @@ export class Aircraft {
   /** The surface under a local point: height (drawn units) and whether it's water. */
   private surface(x: number, z: number) {
     const s = this.scene;
-    const raw = s.groundAt(x, z);
+    // The quadtree only knows the tiles in view, and from high up the ground
+    // under the craft isn't: the simulation's heights there.
+    const raw = s.groundAt(x, z) ?? s.elevationAtWorld(x, z);
     return { h: Math.max(raw ?? 0, s.level) * s.exag, water: (raw ?? 0) <= s.level };
   }
 
@@ -360,71 +409,76 @@ export class Aircraft {
   }
 
   private step(dt: number) {
-    const far = this.scene.farField!, sp = this.spec;
+    const far = this.scene.farField!, sp = this.spec, hover = !sp.stall;
     // Keys ease in (a tap is a nudge, a hold is full), like a stick moved by hand.
     const raw = this.input;
-    // Up / down like a plane's stick: W / ↑ push the nose down, S / ↓ pull it up (as does the touch stick, pulled back).
-    raw.pitch += (clamp(this.axis(['KeyW', 'ArrowUp'], ['KeyS', 'ArrowDown']) + this.stick.pitch, -1, 1) - raw.pitch) * ease(dt, 0.08);
+    // W / ↑ push the nose down, S / ↓ pull it up (as does the touch stick, pulled back).
+    raw.pitch += (clamp(this.axis(['KeyW', 'ArrowUp'], ['KeyS', 'ArrowDown']) + this.stick.pitch, -1, 1) - raw.pitch) * ease(dt, 0.1);
     raw.roll += (clamp(this.axis(['KeyA', 'ArrowLeft'], ['KeyD', 'ArrowRight']) + this.stick.roll, -1, 1) - raw.roll) * ease(dt, 0.1);
     raw.yaw += (clamp(this.axis(['KeyQ'], ['KeyE']) + this.stick.yaw, -1, 1) - raw.yaw) * ease(dt, 0.15);
     const lo = this.minSpeed();
     this.speedT = clamp(this.speedT + this.axis(['ControlLeft', 'KeyF'], ['ShiftLeft', 'ShiftRight', 'KeyR']) * dt * (sp.max - lo) / 3, lo, sp.max);
     const want = this.keys.has('Space') ? sp.max : this.speedT;
-    // Speed holds itself: it eases to what's asked, climbs and dives don't touch it.
-    const accel = sp.arcade ? sp.max / 3 : Math.max(3, sp.max / 8);
-    this.speed += clamp((want - this.speed) * 0.8, -accel, accel) * dt;
-    this.speed = clamp(this.speed, lo, sp.max);
-    // Left / right: the turn itself, straight from the stick (no waiting for a
-    // bank to build); let go and it flies straight on. The bank is drawn to
-    // match: the coordinated one for that turn at this speed.
+    // Speed goes to what's asked; a dive adds to it and a climb costs some.
+    const accel = sp.arcade ? sp.max / 3 : Math.max(5, sp.max / 8);
+    this.speed += (clamp((want - this.speed) * 0.8, -accel, accel) - (hover ? 0 : G * 0.6 * Math.sin(this.gamma))) * dt;
+    this.speed = clamp(this.speed, lo, sp.max * 1.15);
+    // Left / right: a turn, with the bank that goes with it.
     const vTurn = Math.max(8, Math.min(this.speed, sp.cruise * 0.6, 60));
-    const turnMax = TURN * (sp.arcade ? 0.8 : (G * Math.tan(sp.bank)) / vTurn);
-    this.turn += (raw.roll * turnMax - this.turn) * ease(dt, 0.35);
+    const turnMax = sp.arcade ? 0.55 : Math.min(0.7, (G * Math.tan(sp.bank)) / vTurn);
+    this.turn += (raw.roll * turnMax * (this.onGround ? 0.5 : 1) - this.turn) * ease(dt, 0.25);
     this.heading -= (this.turn + raw.yaw * 0.3) * dt;
-    const bankFor = Math.atan((this.turn * Math.max(this.speed, 1)) / G);
-    this.bank = clamp(bankFor, -sp.bank, sp.bank);
-    // Up / down: a climb or descent rate, straight from the stick; let go and
-    // it holds its height exactly.
-    // Up / down: the stick moves a setting that stays where it's left, so the
-    // nose keeps pointing up or down until brought back (near level it snaps
-    // to level). Planes climb or dive at an angle, steep at the ends; hovering
-    // craft rise or sink at a rate (an angle means nothing stopped).
-    if (Math.abs(raw.pitch) > 0.03) this.climbSet = clamp(this.climbSet + raw.pitch * SET_RATE * dt, -1, 1);
-    else if (Math.abs(this.climbSet) < 0.15) this.climbSet = 0;
-    const hover = !sp.stall;
-    const climbMax = hover ? Math.max(sp.climb, 10) : this.speed * Math.sin(STEEP);
-    const target = hover ? this.climbSet * climbMax : this.speed * Math.sin(this.climbSet * STEEP);
-    this.climbWant += (target - this.climbWant) * ease(dt, 0.15);
-    if (this.climbSet < -0.03) this.descending = 2; // headed down: a landing is allowed (and for 2 s after)
-    else this.descending = Math.max(0, this.descending - dt);
-    const [x, z] = far.toLocal(this.lon, this.lat);
-    const h = this.speed;
-    const fx = -Math.sin(this.heading), fz = -Math.cos(this.heading);
-    const nx = x + fx * h * dt, nz = z + fz * h * dt;
-    const ground = this.surface(nx, nz).h + this.gear();
-    let climb = this.climbWant;
-    // Hills ahead: unless it's been asked down, it keeps clear of the ground
-    // over the next few seconds of its path (climbing early, not at the wall).
-    if (!this.descending && !(this.onGround && raw.pitch <= 0.2)) {
-      let floor = ground;
-      for (const t of [1.5, 3, 5]) floor = Math.max(floor, this.surface(nx + fx * h * t, nz + fz * h * t).h + this.gear());
-      floor += CLEAR * this.scene.exag;
-      if (this.y < floor) climb = Math.max(climb, Math.min((floor - this.y) * 0.8, Math.max(climbMax * 1.5, 12)));
+    this.bank = this.onGround ? 0 : clamp(Math.atan((this.turn * Math.max(this.speed, 1)) / G), -sp.bank, sp.bank);
+    // Up / down: planes climb or dive at an angle, hovering craft rise or sink at a rate.
+    if (hover) {
+      this.rise += (raw.pitch * Math.max(sp.climb, 10) - this.rise) * ease(dt, 0.3);
+      this.gamma = Math.atan2(this.rise, Math.max(this.speed, 1));
+    } else {
+      this.gamma += (raw.pitch * STEEP - this.gamma) * ease(dt, 0.35);
+      this.rise = this.speed * Math.sin(this.gamma);
     }
-    // Near the ground the descent flattens out: a touchdown, never a crash.
-    const agl = this.y - ground;
-    if (climb < 0 && agl < 30) climb = Math.max(climb, -Math.max(0.8, agl * 0.35));
-    this.y += climb * dt;
-    if (this.y <= ground) {
-      this.y = ground;
-      this.onGround = true;
-      climb = Math.max(0, climb);
-      this.climbWant = Math.max(0, this.climbWant);
-      this.climbSet = Math.max(0, this.climbSet); // landed: level again
-    } else if (this.y > ground + 0.5) this.onGround = false;
-    this.climbE = climb;
-    this.gamma = Math.atan2(climb, Math.max(h, 1));
+    const [x, z] = far.toLocal(this.lon, this.lat);
+    const h = hover ? this.speed : this.speed * Math.cos(this.gamma);
+    const fx = -Math.sin(this.heading), fz = -Math.cos(this.heading);
+    const nx = x + fx * h * dt, nz = z + fz * h * dt, gear = this.gear();
+    // Sharper ground loaded in above us: not something we flew into.
+    const here = this.surface(x, z).h + gear;
+    if (!this.onGround && this.y < here) this.y = here + 1;
+    const below = this.surface(nx, nz), ground = below.h + gear;
+    const slope = (this.surface(nx + fx * 30, nz + fz * 30).h - below.h) / 30;
+    if (this.onGround) {
+      // Rolling (or standing). Pull up with enough speed to fly again.
+      const lift = raw.pitch > 0.2 && (hover || this.speed > sp.stall);
+      if (slope > 0.5 && this.speed > 12) { this.crash(); return; }
+      if (lift) {
+        this.onGround = false;
+        this.y = ground + 0.5;
+        this.speedT = Math.max(this.speedT, hover ? 0 : sp.cruise);
+      } else {
+        this.y = ground;
+        this.gamma = this.rise = 0;
+      }
+    } else {
+      this.y += this.rise * dt;
+      if (this.y <= ground) {
+        const face = Math.max(slope, (below.h - this.surface(nx - fx * 30, nz - fz * 30).h) / 30);
+        const into = face * h - this.rise; // how fast the ground and the craft meet
+        if ((below.water && !sp.water) || into > (hover ? LAND_HOVER : LAND) || Math.abs(this.bank) > LAND_BANK) { this.crash(); return; }
+        this.y = ground;
+        this.onGround = true;
+        this.gamma = this.rise = 0;
+        this.speedT = 0; // roll out to a stop
+      }
+    }
+    const climb = this.rise;
     [this.lon, this.lat] = far.lonLat(nx, nz);
+    // Where it was each second while well clear of the ground: where a crash puts it back.
+    this.trailT += dt;
+    if (this.trailT > 1 && this.y - ground > 60) {
+      this.trailT = 0;
+      this.trail.push({ lon: this.lon, lat: this.lat, y: this.y / this.scene.exag, heading: this.heading });
+      if (this.trail.length > 8) this.trail.shift();
+    }
     // Drawn attitude. Planes: the nose a little above the path (more when slow).
     // Hovering craft lean into where they're going: nose down speeding up or fast
     // (the helicopter more, the air taxi's lift rotors give way to its pusher).
@@ -439,7 +493,37 @@ export class Aircraft {
     const wobble = sp.anim === 'saucer' ? Math.sin(this.spin * 0.3) * 0.02 : 0;
     this.q.setFromEuler(this.euler.set(pitch, this.heading, -this.bank + wobble - raw.yaw * 0.06, 'YXZ'));
     this.vel.set(fx * h, climb, fz * h);
-    this.throttle = (this.speedT - lo) / Math.max(1, sp.max - lo);
+    this.throttle = this.speedRange();
+  }
+
+  private crash() {
+    this.crashT = 0;
+    this.speed = this.turn = this.gamma = this.rise = 0;
+    this.vel.set(0, 0, 0);
+  }
+
+  /** A height to start at: 300 m over the highest ground in the first 5 km. */
+  private clearAhead(x: number, z: number) {
+    let top = -Infinity;
+    for (let d = 0; d <= 5000; d += 100) top = Math.max(top, this.surface(x - Math.sin(this.heading) * d, z - Math.cos(this.heading) * d).h);
+    return top + 300;
+  }
+
+  /** Back in the air after a crash: where it was some seconds before, high enough to clear what's ahead. */
+  private again() {
+    const s = this.scene, far = s.farField!, p = this.trail[0];
+    if (p) { this.lon = p.lon; this.lat = p.lat; this.heading = p.heading; }
+    const [x, z] = far.toLocal(this.lon, this.lat);
+    this.y = Math.max((p?.y ?? 0) * s.exag, this.clearAhead(x, z));
+    s.camera.distance = this.spec.cam;
+    this.crashT = -1;
+    this.trail = [];
+    this.onGround = false;
+    this.input = { pitch: 0, roll: 0, yaw: 0 };
+    this.bank = 0;
+    this.speed = this.speedT = this.prevSpeed = this.spec.cruise;
+    this.camYaw = this.heading;
+    s.rig.easeFromHere(900);
   }
 
   /** Propellers turn, the saucer spins, wings flap harder when climbing or speeding up. */
@@ -477,7 +561,16 @@ export class Aircraft {
       m.matrix.compose(pos, this.q, this.tmp.set(1, 1, 1));
       m.matrixWorld.copy(m.matrix);
     }
-    this.group.visible = this.view === 'chase' && !!this.model;
+    const down = this.crashT >= 0;
+    this.body.visible = this.glass.visible = this.view === 'chase' && !!this.model && !down;
+    this.boom.visible = down;
+    if (down) {
+      const t = this.crashT;
+      (this.boom.material as THREE.RawShaderMaterial).uniforms.uT.value = t;
+      this.boom.position.set(x, this.y + 2 + t * 5, z);
+      this.boom.scale.setScalar(this.spec.cam * (0.08 + 0.24 * (1 - Math.exp(-t * 3.5))));
+      this.boom.updateMatrixWorld();
+    }
     const fwd = this.forward();
     const up = this.upV.set(0, 1, 0).applyQuaternion(this.q);
     const cam = s.camera;
@@ -488,7 +581,9 @@ export class Aircraft {
     let dy = wantYaw - this.camYaw;
     dy = Math.atan2(Math.sin(dy), Math.cos(dy));
     const nose = Math.asin(clamp(dir.y, -1, 1));
-    if (this.view === 'cockpit') {
+    const look = s.flyLook;
+    if (!look.held) { const k = 1 - ease(dt, 0.35); look.yaw = Math.atan2(Math.sin(look.yaw), Math.cos(look.yaw)) * k; look.pitch *= k; }
+    if (this.view === 'cockpit' && !down) {
       this.camYaw = Math.atan2(-fwd.x, -fwd.z);
       this.camPitch = -Math.asin(clamp(fwd.y, -1, 1));
       const ahead = 60;
@@ -500,14 +595,26 @@ export class Aircraft {
     } else {
       const k = ease(dt, 0.35);
       this.camYaw += dy * k;
-      this.camPitch += (clamp(0.22 - nose * 0.6, 0.03, 1.2) - this.camPitch) * k;
+      this.camPitch += (down ? 0.35 : clamp(0.2 - nose * 0.5, -0.12, 1.2) - this.camPitch) * k;
       cam.target[0] = pos.x + up.x * 2;
       cam.target[1] = pos.y + up.y * 2;
       cam.target[2] = pos.z + up.z * 2;
       if (cam.distance > 600 || cam.distance < 10) cam.distance = this.spec.cam;
+      // A crash is watched from further back.
+      if (down) cam.distance += (Math.max(cam.distance, this.spec.cam * 2.4) - cam.distance) * ease(dt, 0.25);
     }
     cam.yaw = this.camYaw;
     cam.pitch = this.camPitch;
+    if (this.view === 'chase' || down) {
+      cam.yaw += look.yaw;
+      cam.pitch = clamp(cam.pitch + look.pitch, -0.4, 1.45);
+      // Low down, the camera looks over a rise behind instead of from inside it.
+      const r = cam.distance * Math.cos(cam.pitch);
+      const floor = this.surface(cam.target[0] + r * Math.sin(cam.yaw), cam.target[2] + r * Math.cos(cam.yaw)).h + 3;
+      const need = Math.asin(clamp((floor - cam.target[1]) / cam.distance, -1, 1));
+      this.camLift += (Math.max(0, need - cam.pitch) - this.camLift) * ease(dt, need - cam.pitch > this.camLift ? 0.06 : 0.5);
+      cam.pitch = Math.min(1.45, cam.pitch + this.camLift);
+    }
   }
 
   state(): FlightState {
@@ -522,7 +629,7 @@ export class Aircraft {
       craft: this.spec.id,
       knots: v * 1.944, altFt: (this.y / s.exag) * 3.281, aglFt: (Math.max(0, agl) / s.exag) * 3.281,
       throttle: this.throttle, climbFpm: (this.climb / s.exag) * 196.85,
-      onGround: this.onGround, view: this.view,
+      onGround: this.onGround, crashed: this.crashT >= 0, view: this.view,
       lat: this.lat, lon: this.lon,
     };
   }
@@ -532,5 +639,7 @@ export class Aircraft {
     this.scene.layers.remove(this.group);
     this.mat.dispose();
     this.glassMat.dispose();
+    this.boom.geometry.dispose();
+    (this.boom.material as THREE.Material).dispose();
   }
 }

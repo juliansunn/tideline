@@ -1,4 +1,5 @@
-// Mouse, wheel and touch controls for Scene.camera. Fires a 'tap' CustomEvent
+// Mouse, wheel and touch controls for the first view (firstView.ts), on its
+// own flat plane until the full viewer takes over (sim/nav.ts). Fires a 'tap' CustomEvent
 // on the canvas for clicks that did not drag. Returns a cleanup function.
 //
 // Moving grabs the ground: the point under the pointer stays under it (a
@@ -6,9 +7,15 @@
 // zoom toward the pointer, a drag let go of glides to a stop, and a double
 // click zooms in on the spot.
 
-import type { Scene } from './scene';
+import type { OrbitCamera } from '../sim/scene';
 
-export function attachOrbit(scene: Pick<Scene, 'canvas' | 'camera' | 'explore' | 'flying' | 'extent' | 'rayToPlane' | 'maxDistance'>, onChange?: () => void): () => void {
+type PreviewView = {
+  canvas: HTMLCanvasElement; camera: OrbitCamera; explore: boolean; flying: boolean; extent: [number, number]; maxDistance: number;
+  /** Where a screen point's ray meets the level plane at height y, or null above the horizon. */
+  rayToPlane(x: number, y: number, h: number): [number, number] | null;
+};
+
+export function attachOrbit(scene: PreviewView, onChange?: () => void): () => void {
   const canvas = scene.canvas;
   const abort = new AbortController();
   const opts = { signal: abort.signal };
