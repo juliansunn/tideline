@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { attachOrbit } from '../sim/orbit';
+import { attachOrbit } from './previewOrbit';
 import type { Scene } from '../sim/scene';
 import { texelM, xOfLon, yOfLat } from '../sim/terrain/tiles';
 import { buildingJob } from '../lib/areas';

@@ -10,7 +10,7 @@ import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
 import { surfFocus, type Focus } from './focus';
 import { surfRange } from '../lib/format';
-import { attachOrbit } from './orbit';
+import { MapNav } from './nav';
 import { FT, stockdon, tideAt, tideTrend, wetSpans } from './physics';
 import { Scene, type Quality } from './scene';
 import { moonPhase } from './astro';
@@ -329,7 +329,8 @@ export class Engine {
     this.chart.lat = this.lat;
     this.chart.lon = this.lon;
 
-    this.cleanups.push(attachOrbit(scene));
+    this.nav = new MapNav(scene);
+    this.cleanups.push(() => this.nav.dispose());
     const onTap = (e: Event) => {
       const { x, y } = (e as CustomEvent<{ x: number; y: number }>).detail;
       this.probe(x, y);
@@ -536,7 +537,8 @@ export class Engine {
     }
     const ru = s.shared.uRelief as { value: number };
     ru.value += (this.relief - ru.value) * (1 - Math.exp(-Math.min(dt, 0.1) / 1.5));
-    if (!this.autoExag) return;
+    // Hills must not grow or shrink under the hand that's moving the view.
+    if (!this.autoExag || this.nav.busy(nowMs)) return;
     const d = this.exagGoal - s.exag;
     if (Math.abs(d) < 0.003) { if (s.exag !== this.exagGoal) s.exag = this.exagGoal; }
     else s.exag += d * (1 - Math.exp(-Math.min(dt, 0.1) / 1.5));
@@ -1273,93 +1275,8 @@ export class Engine {
   every(ms: number, run: () => void) {
     return this.jobs.every(ms, run);
   }
-  private camGround: number | null = null;
-  private camFloor: number | null = null;
-  /** Moving at a fixed altitude (see followGround); off: the view rides the ground. */
-  fixedAltitude = true;
-  private lastXZ: [number, number] | null = null;
-  private stillFor = 0;
-  private anchored = false;
-
-  /** Keep the orbit target on the ground and the eye above it, smoothly:
-   *  the target height follows the ground averaged over a patch that grows
-   *  with the camera distance (from high up, bumps don't move the view), and
-   *  eases there instead of snapping. The eye's floor rises quickly and
-   *  sinks slowly, so crossing a ridge doesn't make the view bob. The floor
-   *  lifts the drawn pitch (CameraRig.lift), never the pitch you chose, so
-   *  the view settles back once the ground falls away. */
-  private followGround(dt: number) {
-    const scene = this.scene, cam = scene.camera, exag = scene.exag;
-    // A continental parent can be hundreds of metres too high on a coast.
-    // Fixed-altitude mode would retain that error for the entire visit.
-    // Use the simulation DEM (initially the local sketch) inside its window.
-    const at = (x: number, z: number) => {
-      const dem = scene.streaming && scene.quadTerrain ? scene.elevationAtWorld(x, z) : null;
-      return Math.max(dem ?? scene.groundAt(x, z) ?? 0, this.level);
-    };
-    const ease = (cur: number | null, want: number, tau: number) => (cur === null || dt <= 0 ? want : cur + (want - cur) * (1 - Math.exp(-dt / tau)));
-    const [tx, , tz] = cam.target;
-    const r = Math.min(cam.distance * 0.15, 4000);
-    const g = (at(tx, tz) * 2 + at(tx + r, tz) + at(tx - r, tz) + at(tx, tz + r) + at(tx, tz - r)) / 6;
-    const first = this.camGround === null;
-    this.camGround = ease(this.camGround, g * exag, 0.3);
-    // Moving (drag, keys, glide) holds the eye's altitude: the target's height
-    // stays put instead of following the ground, so hills passing below don't
-    // bob the view. Stopped, the target settles back onto the ground under
-    // the middle of the view without the eye moving (anchor). Scripted moves
-    // (fly-to a place) and hand-over glides still ride the ground.
-    const moved = this.lastXZ !== null && Math.hypot(tx - this.lastXZ[0], tz - this.lastXZ[1]) > 1e-3;
-    this.lastXZ = [tx, tz];
-    this.stillFor = moved ? 0 : this.stillFor + dt;
-    if (moved) this.anchored = false;
-    const hold = this.fixedAltitude && !first && !scene.rig.moving && !scene.rig.easing;
-    if (scene.followY !== null) cam.target[1] = scene.followY;
-    else if (!scene.flying) {
-      if (!hold) { cam.target[1] = this.camGround; this.anchored = true; }
-      else if (this.stillFor > 0.25 && !this.anchored) this.anchored = this.anchor();
-    }
-    // The eye: the highest ground near it, plus a margin.
-    const [ex, ey, ez] = Scene.eyeOf(cam);
-    const m = 80;
-    const under = Math.max(at(ex, ez), at(ex + m, ez), at(ex - m, ez), at(ex, ez + m), at(ex, ez - m)) * exag + (scene.flying ? 4 : 60);
-    this.camFloor = ease(this.camFloor, under, this.camFloor !== null && under > this.camFloor ? 0.12 : 0.8);
-    if (hold && !scene.flying && scene.followY === null) {
-      // Holding altitude: a ridge ahead raises it (quickly) instead of tilting the view.
-      scene.rig.lift = 0;
-      if (ey < this.camFloor) cam.target[1] += (this.camFloor - ey) * (1 - Math.exp(-dt / 0.12));
-      return;
-    }
-    const need = ey < this.camFloor ? Math.asin(Math.min(1, (this.camFloor - cam.target[1]) / cam.distance)) : -Infinity;
-    scene.rig.lift = Math.max(0, need - cam.pitch);
-  }
-
-  /** Put the orbit target on the ground where the view's centre meets it,
-   *  keeping the eye and the direction of view exactly where they are (only
-   *  the target and distance change, so nothing on screen moves). False if
-   *  the view's centre doesn't reach the ground (sky, horizon). */
-  private anchor(): boolean {
-    const scene = this.scene, cam = scene.camera, exag = scene.exag;
-    const [ex, ey, ez] = Scene.eyeOf(cam);
-    const dx = cam.target[0] - ex, dy = cam.target[1] - ey, dz = cam.target[2] - ez, L = Math.hypot(dx, dy, dz) || 1;
-    const ux = dx / L, uy = dy / L, uz = dz / L;
-    if (uy > -0.01) return true; // looking level or up: nothing to land on
-    const above = (t: number) => ey + uy * t - Math.max(scene.groundAt(ex + ux * t, ez + uz * t) ?? 0, this.level) * exag;
-    const far = Math.min(scene.maxDistance, (ey - (this.level - 50) * exag) / -uy);
-    let t0 = 0, t1 = -1;
-    for (let t = Math.max(20, L * 0.02); t <= far; t *= 1.06) {
-      if (above(t) <= 0) { t1 = t; break; }
-      t0 = t;
-    }
-    if (t1 < 0) return true;
-    for (let i = 0; i < 24; i++) { const m = (t0 + t1) / 2; if (above(m) > 0) t0 = m; else t1 = m; }
-    const d = Math.max(120, Math.min(scene.maxDistance, t1));
-    cam.target[0] = ex + ux * d;
-    cam.target[1] = ey + uy * d;
-    cam.target[2] = ez + uz * d;
-    cam.distance = d;
-    this.lastXZ = [cam.target[0], cam.target[2]];
-    return true;
-  }
+  /** Moving around the map by hand (nav.ts). */
+  readonly nav: MapNav;
 
   private frame = (nowMs: number) => {
     const dt = Math.min(0.1, Math.max(0, (nowMs - this.prev) / 1000));
@@ -1398,8 +1315,9 @@ export class Engine {
     this.govern(nowMs);
     this.jobRan = this.jobs.tick(nowMs);
     for (const h of this.hooks) h(dt);
+    this.nav.update(dt);
     scene.rig.stepMove(nowMs);
-    this.followGround(dt);
+    this.nav.settle(dt, nowMs);
     scene.rig.apply(nowMs);
 
     this.updateFlood();

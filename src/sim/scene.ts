@@ -1,6 +1,6 @@
 // Three.js renderer: sky, terrain, projected-grid water and the cut-away
 // walls of the region block. The camera is an orbit around a target (see
-// orbit.ts); picking ray-marches the heightmap so it matches the shader.
+// nav.ts); picking ray-marches the heightmap so it matches the shader.
 
 import * as THREE from 'three';
 import {
@@ -330,6 +330,8 @@ export class Scene {
   }
   /** Flying: the camera target is the aircraft, not the ground. */
   flying = false;
+  /** Flying: how far the view is turned from straight behind (a drag), springing back once let go. */
+  readonly flyLook = { yaw: 0, pitch: 0, held: false };
   /** Set while following live traffic: the orbit target's height (drawn units), instead of the ground's. */
   followY: number | null = null;
   /** How far the view reaches: the camera distance, or the eye's height
@@ -1585,7 +1587,7 @@ export class Scene {
     return top * (1 - ty) + bottom * ty;
   }
 
-  /** Where a screen point's ray meets the level plane at height y (world units), or null above the horizon. */
+  /** Where a screen point's ray meets the level plane at height y (world units), or null above the horizon. For the benches (scripts/). */
   rayToPlane(clientX: number, clientY: number, y: number): [number, number] | null {
     this.syncCamera();
     const rect = this.canvas.getBoundingClientRect();

@@ -17,7 +17,7 @@ function world(ground = 50) {
   const s = {
     shared: {}, layers: new THREE.Group(), flying: false, exag: 1, level: 0,
     camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: 0.4, distance: 3000 },
-    rig: { cancelMove() {}, easeFromHere() {} },
+    rig: { cancelMove() {}, easeFromHere() {} }, flyLook: { yaw: 0, pitch: 0, held: false },
     farField: { lonLat: (x: number, z: number) => [x, z], toLocal: (lon: number, lat: number) => [lon, lat] },
     groundAt: () => ground,
   };
@@ -41,31 +41,86 @@ describe('flight', () => {
     }
   });
 
-  it('diving at the ground lands gently', () => {
-    const a = new Aircraft(world());
-    a.start();
-    a.stick = { pitch: -1, roll: 0, yaw: 0 }; // pushed: descend
-    fly(a, 90);
-    const f = a.state();
-    expect(f.onGround).toBe(true);
-    expect(f.aglFt).toBeLessThan(1);
+  it('diving into the ground is a crash, then it flies again above it', () => {
+    for (const c of CRAFTS.filter((k) => k.stall)) {
+      const a = new Aircraft(world());
+      a.setCraft(c.id);
+      a.start();
+      a.stick = { pitch: -1, roll: 0, yaw: 0 };
+      let t = 0;
+      while (!a.state().crashed && t < 60) { a.update(1 / 60); t += 1 / 60; }
+      expect(a.state().crashed, c.id).toBe(true);
+      a.stick = { pitch: 0, roll: 0, yaw: 0 };
+      fly(a, 4);
+      const f = a.state();
+      expect(f.crashed, c.id).toBe(false);
+      expect(f.aglFt / 3.281, c.id).toBeGreaterThan(200);
+      expect(f.knots / 1.944, c.id).toBeCloseTo(c.cruise, 0);
+    }
   });
 
-  it('up / down is held where it is left, steep, and taps back to level', () => {
+  it('a level, gentle touchdown lands, rolls to a stop, and takes off again', () => {
+    const a = new Aircraft(world());
+    a.start();
+    a.nudgeSpeed(-1);
+    a.stick = { pitch: -0.25, roll: 0, yaw: 0 };
+    fly(a, 120);
+    a.stick = { pitch: 0, roll: 0, yaw: 0 };
+    fly(a, 20);
+    expect(a.state().onGround).toBe(true);
+    expect(a.state().knots).toBeLessThan(2);
+    a.nudgeSpeed(1);
+    fly(a, 12);
+    a.stick = { pitch: 0.6, roll: 0, yaw: 0 };
+    fly(a, 5);
+    expect(a.state().onGround).toBe(false);
+    expect(a.state().crashed).toBe(false);
+    expect(a.state().aglFt).toBeGreaterThan(100);
+  });
+
+  it('water: floats land on it, wheels crash', () => {
+    for (const [id, crashed] of [['pelican', false], ['skylark', true]] as const) {
+      const a = new Aircraft(world(-5));
+      a.setCraft(id);
+      a.start();
+      a.nudgeSpeed(-1);
+      a.stick = { pitch: -0.25, roll: 0, yaw: 0 };
+      let t = 0;
+      while (!a.state().crashed && !a.state().onGround && t < 120) { a.update(1 / 60); t += 1 / 60; }
+      expect(a.state().crashed, id).toBe(crashed);
+    }
+  });
+
+  it('holds its height over hills: the ground below never moves it', () => {
+    const s = world(0);
+    (s as unknown as { groundAt: (x: number, z: number) => number }).groundAt = (_x, z) => 200 + 190 * Math.sin(z / 300);
+    const a = new Aircraft(s);
+    a.start();
+    const y0 = a.state().altFt;
+    for (let t = 0; t < 60; t += 1 / 60) { a.update(1 / 60); expect(Math.abs(a.state().altFt - y0)).toBeLessThan(1); }
+  });
+
+  it('sharper ground loading in above the craft lifts it, without a crash', () => {
+    let g = 0;
+    const s = world(0);
+    (s as unknown as { groundAt: () => number }).groundAt = () => g;
+    const a = new Aircraft(s);
+    a.start();
+    g = 600;
+    fly(a, 1);
+    expect(a.state().crashed).toBe(false);
+    expect(a.state().aglFt).toBeGreaterThan(0);
+  });
+
+  it('let go of a climb and it levels off', () => {
     const a = new Aircraft(world(0));
     a.start();
-    const up = () => { const f0 = a.state(); fly(a, 2); return (a.state().altFt - f0.altFt) / 3.281 / 2; };
-    a.stick = { pitch: 1, roll: 0, yaw: 0 }; // pulled back: up
-    fly(a, 2);
+    a.stick = { pitch: 1, roll: 0, yaw: 0 };
+    fly(a, 3);
+    expect(a.state().climbFpm / 196.85).toBeGreaterThan(20);
     a.stick = { pitch: 0, roll: 0, yaw: 0 };
-    fly(a, 2);
-    const climbing = up();
-    expect(climbing).toBeGreaterThan(15); // still climbing hands off, and steeply (m/s)
-    a.stick = { pitch: -1, roll: 0, yaw: 0 }; // pushed: back towards level
-    fly(a, 0.6);
-    a.stick = { pitch: 0, roll: 0, yaw: 0 };
-    fly(a, 2);
-    expect(Math.abs(up())).toBeLessThan(1);
+    fly(a, 3);
+    expect(Math.abs(a.state().climbFpm / 196.85)).toBeLessThan(0.5);
   });
 
   it('a held turn comes back level when let go', () => {
@@ -80,7 +135,7 @@ describe('flight', () => {
     expect(Math.abs(e.z)).toBeLessThan(0.03);
   });
 
-  it('a full-stick circle takes 10-40 s for every craft (gentle, never sluggish)', () => {
+  it('a full-stick circle takes 8-30 s for every craft', () => {
     for (const c of CRAFTS) {
       const a = new Aircraft(world(0));
       a.setCraft(c.id);
@@ -90,27 +145,21 @@ describe('flight', () => {
       const h0 = h.heading;
       let t = 0;
       while (t < 60 && Math.abs(h.heading - h0) < Math.PI * 2) { a.update(1 / 60); t += 1 / 60; }
-      expect(t, c.id).toBeGreaterThan(10);
-      expect(t, c.id).toBeLessThan(40);
+      expect(t, c.id).toBeGreaterThan(8);
+      expect(t, c.id).toBeLessThan(30);
     }
   });
 
-  it('hands off toward a hill, it climbs over it on its own', () => {
-    for (const id of ['skylark', 'swift', 'chopper'] as const) {
-      // A 400 m ridge 3-4 km ahead along the start heading (-z).
-      const s = world(0);
-      (s as unknown as { groundAt: (x: number, z: number) => number }).groundAt = (_x, z) => (z < -3000 && z > -4000 ? 400 : 0);
-      const a = new Aircraft(s);
-      a.setCraft(id);
-      a.start(); // 450 m up
-      let lowest = Infinity;
-      for (let t = 0; t < 120; t += 1 / 60) {
-        a.update(1 / 60);
-        const f = a.state();
-        lowest = Math.min(lowest, f.aglFt / 3.281);
-      }
-      expect(lowest, id).toBeGreaterThan(20);
-    }
+  it('flying into a hill is a crash: nothing steers round it', () => {
+    const s = world(0);
+    (s as unknown as { groundAt: (x: number, z: number) => number }).groundAt = (_x, z) => (z < -6000 && z > -8000 ? 900 : 0);
+    const a = new Aircraft(s);
+    a.start(); // toward -z, clear of the first 5 km only
+    let crashed = false;
+    for (let t = 0; t < 150 && !crashed; t += 1 / 60) { a.update(1 / 60); crashed = a.state().crashed; }
+    expect(crashed).toBe(true);
+    fly(a, 3);
+    expect(a.state().altFt / 3.281).toBeGreaterThan(1100); // back above the hill
   });
 
   it('the hovering craft stop, hover in place, and set down gently', () => {
