@@ -104,6 +104,15 @@ float vnoise(vec2 p) {
   vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
 }
+// vnoise's gradient in closed form: 4 hashes, where differencing it takes 16.
+vec2 vnoiseSlope(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+  float a = hash(i), b = hash(i + vec2(1, 0)), c = hash(i + vec2(0, 1)), d = hash(i + vec2(1, 1));
+  return du * vec2(mix(b - a, d - c, u.y), mix(c - a, d - b, u.x));
+}
+// Scales it to the strength the water's chop was tuned at (differences over 0.7).
+const float CHOP = 0.62;
 float fbm(vec2 p) {
   float s = 0.0, a = 0.5;
   for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; }
@@ -362,9 +371,7 @@ vec3 rippleNormal(vec2 xz, float foot) {
     vec2 drift = uWind * 0.03 + vec2(0.12, 0.08);
     vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
     vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
-    const float ep = 0.35;
-    vec2 g1 = vec2(vnoise(p1 + vec2(ep, 0)) - vnoise(p1 - vec2(ep, 0)), vnoise(p1 + vec2(0, ep)) - vnoise(p1 - vec2(0, ep)));
-    vec2 g2 = vec2(vnoise(p2 + vec2(ep, 0)) - vnoise(p2 - vec2(ep, 0)), vnoise(p2 + vec2(0, ep)) - vnoise(p2 - vec2(0, ep)));
+    vec2 g1 = vnoiseSlope(p1) * CHOP, g2 = vnoiseSlope(p2) * CHOP;
     g += (g1 + 0.5 * g2) * a;
   }
   return normalize(vec3(g.x, 1.0, g.y));
@@ -493,6 +500,9 @@ const float SPREAD_DIR = 0.08;
 const float SET_RATIO = 0.6;
 const float SET_A1 = 1.0 / sqrt(0.5 * (1.0 + SET_RATIO * SET_RATIO));
 const float TAU = 6.2831853;
+// Waves at least this many water-grid cells long are smooth enough to
+// interpolate between its vertices.
+const float FINE_CELLS = 8.0;
 
 vec4 waveTexel(sampler2D s, vec2 uv, vec2 off) {
   uv += off;
@@ -554,6 +564,7 @@ struct Surf {
   float lip;
   float off;   // offshore wind on breaking waves (+ grooms faces, blows spray back), onshore (−) roughs them up
   float spray; // spray blown back off the lips by an offshore wind
+  float fine;  // > 0 where it changes too fast to interpolate between water vertices (see WATER_FS)
 };
 
 void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz, float depth, vec4 grid, float wt) {
@@ -578,6 +589,7 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   // geometry does, so breakers still read where the mesh can't draw them.
   float shade = smoothstep(1.0, 2.5, L / max(spacing, 0.01));
   if (shade <= 0.0) return;
+  if (L < spacing * FINE_CELLS) s.fine = 1.0;
   float hReal = sw.x * shoal(w, k, d) * kr;
   vec2 off = uSwellDir[i];
   // Deep-water wavenumber, not the local one: xz is kilometres from the
@@ -600,6 +612,7 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
   float br = smoothstep(0.62, 0.95, ratio);       // breaking now
   float sb = smoothstep(0.9, 1.5, hReal / hb);    // inside the surf zone: bore
   float plunge = br * (1.0 - sb);
+  if (ratio > 0.4 || hReal > 0.6 * hb) s.fine = 1.0; // breaking, or about to
   float wx = uWaveExag * lod * wt;
   float av = capped * wx * uExag;
   // Cells per wavelength along the travel direction: how much shape the mesh can carry.
@@ -660,7 +673,7 @@ void addSwell(inout Surf s, sampler2D tex, vec2 texOff, int i, vec2 uv, vec2 xz,
 
 // grid: (direction away from the eye, spacing across it, spacing along it), metres.
 Surf waves(vec2 uv, vec2 xz, float depth, vec4 grid) {
-  Surf s = Surf(vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  Surf s = Surf(vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
   float cur = uFade;
   // Shoaling and breaking see the seabed smoothed over ~8 m: in the surf
   // zone a wave's height is capped by the depth under it, so lidar noise and
@@ -978,7 +991,14 @@ uniform mat4 modelViewMatrix;
 uniform mat4 uInvViewProj;
 out vec2 vUV;
 out vec3 vPos;
+// The surface here, for the pixels between (WATER_FS).
+out vec4 vTx; // tx, crest
+out vec4 vTz; // tz, steep
+out float vFine;
 void main() {
+  vTx = vec4(1.0, 0.0, 0.0, 0.0);
+  vTz = vec4(0.0, 0.0, 1.0, 0.0);
+  vFine = 1.0;
   vec2 ndc = (aUV * 2.0 - 1.0) * 1.12;
   vec4 a = uInvViewProj * vec4(ndc, -1.0, 1.0);
   vec4 b = uInvViewProj * vec4(ndc, 1.0, 1.0);
@@ -999,7 +1019,13 @@ void main() {
     // The smoothed bed (see waves()): raw lidar at the waterline is speckled
     // with water-surface returns, and every depth-driven fade picked that up.
     float depth = uLevel - softElev(uv);
-    if (depth > 0.0) pos += waves(uv, pos.xz, depth, gridAt(pos)).disp * windowEdgeK(pos.xz);
+    if (depth > 0.0) {
+      Surf s = waves(uv, pos.xz, depth, gridAt(pos));
+      pos += s.disp * windowEdgeK(pos.xz);
+      vTx = vec4(s.tx, s.crest);
+      vTz = vec4(s.tz, s.steep);
+      vFine = depth < 3.0 ? 1.0 : s.fine;
+    }
   }
   vUV = uv;
   vPos = pos;
@@ -1009,6 +1035,9 @@ void main() {
 export const WATER_FS = /* glsl */ `${COMMON}${WAVES}${WATER_EDGE}
 in vec2 vUV;
 in vec3 vPos;
+in vec4 vTx;
+in vec4 vTz;
+in float vFine;
 uniform sampler2D uMask;
 uniform float uChop;
 out highp vec4 fragColor;
@@ -1036,8 +1065,16 @@ void main() {
       return;
     }
   }
-  // Same spacing as the vertices, so shading matches the geometry.
-  Surf s = waves(vUV, xz, depth, gridAt(vec3(xz.x, uLevel * uExag, xz.y)));
+  // Open-water swell is smooth over a grid cell, so the vertices' surface is
+  // interpolated: working it out again per pixel was the biggest cost of the
+  // frame. Breakers, shallows and waves only a few cells long still are.
+  Surf s;
+  if (vFine > 0.0) {
+    // Same spacing as the vertices, so shading matches the geometry.
+    s = waves(vUV, xz, depth, gridAt(vec3(xz.x, uLevel * uExag, xz.y)));
+  } else {
+    s = Surf(vec3(0.0), vTx.xyz, vTz.xyz, vTx.w, 0.0, 0.0, vTz.w, 0.0, 0.0, 0.0, 0.0);
+  }
   vec3 n = normalize(cross(s.tz, s.tx));
   // Underside of an overturning lip: face the viewer. (Not gl_FrontFacing: the
   // screen-projected grid's winding makes every triangle back-facing, which
@@ -1059,9 +1096,7 @@ void main() {
   if (detailFade > 0.0) {
     vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
     vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
-    float ep = 0.35;
-    vec2 g1 = vec2(vnoise(p1 + vec2(ep, 0)) - vnoise(p1 - vec2(ep, 0)), vnoise(p1 + vec2(0, ep)) - vnoise(p1 - vec2(0, ep)));
-    vec2 g2 = vec2(vnoise(p2 + vec2(ep, 0)) - vnoise(p2 - vec2(ep, 0)), vnoise(p2 + vec2(0, ep)) - vnoise(p2 - vec2(0, ep)));
+    vec2 g1 = vnoiseSlope(p1) * CHOP, g2 = vnoiseSlope(p2) * CHOP;
     // Offshore wind leaves the breaking faces glassy; onshore wind chops them up.
     float faceChop = 1.0 - 0.75 * clamp(s.off, 0.0, 1.0) + 1.2 * clamp(-s.off, 0.0, 1.0);
     n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * faceChop * detailFade);

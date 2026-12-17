@@ -463,3 +463,22 @@ fell from 6,200,547 to 2,383,502 triangles/frame. Full-detail medians
 were 56.1 and 56.7 ms versus 57.1 and 56.9 ms with distance-based detail.
 This saves geometry but shows no consistent frame-time win from trees.
 Profile CPU and GPU time separately before further reducing detail.
+
+### Wharf water shader (2026-12-16)
+
+The wharf view is GPU-bound on the water's fragment shader. At 1440 x 900 @2x
+(canvas 2419 x 1512), fixed High, replacing it with a flat colour took 130 ms
+to 45 ms. Shadows and reflections were worth about 3 ms together. Open-water pixels now
+interpolate the vertices' wave surface, and the chop uses a closed-form noise
+gradient. Same page, shaders swapped back and forth, median ms before / after:
+
+| View | Before | After |
+| --- | --- | --- |
+| Wharf, 1024 x 640 @1x | 26, 47, 48 | 35, 36, 38 |
+| Wharf, @2x | 115-124 | 86-96 |
+| Wharf, @2x, runtime=stream | 94-101 | 87-90 |
+| 6 m surf at the beach, @2x | 157-170 | 149-163 |
+
+In big surf nearly every pixel still runs waves() (about 50 ms) and foam
+(about 20 ms): that is the next target. Absolute times move between runs, so
+compare within a row only.
