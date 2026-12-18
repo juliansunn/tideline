@@ -13,7 +13,7 @@ import { Workers } from './terrain/workers';
 import { terrariumGrid } from './terrarium';
 import { budget } from './budget';
 import { landGrid, levelLakes, type WaterMask } from './terrain/waterMask';
-import { MAP_INLAND } from './flood';
+import { MAP_INLAND, MAP_NONE, MAP_OCEAN } from './flood';
 
 /** Zoom of the water map tiles the window's land grid comes from (~15 m per mask pixel). */
 const LAND_Z = 13;
@@ -382,9 +382,8 @@ export class World {
     this.landTiles.set(k, g);
     this.trim(this.landTiles);
     if (Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1 && !this.src) {
-      const [col, row] = this.slot(i, j);
-      for (let y = 0; y < this.th; y++) this.land.set(g.subarray(y * this.tw, y * this.tw + this.tw), (row * this.th + y) * this.W + col * this.tw);
-      this.lakeDirty[col + 3 * row] = 1;
+      // Re-sample the sketch when the mask arrives after first paint.
+      this.place(i, j, true, false);
       this.changed({ elev: true, image: false });
     }
   }
@@ -568,7 +567,13 @@ export class World {
       const o = (row * th + y) * W + col * tw;
       for (let x = 0; x < tw; x++) {
         const x0 = xs[x], tx = txs[x], ux = 1 - tx;
-        elev[o + x] = (g[r0 + x0] * ux + g[r0 + x0 + 1] * tx) * uy + (g[r1 + x0] * ux + g[r1 + x0 + 1] * tx) * ty + off;
+        const h = (g[r0 + x0] * ux + g[r0 + x0 + 1] * tx) * uy + (g[r1 + x0] * ux + g[r1 + x0 + 1] * tx) * ty;
+        // Upsampling smears cliffs out to sea. Keep the temporary bed
+        // submerged so the surface follows the tide. Without a mask use
+        // shapeOcean's low-return fallback in the source datum.
+        const code = this.land[o + x];
+        const sea = code === MAP_OCEAN || (code === MAP_NONE && h <= 0.5);
+        elev[o + x] = (sea ? Math.min(-15, h) : h) + off;
       }
     }
   }
