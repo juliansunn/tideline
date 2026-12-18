@@ -5,6 +5,7 @@
 // fetches them itself and Tideline's host serves none of these bytes.
 
 import { FetchError, USER_AGENT } from './net';
+import { eoxMosaic, inUsgsCoverage } from './imagery';
 import { GRID_DLAT, M_PER_DEG, SCENE, gridDLon } from './grid';
 
 const DEM = 'https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage';
@@ -154,7 +155,9 @@ export async function sceneImagery(tile: Tile, w = 2048, preferBasemap = false):
   // NAIP is sharper but a slow dynamic mosaic; the USGS basemap is pre-tiled
   // and ~3× faster, which suits the coarse first-paint block.
   const sources = [[NAIP, { format: 'jpg', compressionQuality: '85' }], [USGS_IMAGERY, { format: 'jpg' }]] as const;
-  for (const [service, extra] of preferBasemap ? [...sources].reverse() : sources) {
+  // Outside the US, USGS answers with blank images: go straight to EOX.
+  const usgs = inUsgsCoverage(tile.lat, tile.lon) ? (preferBasemap ? [...sources].reverse() : sources) : [];
+  for (const [service, extra] of usgs) {
     try {
       const res = await exportBytes(service, tile.bbox, w, h, extra);
       if (!(res.headers.get('content-type') ?? '').includes('image')) continue;
@@ -164,7 +167,7 @@ export async function sceneImagery(tile: Tile, w = 2048, preferBasemap = false):
       // try the next source
     }
   }
-  return null;
+  return eoxMosaic(tile.bbox, w, h).catch(() => null);
 }
 
 

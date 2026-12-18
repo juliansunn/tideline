@@ -26,14 +26,16 @@ self.onmessage = async (e: MessageEvent<AnyJob & { id: number }>) => {
       return post({ id, failed: true });
     }
   }
-  const { kind, url, z = 0, x = 0, y = 0, roads, minBytes = 0, cache = false } = e.data as TileJob;
+  const { kind, url, z = 0, x = 0, y = 0, roads, minBytes = 0, cache = false, fallback } = e.data as TileJob;
   const controller = new AbortController();
   running.set(id,controller);
   const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(20000)]);
   try {
     if (kind !== 'water') {
-      const tile = await staticTile(url, signal, cache);
-      if (!tile || tile.blob.size < minBytes) return post({id,none:true});
+      let tile = await staticTile(url, signal, cache);
+      if ((!tile || tile.blob.size < minBytes) && fallback) tile = await staticTile(fallback, signal, cache);
+      else if (tile && tile.blob.size < minBytes) tile = null;
+      if (!tile) return post({id,none:true});
       const {blob,hit,ms:fetchMs}=tile;
       const start=performance.now();
       const timing=()=>({fetchMs,decodeMs:performance.now()-start,bytes:blob.size,hit});

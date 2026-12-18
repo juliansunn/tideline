@@ -15,6 +15,8 @@ export type TileJob = {
   roads?: string;
   /** image: smaller bodies are a service's blank "no imagery" tile (NAIP outside coverage) */
   minBytes?: number; cache?: boolean;
+  /** image: fetched instead when url has nothing (a USGS tile just outside its coverage) */
+  fallback?: string;
 };
 export type Timing = {fetchMs:number; decodeMs:number; bytes:number; hit:boolean};
 export type TileResult = { failed?: boolean; timing?: Timing; elev?: Float32Array; water?: WaterMask; img?: ImageBitmap; sources?: string[] };
@@ -23,7 +25,7 @@ export type AnyJob = TileJob | ElevationJob;
 async function mainThread(msg: AnyJob): Promise<TileResult> {
   if (isElevationJob(msg)) return elevationJob(msg).catch(() => ({failed: true}));
   if (msg.kind === 'image') {
-    const img = await bitmap(msg.url, msg.minBytes);
+    const img = (await bitmap(msg.url, msg.minBytes)) ?? (msg.fallback ? await bitmap(msg.fallback) : null);
     return { img: img && msg.roads ? await paintGround(img, msg.roads, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0) : img ?? undefined };
   }
   if (msg.kind === 'water') return { water: (await waterMask(msg.url, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0)) ?? undefined };

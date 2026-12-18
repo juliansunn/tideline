@@ -16,6 +16,7 @@ import { fetchCanopy } from './canopy';
 import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type BuildOutput } from './detailBuild';
 import type { Scene } from './scene';
 import { stats } from './stats';
+import { usgsTile } from '../data/imagery';
 import { Cancelled, hostOf, loads } from './loadQueue';
 import { DETAIL_MAX, GROUND_MAP_GLSL } from './groundMap';
 import { budget, lowMemory } from './budget';
@@ -775,11 +776,12 @@ export class Detail {
       case 'overture': return this.cached('overture', x, y, () => this.queued('overture', x, y, 'https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/', () => overtureTile(x, y)));
       case 'canopy': return this.cached('canopy', x, y, () => this.queued('canopy', x, y, '/api/canopy', () => fetchCanopy(x, y)));
       case 'photo': return this.cached('photo', x, y, () => {
+        if (!usgsTile(Z, x, y)) return Promise.resolve(null); // USGS has no photo here (imagery.ts)
         const url = roofPhotoUrl(x, y);
         // Slow (a rendered export): its own slots, after the ground imagery from the same server.
         return this.queued('photo', x, y, url, () => imageOrNull(url, 60000), 'usgs-export', -60);
       });
-      case 'naip': return this.cached('naip', x, y, () => { const url = naipUrl(x, y); return this.queued('naip', x, y, url, () => imageOrNull(url, 25000), 'naip-export', -60); });
+      case 'naip': return this.cached('naip', x, y, () => { if (!usgsTile(Z, x, y)) return Promise.resolve(null); const url = naipUrl(x, y); return this.queued('naip', x, y, url, () => imageOrNull(url, 25000), 'naip-export', -60); });
     }
   }
 

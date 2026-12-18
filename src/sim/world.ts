@@ -216,7 +216,8 @@ export class World {
     this.trim(this.coarse);
     this.trim(this.coarseImg);
     if (this.coarse.has(k)) return;
-    if (coastalCandidate(this.box(i, j)) && !this.simulationOnly && !this.coarseImg.has(k) && !this.src) {
+    // Imagery is global (USGS, else EOX: imagery.ts); only NOAA surveys need coastalCandidate.
+    if (!this.simulationOnly && !this.coarseImg.has(k) && !this.src) {
       this.coarseImg.set(k, null);
       void this.image(i, j, true).then((img) => {
         if (!img || this.disposed) { img?.close(); return; }
@@ -366,7 +367,7 @@ export class World {
       if (grid && !this.surveyed.has(grid)) void this.refine(i, j, grid);
     }
     this.queue = (this.simulationOnly ? visible : want).map(([i, j]) => key(i, j));
-    this.imageQueue = this.simulationOnly ? [] : want.filter(([i, j]) => coastalCandidate(this.box(i, j))).map(([i, j]) => key(i, j));
+    this.imageQueue = this.simulationOnly ? [] : want.map(([i, j]) => key(i, j));
     this.pump();
   }
 

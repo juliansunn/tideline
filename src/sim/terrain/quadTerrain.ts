@@ -29,6 +29,7 @@ import { coastalCandidate, blendCoast, COAST_MAX_M } from './coastal';
 import { diag } from '../../lib/diagnostics';
 import { stats } from '../stats';
 import { NAIP_BLANK_BYTES, naipTileUrl } from '../../data/elevation';
+import { EOX_MAX_Z, fallbackTileUrl, photoTileUrl, usgsTile } from '../../data/imagery';
 import type { FarField } from '../farField';
 import { tilesUrl } from '../labels';
 import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, dryMask, isSea, mapCode, maskAt, type WaterMask } from './waterMask';
@@ -44,9 +45,10 @@ import {
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 // USGS imagery basemap to z16 (~2 m); z17 is NAIP (~0.5 m, 512 px) through
 // a direct NAIP export, slow when cold, so it's fetched last and the z16 tile fills
-// in meanwhile (and where NAIP has nothing).
-const IMAGERY = (z: number, x: number, y: number) =>
-  z <= 16 ? `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}` : naipTileUrl(z, x, y);
+// in meanwhile (and where NAIP has nothing). Outside the US: EOX Sentinel-2
+// (imagery.ts) to z15, the parent tile beyond. Null: nothing to fetch.
+const IMAGERY = (z: number, x: number, y: number): string | null =>
+  z <= 16 ? photoTileUrl(z, x, y, EOX_MAX_Z) : usgsTile(z, x, y) ? naipTileUrl(z, x, y) : null;
 const ROOT_Z = 2;
 // NOAA coastal DEMs (CUDEM 1/9", ~3 m, land and seafloor) as z16 heights,
 // fetched straight from NOAA in a tile worker; asked for only where the z15 tile has low ground (they
@@ -922,7 +924,7 @@ export class QuadTerrain {
     const q = (kind: string, url: string) => loads.add(`qt:${kind}:${t.key}`, hostOf(url), prio, async signal => {
       // Roads (roads.ts) are painted onto the imagery in the worker.
       const roads = this.roads && t.z >= ROAD_MIN_Z ? await this.vectorTiles : undefined;
-      const result = await this.workers.run({ kind: 'image', cache:this.storeTiles, url, z: t.z, x: t.x, y: t.y, roads, minBytes: t.z > 16 ? NAIP_BLANK_BYTES : 0 }, signal);
+      const result = await this.workers.run({ kind: 'image', cache:this.storeTiles, url, z: t.z, x: t.x, y: t.y, roads, minBytes: t.z > 16 ? NAIP_BLANK_BYTES : 0, fallback: fallbackTileUrl(url, t.z, t.x, t.y) }, signal);
       const timing=result.timing, totals=this.timings;
       if (timing) {
         totals.photos++;
@@ -934,9 +936,11 @@ export class QuadTerrain {
       return result.img ?? null;
     }, !!this.opts.stream);
     let ip: Promise<unknown> = Promise.resolve();
-    if (t.imgState === 'none' && t.z <= IMG_MAX_Z) {
+    const photo = t.imgState === 'none' && t.z <= IMG_MAX_Z ? IMAGERY(t.z, t.x, t.y) : null;
+    if (t.imgState === 'none' && t.z <= IMG_MAX_Z && !photo) t.imgState = 'done'; // past EOX's detail: the parent shows
+    if (photo) {
       t.imgState = 'loading';
-      ip = q('i', IMAGERY(t.z, t.x, t.y)).then((ib) => {
+      ip = q('i', photo).then((ib) => {
         if (this.disposed || this.tiles.get(t.key) !== t) { ib?.close(); return; }
         if (ib) {
           const tex = new THREE.Texture(ib);

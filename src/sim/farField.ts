@@ -13,6 +13,7 @@ import { gridMeshHeight } from './meshHeight';
 import { stats } from './stats';
 import { GDRAW_GLSL } from './groundMap';
 import { hostOf, loads } from './loadQueue';
+import { fallbackTileUrl, photoTileUrl } from '../data/imagery';
 import { budget } from './budget';
 import { gpuOnly } from './gpuOnly';
 import { tilesUrl } from './labels';
@@ -21,7 +22,7 @@ import { OCEAN_SHORE_M, levelLakes, type WaterMask } from './terrain/waterMask';
 import { LEVEE_HOLD_M } from './flood';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
-const IMAGERY = (z: number, x: number, y: number) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
+const IMAGERY = (z: number, x: number, y: number) => photoTileUrl(z, x, y)!; // USGS, else EOX Sentinel-2 (imagery.ts)
 const T = 256;
 const M_PER_DEG = 111_132;
 
@@ -293,10 +294,10 @@ function gridBlock(n: number, i0: number, i1: number, j0: number, j1: number) {
 const CHUNKS = 8;
 export type InView = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) => boolean;
 
-async function bitmap(url: string): Promise<ImageBitmap | null> {
+async function bitmap(url: string, fallback?: string): Promise<ImageBitmap | null> {
   try {
     const r = await fetch(url);
-    if (!r.ok) return null;
+    if (!r.ok) return fallback ? bitmap(fallback) : null;
     return await createImageBitmap(await r.blob());
   } catch {
     return null;
@@ -651,7 +652,7 @@ export class FarField {
     const dem = TERRAIN(z, xx, y), photo = IMAGERY(z, xx, y);
     const heights = loads.add(`ring:t:${k}`, hostOf(dem), priority, async () =>
       (await this.workers.run({ kind: 'terrarium', url: dem })).elev ?? null);
-    const image = loads.add(`ring:i:${k}`, hostOf(photo), priority, () => bitmap(photo));
+    const image = loads.add(`ring:i:${k}`, hostOf(photo), priority, () => bitmap(photo, fallbackTileUrl(photo, z, xx, y)));
     const water = loads.add(`ring:w:${k}`, 'tiles.openfreemap.org', priority, async () =>
       (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z, x: xx, y })).water ?? null).catch(() => null);
     p = Promise.all([heights, image, water]).then(([elev, img, wm]) => {

@@ -39,7 +39,15 @@ function buildIndex(c: MapPoints) {
 }
 
 /** Every query token must prefix some word; exact and leading matches rank higher. */
-export async function searchLocal(query: string, limit = 8): Promise<Place[]> {
+/** Great-circle distance in km (haversine). */
+export function kmApprox(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
+  const r = Math.PI / 180;
+  const h = Math.sin(((b.lat - a.lat) * r) / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(((b.lon - a.lon) * r) / 2) ** 2;
+  return 12742 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** near: favour entries close to it (up to +2 within ~1000 km). */
+export async function searchLocal(query: string, limit = 8, near?: { lat: number; lon: number }): Promise<Place[]> {
   const q = norm(query).split(/\s+/).filter(Boolean);
   if (!q.length) return [];
   index ??= buildIndex(await loadCatalog());
@@ -57,6 +65,7 @@ export async function searchLocal(query: string, limit = 8): Promise<Place[]> {
     }
     if (!ok) continue;
     if (e.place.kind === 'station') score += 1;
+    if (near) score += 2 * Math.max(0, 1 - kmApprox(near, e.place) / 1000);
     scored.push([score - e.text.length / 200, e.place]);
   }
   return scored.sort((a, b) => b[0] - a[0]).slice(0, limit).map(([, p]) => p);

@@ -16,6 +16,7 @@ import { tilesUrl } from './labels';
 import { roadsWanted } from './roads';
 import { Workers } from './terrain/workers';
 import { NAIP_BLANK_BYTES, naipTileUrl } from '../data/elevation';
+import { photoTileUrl, usgsTile } from '../data/imagery';
 
 /** Per-tile fade-in: slower for the tiles nearest the eye (most magnified, most
  *  visible), quicker for the outer ones. */
@@ -100,8 +101,9 @@ export class CloseUp {
       return { z, n, px, maxRange, maxLoads, url, atlas, fadeTex, fade, slot: new Array(n * n).fill(''), ready: new Array(n * n).fill(false), x0: 0, y0: 0, loads: 0, pending: new Set(), failed: new Set() };
     };
     this.levels = [
-      mk(16, small ? 6 : 8, 256, 6000, 6, (x, y) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/16/${y}/${x}`),
-      mk(17, 4, 512, 1500, 2, (x, y) => naipTileUrl(17, x, y)),
+      // Level 0 is the near ground's photo: USGS, else EOX Sentinel-2 (imagery.ts). NAIP is US-only.
+      mk(16, small ? 6 : 8, 256, 6000, 6, (x, y) => photoTileUrl(16, x, y)!),
+      mk(17, 4, 512, 1500, 2, (x, y) => (usgsTile(17, x, y) ? naipTileUrl(17, x, y) : '')),
     ];
     const u = scene.shared;
     this.levels.forEach((L, i) => {
@@ -162,9 +164,10 @@ export class CloseUp {
 
   private load(L: Level, tx: number, ty: number, si: number) {
     const k = `${tx}/${ty}`;
+    const url = L.url(tx, ty);
+    if (!url) { L.failed.add(k); return; } // outside USGS coverage, for good
     L.pending.add(k);
     L.loads++;
-    const url = L.url(tx, ty);
     // Through the shared queue: nearer tiles first; dropped if the level moved on.
     const prio = () => {
       if (L.slot[si] !== k) return null;

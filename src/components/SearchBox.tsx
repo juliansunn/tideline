@@ -4,11 +4,14 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useId, useRef, useState } from 'react';
 import { coordLabel } from '@/lib/format';
 import { exploreHref } from '@/lib/lastSpot';
-import { loadCatalog, parseCoords, searchLocal, type Place } from '@/lib/places';
+import { kmApprox, loadCatalog, parseCoords, searchLocal, type Place } from '@/lib/places';
 
-/** onPick: handle the chosen place yourself (e.g. fly the camera there) instead of opening it in a new view. */
-export default function SearchBox({ autoFocus = false, onPick, placeholder = 'Search a beach, town, harbor or lat,lon', label = 'Search places', className = '' }: {
-  autoFocus?: boolean; onPick?: (p: Place) => void; placeholder?: string; label?: string; className?: string;
+const NEAR_KM = 300; // catalog hits this close lead; farther ones follow the geocoder's
+
+/** onPick: handle the chosen place yourself (e.g. fly the camera there) instead of opening it in a new view.
+ *  near: where the user is looking; results close to it rank first. */
+export default function SearchBox({ autoFocus = false, onPick, near, placeholder = 'Search a beach, town, harbor or lat,lon', label = 'Search places', className = '' }: {
+  autoFocus?: boolean; onPick?: (p: Place) => void; near?: () => { lat: number; lon: number } | null; placeholder?: string; label?: string; className?: string;
 }) {
   const router = useRouter();
   const listId = useId();
@@ -19,6 +22,9 @@ export default function SearchBox({ autoFocus = false, onPick, placeholder = 'Se
   const [active, setActive] = useState(0);
   const [busy, setBusy] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+  const nearRef = useRef(near);
+  nearRef.current = near;
+  const [here, setHere] = useState<{ lat: number; lon: number } | null>(null);
 
   useEffect(() => {
     const query = q.trim();
@@ -34,23 +40,29 @@ export default function SearchBox({ autoFocus = false, onPick, placeholder = 'Se
       setRemote([]);
       return;
     }
-    searchLocal(query).then((r) => !stale && setLocal(r));
-    // Geocoder fallback, debounced to respect Nominatim's 1 request/second policy.
-    const timer = query.length >= 3 ? setTimeout(async () => {
+    const at = nearRef.current?.() ?? undefined;
+    setHere(at ?? null);
+    searchLocal(query, 8, at).then((r) => !stale && setLocal(r));
+    // Worldwide geocoder (Photon, built for type-ahead). A short debounce skips
+    // mid-word keystrokes; the previous results stay up until new ones land, and
+    // a newer keystroke aborts the older request.
+    const ac = new AbortController();
+    const timer = query.length >= 2 ? setTimeout(async () => {
       setBusy(true);
       try {
         const { geocode } = await import('@/data/geocode');
-        const results = await geocode(query);
+        const results = await geocode(query, { near: at, signal: ac.signal });
         if (!stale) setRemote(results.map((r) => ({ ...r, kind: 'place' as const })));
       } catch {
-        if (!stale) setRemote([]);
+        if (!stale && !ac.signal.aborted) setRemote([]);
       } finally {
         if (!stale) setBusy(false);
       }
-    }, 450) : undefined;
+    }, 150) : undefined;
     return () => {
       stale = true;
       clearTimeout(timer);
+      ac.abort();
     };
   }, [q]);
 
@@ -60,8 +72,11 @@ export default function SearchBox({ autoFocus = false, onPick, placeholder = 'Se
     return () => window.removeEventListener('pointerdown', close);
   }, []);
 
-  // Catalog hits are coastal by construction, so they lead; geocoder places follow.
-  const results = [...local.slice(0, 5), ...remote.slice(0, 4)].slice(0, 9);
+  // Nearby catalog hits (tide stations, buoys) lead, then the geocoder's places
+  // (already ranked by closeness), then far-off catalog hits.
+  const close = here ? local.filter((p) => kmApprox(here, p) < NEAR_KM) : local;
+  const far = here ? local.filter((p) => kmApprox(here, p) >= NEAR_KM) : [];
+  const results = [...close.slice(0, 4), ...remote.slice(0, 6), ...far.slice(0, 2)].slice(0, 9);
   const go = (p: Place) => {
     setOpen(false);
     setQ('');
@@ -83,6 +98,7 @@ export default function SearchBox({ autoFocus = false, onPick, placeholder = 'Se
         onFocus={() => {
           setOpen(true);
           loadCatalog();
+          void import('@/data/geocode').then((g) => g.warmGeocoder());
         }}
         onChange={(e) => {
           setQ(e.target.value);

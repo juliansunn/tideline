@@ -9,13 +9,13 @@ const HOSTS: Array<[RegExp, Provider]> = [
   [/(^|\.)ndbc\.noaa\.gov$/, 'Buoys'],
   [/(^|\.)weather\.gov$/, 'Weather'],
   [/(^|\.)noaa\.gov$/, 'NOAA'],
-  [/(^|\.)(nationalmap\.gov|geoplatform\.gov)$/, 'Imagery'],
+  [/(^|\.)(nationalmap\.gov|geoplatform\.gov|maps\.eox\.at)$/, 'Imagery'],
   [/(^|\.)open-meteo\.com$/, 'Weather'],
   [/(^|\.)earthdata\.nasa\.gov$/, 'Weather'],
   [/(^|\.)(openfreemap\.org|overturemaps\.org)$/, 'Map data'],
   [/^overturemaps-/, 'Map data'],
   [/(^|\.)(adsb\.lol|adsbdb\.com|aisstream\.io)$/, 'Traffic'],
-  [/(^|\.)openstreetmap\.org$/, 'Search'],
+  [/(^|\.)(openstreetmap\.org|photon\.komoot\.io)$/, 'Search'],
 ];
 
 const PATHS: Array<[RegExp, Provider]> = [

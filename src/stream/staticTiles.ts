@@ -1,3 +1,5 @@
+import { CACHEABLE_IMAGERY } from '../data/imagery';
+
 // Private to the opt-in stream viewer. Never touch the saved-area namespace.
 // Only store fixed XYZ tiles whose response explicitly permits reuse.
 export function expires(headers: Headers, now: number) {
@@ -62,7 +64,7 @@ export async function staticTile(url: string, signal: AbortSignal, cache: boolea
   const start = performance.now();
   const eligible =
     cache &&
-    (url.startsWith('https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/') ||
+    (CACHEABLE_IMAGERY.some((p) => url.startsWith(p)) ||
       url.startsWith('https://s3.amazonaws.com/elevation-tiles-prod/terrarium/'));
   const hit = eligible ? await read(url).catch(() => undefined) : undefined;
   signal.throwIfAborted();

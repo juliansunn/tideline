@@ -37,6 +37,7 @@ import { runTour, tourStops, type TourProgress } from '@/sim/areaBuild';
 import { snap as snapGrid } from '@/data/geo';
 import { diag } from '@/lib/diagnostics';
 import PerfPanel from '@/components/PerfPanel';
+import { EOX_ATTRIBUTION, inUsgsCoverage } from '@/data/imagery';
 
 /** Weather and swell over time (Open-Meteo), tide context: fetched by the
  *  browser itself (src/data/conditions.ts), snapped to a ~5 km grid as before. */
@@ -866,7 +867,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const { region, terrain } = data.info;
       const sources = (tides: string, datums: string) =>
-        `Elevation: ${terrain.sources.join('; ')}. Imagery: USGS NAIP and USGS imagery. Tides: ${tides}. Datums: ${datums}.`;
+        `Elevation: ${terrain.sources.join('; ')}. Imagery: ${inUsgsCoverage(lat, lon) ? 'USGS NAIP and USGS imagery' : EOX_ATTRIBUTION}. Tides: ${tides}. Datums: ${datums}.`;
       setMeta({ name: region.name, sources: sources(data.tides.method, region.datum_source) });
       // The engine reports 5×/s; re-render only when something shown changed.
       const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
@@ -966,7 +967,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
 
       {!chromeHidden && (
         <div className="world-top">
-          {!flying && <SearchBox onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); sessionRef.current?.flyTo(p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />}
+          {!flying && <SearchBox near={() => ({ lat: posRef.current[0], lon: posRef.current[1] })} onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); sessionRef.current?.flyTo(p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />}
           <div className="modes" role="group" aria-label="Mode">
             <button type="button" aria-pressed={!flying} title="Move around the world" onClick={() => flying && toggleFlight()}>Explore</button>
             <button type="button" aria-pressed={flying} title="Fly a small plane from here" onClick={() => !flying && toggleFlight()}>✈ Fly</button>
@@ -1048,7 +1049,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
               </select>
               <button type="button" disabled={!viewReady} onClick={() => addArea({ name: metaName.current ?? 'This area', lat: posRef.current[0], lon: posRef.current[1] })}>Add this view</button>
             </div>
-            <SearchBox className="area-search" placeholder="Add a place: town, beach or lat,lon" label="Add a place to build"
+            <SearchBox near={() => ({ lat: posRef.current[0], lon: posRef.current[1] })} className="area-search" placeholder="Add a place: town, beach or lat,lon" label="Add a place to build"
               onPick={(p) => addArea({ name: p.detail === 'Coordinates' ? coordLabel(p.lat, p.lon) : p.name, lat: p.lat, lon: p.lon })} />
             {build && (
               <div className="area-build" role="status">
