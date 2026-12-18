@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { buildingStyle } from '../src/sim/buildingStyle';
+import { buildingStyle, FootprintTags } from '../src/sim/buildingStyle';
 import { pitchedRoof } from '../src/sim/detailBuild';
 
 test('specific use beats subtype, zoning and size', () => {
@@ -20,4 +20,13 @@ test.each(['pyramidal', 'skillion', 'mansard'])('%s roof reaches the intended pe
   const { roof } = pitchedRoof({ cx: 0, cz: 0, ux: 1, uz: 0, a: 8, b: 4 }, 6, 0.5, true, 0.35, shape);
   expect(Math.max(...roof.filter((_, i) => i % 3 === 1))).toBeCloseTo(8);
   expect(roof.length % 9).toBe(0);
+});
+
+test('only unambiguous exact footprint bounds inherit Overture tags', () => {
+  const index = new FootprintTags();
+  index.add([2, 3, 20, 30], { class: 'church' });
+  expect(index.match(2, 3, 20, 30)?.class).toBe('church');
+  expect(index.match(2, 3, 20, 31)).toBeUndefined();
+  index.add([2, 3, 20, 30], { class: 'house' });
+  expect(index.match(2, 3, 20, 30)).toBeUndefined();
 });

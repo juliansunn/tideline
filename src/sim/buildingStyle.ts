@@ -25,3 +25,19 @@ export function buildingStyle(tags: Tags, landuse: unknown, area: number, h: num
   const floor = floors > 0 ? Math.max(25, Math.min(60, Math.round(h * 10 / floors))) : type < 2 ? 30 : type === 4 ? 50 : 36;
   return { type, material, floor };
 }
+
+// OpenFreeMap groups many disjoint OSM footprints under one feature, so match
+// each polygon separately. Require exact bounds on the shared z14 tile grid.
+// A repeated box is ambiguous (e.g. stacked building parts). Leave it unstyled.
+export class FootprintTags {
+  private readonly boxes = new Map<string, Tags | null>();
+
+  add(bounds: number[], tags: Tags) {
+    const key = bounds.join(',');
+    this.boxes.set(key, this.boxes.has(key) ? null : tags);
+  }
+
+  match(x0: number, y0: number, x1: number, y1: number) {
+    return this.boxes.get(x0 + ',' + y0 + ',' + x1 + ',' + y1) ?? undefined;
+  }
+}

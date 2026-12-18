@@ -5,7 +5,7 @@
 // worker (detailWorker.ts); the ground comes in as a grid sampled on the
 // main thread, since the scene's height data lives there.
 
-import { buildingStyle } from './buildingStyle';
+import { buildingStyle, FootprintTags } from './buildingStyle';
 import { buildingPalette } from './buildingPalette';
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
@@ -762,8 +762,8 @@ export function buildTile(inp: BuildInput): BuildOutput {
     }
   }
   let nb = 0;
-  /** known: the height was mapped (not a default); flat: mapped as a flat roof */
-  type Pick = { top: number; minH: number; colour?: unknown; roofColour?: unknown; known: boolean; flat?: boolean };
+  /** known: the height was mapped (not a default) */
+  type Pick = { top: number; minH: number; colour?: unknown; known: boolean };
   const img = inp.roofImg ?? null;
   const aImg = inp.atlasImg ?? img;
   const atlas = aImg ? new RoofAtlas() : null;
@@ -780,12 +780,26 @@ export function buildTile(inp: BuildInput): BuildOutput {
     const sz = onDeck ? -size : size;
     for (let k = 0; k < tris.length; k += 3) { pos.push(tris[k], tris[k + 1], tris[k + 2]); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(base); anc.push(ax0, az0); siz.push(sz); }
   };
+  // Read Overture once. Keep OSM metadata without extruding duplicate geometry.
+  const ovBuildings = ov?.layers.building;
+  const tagged = new FootprintTags();
+  type Feature = ReturnType<NonNullable<typeof ovBuildings>['feature']>;
+  const extras: Feature[] = [];
+  if (ovBuildings) for (let i = 0; i < ovBuildings.length; i++) {
+    const f = ovBuildings.feature(i), p = f.properties;
+    if (isExtraBuilding(p)) extras[i] = f;
+    else if (p['@geometry_source'] === 'OpenStreetMap' && !p.is_underground && f.type === 3 &&
+      ovBuildings.extent === vt?.layers.building?.extent &&
+      (p.class || p.subtype || p.roof_shape || p.roof_material || p.facade_material || p.facade_color || p.roof_color || p.num_floors)) {
+      tagged.add(f.bbox(), p);
+    }
+  }
   const addLayer = (bl: VectorTile['layers'][string] | undefined, pick: (p: Record<string, unknown>) => Pick | null) => {
     if (!bl) return;
     const ext = bl.extent;
     for (let i = 0; i < bl.length; i++) {
-      const f = bl.feature(i);
-      if (f.type !== 3) continue;
+      const f = bl === ovBuildings ? extras[i] : bl.feature(i);
+      if (!f || f.type !== 3) continue;
       const pk = pick(f.properties as Record<string, unknown>);
       if (!pk) continue;
       const { top, minH } = pk;
@@ -825,19 +839,20 @@ export function buildTile(inp: BuildInput): BuildOutput {
         const M = ring.map((p) => ({ x: mx(p.x, ext), z: mz(p.y, ext) }));
         const area = Math.abs(ringArea(M.map((p) => ({ x: p.x, y: p.z }))));
         if (inp.lite && !(pk.known && top >= LITE_TALL) && area < LITE_AREA) continue; // would be a pixel or two out there
-        const tags = f.properties;
+        const tags = (bl !== ovBuildings && tagged.match(x0 * ext, y0b * ext, x1 * ext, y1b * ext)) || f.properties;
         const use = zoneAt((x0+x1)/2, (y0b+y1b)/2);
         const w = bx1-bx0, d = bz1-bz0;
         const { type, material, floor } = buildingStyle(tags, use, area, top-minH, Math.max(w,d)/Math.max(1,Math.min(w,d)));
         const palette = buildingPalette(lon0, lat0, seed, type, material);
-        const explicit = typeof pk.colour === 'string' && pk.colour.startsWith('#') ? colour(pk.colour) : null;
+        const paint = pk.colour ?? tags.facade_color, roofPaint = tags.roof_color;
+        const explicit = typeof paint === 'string' && paint.startsWith('#') ? colour(paint) : null;
         const wall = explicit ?? palette.wall;
-        const mapped = typeof pk.roofColour === 'string' && pk.roofColour.startsWith('#') ? colour(pk.roofColour) : null;
+        const mapped = typeof roofPaint === 'string' && roofPaint.startsWith('#') ? colour(roofPaint) : null;
         const roof = mapped ?? (img && roofColour(img, frac)) ?? roofColors.get(String(tags.roof_material)) ?? palette.roof;
         styles.push(pos.length/3, type, material, floor, explicit ? 1 : 0);
         const shape = tags.roof_shape;
         let pitched: { roof: number[]; gable: number[] } | null = null, eave = 0;
-        if (!inp.lite && !pk.flat && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= (shape ? 1500 : 600) && (shape || !pk.known || top <= 14)) {
+        if (!inp.lite && shape !== 'flat' && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= (shape ? 1500 : 600) && (shape || !pk.known || top <= 14)) {
           const r = minRect(M);
           if (area / (4 * r.a * r.b) > 0.8 && r.b > 2) {
             const tan = Math.tan((20 + 14 * hash(seed * 3.3)) * D);
@@ -887,9 +902,10 @@ export function buildTile(inp: BuildInput): BuildOutput {
   // OpenMapTiles' render_height is 5 when nothing is mapped.
   addLayer(vt?.layers.building, (p) => (p.hide_3d ? null : { top: Number(p.render_height ?? 6), minH: Number(p.render_min_height ?? 0), colour: p.colour, known: p.render_height != null && Number(p.render_height) !== 5 }));
   lap('osmBuildings');
-  addLayer(ov?.layers.building, (p) => (isExtraBuilding(p)
-    ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0, colour: p.facade_color, roofColour: p.roof_color, known: Number(p.height) > 0 || Number(p.num_floors) > 0, flat: p.roof_shape === 'flat' }
-    : null));
+  addLayer(ovBuildings, p => ({
+    top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0,
+    known: Number(p.height) > 0 || Number(p.num_floors) > 0,
+  }));
   lap('overture');
   styles.push(pos.length / 3); // sentinel before nonbuilding geometry
   onDeck = false;
