@@ -35,16 +35,34 @@ describe('far sun shadows', () => {
     const far = new FarShadow(), root = new THREE.Group(), centre = new THREE.Vector3();
     far.update(renderer, root, 0, centre, sun);
     const initial = far.matrix.clone();
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= 11; i++) {
       centre.z += 10;
       far.update(renderer, root, i, centre, sun);
       expect(far.matrix.equals(initial)).toBe(true);
     }
-    far.update(renderer, root, 6, centre, sun);
+    far.update(renderer, root, 12, centre, sun);
     expect(far.draws).toBe(2);
     const dx = (far.matrix.elements[12] - initial.elements[12]) * far.size;
     expect(Math.abs(dx)).toBeGreaterThan(1);
     expect(dx).toBeCloseTo(Math.round(dx), 8);
+    far.dispose();
+  });
+
+  test('slow pans never schedule both passes on the same frame after startup', () => {
+    const far = new FarShadow(), root = new THREE.Group(), centre = new THREE.Vector3();
+    far.update(renderer, root, 0, centre, sun);
+    let near = 0;
+    for (let frame = 1; frame <= 60; frame++) {
+      const before = far.draws;
+      centre.x++;
+      far.update(renderer, root, frame, centre, sun);
+      if (far.nearDue()) {
+        expect(far.draws).toBe(before);
+        near++;
+      }
+    }
+    expect(near).toBe(20);
+    expect(far.draws).toBe(6);
     far.dispose();
   });
 

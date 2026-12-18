@@ -199,6 +199,8 @@ export class Scene {
   private shadow: SunShadow | null = null;
   /** Sun shadow map size (texels a side); 0 turns detail shadows off (quality ladder). */
   shadowSize = 2048;
+  private shadowCentre = new THREE.Vector3();
+  private shadowDir = new THREE.Vector3();
   private shadowEye = new THREE.Vector3();
   private shadowC = new THREE.Vector3();
   private shadowSun = new THREE.Vector3();
@@ -1244,11 +1246,11 @@ export class Scene {
     // used to drop shadows altogether. Reuse its world-space map in motion
     // too, except on a camera jump where it no longer covers the view.
     const reuse = this.camStill || (this.shadowEvery >= 4 && this.shadowEye.distanceToSquared(this.eyePos()) < (s.radius * 0.25) ** 2);
-    if (!s.stale && reuse && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
+    if (s.size < 2048 && !s.stale && reuse && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
       u.uShadowOn.value = on;
       return;
     }
-    this.shadowEye.fromArray(eye);
+
     // The sun as drawn moves on only once it's turned 0.05°: in between, the
     // map can stay as it is (render skips the pass when nothing changed).
     if (this.shadowSun.dot(sunNow) < SUN_HOLD) this.shadowSun.copy(sunNow);
@@ -1262,24 +1264,31 @@ export class Scene {
     const ahead = Math.min(d, R * 0.75);
     const cx = eye[0] + f[0] * ahead, cz = eye[2] + f[1] * ahead;
     const c = this.shadowC.set(cx, Math.max(this.groundAt(cx, cz) ?? this.level, this.level) * this.exag, cz);
-    s.place(c, sun, R);
+
     // What else the casters' shaders read: the eye (fade rings), the ground map, exaggeration.
     const extra = Math.round(eye[0] / 4) * 73856093 ^ Math.round(eye[1] / 4) * 19349663 ^ Math.round(eye[2] / 4) * 83492791
       ^ (this.groundMap?.version ?? 0) * 2654435761 ^ Math.round(this.exag * 100);
-    if (s.render(this.renderer, this.layers, extra)) {
-      u.uShadowMap.value = s.texture;
-      (u.uShadowMat.value as THREE.Matrix4).copy(s.matrix);
-      u.uShadowTexel.value = 1 / s.size;
-      u.uShadowOff.value = s.texel;
-    }
-    if (s.size >= 2048) {
-      const far = this.farShadow ??= new FarShadow();
+    const far = s.size >= 2048 ? (this.farShadow ??= new FarShadow()) : null;
+    if (far) {
       far.update(this.renderer, this.layers, extra, c, sun);
       u.uShadowFar.value = far.texture;
       (u.uShadowFarMat.value as THREE.Matrix4).copy(far.matrix);
       u.uShadowFarOff.value = far.texel;
     }
     u.uShadowOn.value = on;
+    if (far && !far.nearDue() && !s.stale && s.radius === R &&
+        this.shadowEye.distanceToSquared(this.eyePos()) < (R * 0.04) ** 2 &&
+        this.shadowDir.dot(sun) > 0.99996 && this.shadowCentre.distanceToSquared(c) < (R * 0.04) ** 2) return;
+    this.shadowEye.fromArray(eye);
+    this.shadowDir.copy(sun);
+    this.shadowCentre.copy(c);
+    s.place(c, sun, R);
+    if (s.render(this.renderer, this.layers, extra)) {
+      u.uShadowMap.value = s.texture;
+      (u.uShadowMat.value as THREE.Matrix4).copy(s.matrix);
+      u.uShadowTexel.value = 1 / s.size;
+      u.uShadowOff.value = s.texel;
+    }
   }
 
   /** Draw the scene mirrored in the water plane in view (reflection.ts), for

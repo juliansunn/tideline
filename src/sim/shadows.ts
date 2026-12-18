@@ -192,14 +192,21 @@ export class FarShadow extends SunShadow {
   private light = new THREE.Vector3();
   private age = 0;
 
+  // The maps are world-space. During small camera moves reuse the near
+  // projection for two frames, reserving a different frame for distant work.
+  // Large moves, zoom changes and lighting changes bypass this schedule.
+  nearDue() {
+    return this.age % 3 === 0;
+  }
+
   constructor() {
     super(2048);
   }
 
   update(renderer: THREE.WebGLRenderer, root: THREE.Object3D, extra: number, centre: THREE.Vector3, sun: THREE.Vector3) {
-    if (!this.stale && ++this.age < 6 && this.centre.distanceToSquared(centre) < 400 ** 2
+    if (!this.stale && ++this.age <= 12 && this.centre.distanceToSquared(centre) < 400 ** 2
         && this.light.dot(sun) > 0.99996) return;
-    this.age = 0;
+    this.age = 1;
     this.centre.copy(centre);
     this.light.copy(sun);
     this.place(centre, sun, FarShadow.radiusM);

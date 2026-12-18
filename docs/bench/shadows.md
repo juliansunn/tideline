@@ -15,8 +15,8 @@ side. The inner five-tap filter widens at grazing angles, except on
 Run `npm test -- tests/shadows.test.ts` for projection, culling and
 refresh checks. A synthetic building 3 km from the centre misses the
 1.8 km near map and lands inside full-strength far coverage. Across
-six updates with camera motion, the far pass redraws once after initial
-placement and moves by whole texels. A 1 km jump or a large change of
+60 small camera moves, the near map is scheduled 20 times and the far
+map 5 times on separate frames. Projections move by whole texels. A 1 km jump or a large change of
 sun direction forces an immediate update. An unchanged scene draws once
 in 13 updates. These checks use a stub renderer and measure no GPU time.
 
@@ -27,7 +27,7 @@ quality can disable the second map. Inspect distant streets for shimmer.
 The map covers a finite area and cannot cast beyond loaded detail or
 follow arbitrarily long clear-weather visibility.
 
-## Santa Cruz, December 18, 2026
+## Initial prototype, Santa Cruz, December 18, 2026
 
 Chrome 159 with Metal, local Next dev server, 1200 × 750 at DPR 1.
 Fixed rung 0, 36.974° N 122.026° W, 21:30 UTC, clear sky, 1× vertical
@@ -49,3 +49,23 @@ Both builds missed the 50 ms ceiling. Host load was high and the test
 suite overlapped the early baseline run. These samples cannot isolate
 the cost of the extra pass. Recheck frame pacing and shimmer on idle
 hardware before rollout.
+
+## Staggered updates, production build
+
+Run `BASE=http://localhost:3146 node scripts/bench-shadows.mjs` against
+`npm start -- -p 3146` after building. Use the same camera protocol above.
+The near pass reuses its world-space map for two frames during slow pans.
+The far pass checks for changes every 12 frames, one frame after a near
+refresh. Camera jumps, resizing and fast sun changes can force updates.
+The maximum scheduled passes over 60 steady moving frames fell from
+70 to 25. The renderer can skip unchanged passes.
+
+| Build | Pan FPS, runs 1 / 2 | p95 ms | Max ms | Far draws |
+| --- | --- | --- | --- | --- |
+| Prototype | 18.9 / 19.0 | 100 / 100 | 116.7 / 133.3 | 16 / 16 |
+| Staggered | 22.8 / 22.8 | 66.7 / 66.7 | 83.3 / 83.4 | 9 / 10 |
+
+The staggered runs drew 38 and 39 near passes. Draw counts are differences
+between screenshots. Host load varied considerably, so timings cannot
+establish an isolated speedup. The 50 ms target remains unverified on idle
+hardware. Check moving shadows for shimmer before shipping.
