@@ -49,6 +49,14 @@ try {
     if (!globalMs || !first || (NOAA && site === 'SantaCruz' && !requests) ||
         (NOAA === 'fixture' && site === 'SantaCruz' && !refined) ||
         (NOAA && NOAA !== 'fixture' && refined) || (site !== 'SantaCruz' && requests)) process.exitCode = 1;
+    if (process.env.PANEL) {
+      await page.getByRole('button', { name: 'World settings' }).click();
+      const toggle = page.locator('summary', { hasText: 'Performance' });
+      if (!await toggle.evaluate(el => el.parentElement.open)) await toggle.click();
+      const terrain = page.locator('.perf-startup').getByText(/Terrarium sketch/);
+      await terrain.waitFor({ state: 'visible' });
+      console.log(await terrain.innerText());
+    }
     await page.close();
   }
 } finally { await browser.close(); }

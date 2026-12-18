@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { providerOf } from '../src/lib/diagnostics/providers';
 import { DiagStore, LOST_MS } from '../src/lib/diagnostics/store';
 import { report, type BrowserInfo } from '../src/lib/diagnostics/report';
-import type { Summary } from '../src/lib/diagnostics';
+import { diag, type Summary } from '../src/lib/diagnostics';
 
 const O = 'https://tideline.example';
 
@@ -79,6 +79,19 @@ describe('report', () => {
     gpu: { state: 'unavailable', stat: null }, render: null, work: { quad: 3 }, recent: [], nav: {},
   };
   const b: BrowserInfo = { ua: 'TestBrowser/1', screen: '800×600 CSS px @2x', runtime: 'stream' };
+  it('reports terrain latency and counts only attempted survey fallbacks', () => {
+    diag.terrainStart();
+    diag.terrainSketch(421.2);
+    diag.survey('skipped');
+    diag.survey('applied');
+    diag.survey('empty');
+    diag.survey('failed');
+    const snapshot = diag.summary();
+    expect(snapshot.providers.find(p => p.provider === 'NOAA')?.fallbacks).toBe(2);
+    expect(report(snapshot, b)).toContain('Terrarium sketch in 421 ms · NOAA tiles 1 applied, 1 skipped, 1 empty, 1 failed');
+    diag.terrainStart();
+    expect(diag.summary().terrain).toBeUndefined();
+  });
   it('names the waiting provider and marks missing GPU timers', () => {
     const text = report(summary, b, new Date(0));
     expect(text).toContain('waiting on NOAA: 2 pending, oldest 35.0 s');

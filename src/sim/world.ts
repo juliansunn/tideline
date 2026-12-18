@@ -170,8 +170,11 @@ export class World {
   }
 
   /** Fetch the coarse 3×3 block for the first camera and simulation. */
-  sketch() {
-    return this.loadCoarse(this.ci, this.cj);
+  async sketch() {
+    diag.terrainStart();
+    const start = performance.now();
+    await this.loadCoarse(this.ci, this.cj);
+    if (!this.disposed && this.coarse.has(key(this.ci, this.cj))) diag.terrainSketch(performance.now() - start);
   }
 
   /** First paint from what is in (the coarse block), then stream the tiles. */
@@ -252,6 +255,7 @@ export class World {
     if (this.surveyed.has(base) || Math.abs(i - this.ci) > 1 || Math.abs(j - this.cj) > 1) return;
     this.surveyed.add(base);
     if (!coastalCandidate(this.box(i, j), base)) {
+      diag.survey('skipped');
       stats.note('noaa-skipped');
       return;
     }
@@ -264,16 +268,23 @@ export class World {
         () => this.workers.run({ kind: 'grid', band: this.opts.band, i, j }));
       if (!current()) return;
       stats.note(r.elev ? 'noaa-grid' : r.failed ? 'noaa-error' : 'noaa-empty', performance.now() - start);
-      if (!r.elev) return;
+      if (!r.elev) {
+        diag.survey(r.failed ? 'failed' : 'empty');
+        return;
+      }
       r.sources?.forEach(s => this.sources.add(s));
       this.surveyed.add(r.elev);
       this.full.set(k, blendCoast(base, r.elev, TILE.w));
+      diag.survey('applied');
       if (!this.src && Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1) {
         this.place(i, j, true, false);
         this.changed({ elev: true, image: false });
       }
     } catch {
-      if (current()) stats.note('noaa-error', performance.now() - start);
+      if (current()) {
+        diag.survey('failed');
+        stats.note('noaa-error', performance.now() - start);
+      }
     } finally {
       this.refiningTiles.delete(k);
     }

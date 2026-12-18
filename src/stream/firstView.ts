@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { diag } from '../lib/diagnostics';
 import { attachOrbit } from './previewOrbit';
 import type { Scene } from '../sim/scene';
 import { texelM, xOfLon, yOfLat } from '../sim/terrain/tiles';
@@ -167,6 +168,7 @@ export class FirstView {
       this.view.lookAt(...target);
       this.marks.draw ??= performance.now();
       this.renderer.render(this.scene, this.view);
+      if (!this.marks.submit) diag.firstView();
       this.marks.submit ??= performance.now();
       this.marks.last = performance.now();
     });

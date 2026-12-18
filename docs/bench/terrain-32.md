@@ -21,7 +21,7 @@ With a 90 s NOAA delay, default first view took 3.72 s and streaming preview too
 
 ## Diagnostics and limits
 
-In debug mode inspect `window.__tlStats.events`. The `size` field records elapsed milliseconds for Terrarium sketch/grid and NOAA grid/tile, empty and error events. Window NOAA times include queue time. A skipped survey records `noaa-skipped`. `window.__world.sources` lists contributing window sources. The performance panel in #31 is developed separately.
+In debug mode inspect `window.__tlStats.events`. The `size` field records elapsed milliseconds for Terrarium sketch/grid and NOAA grid/tile, empty and error events. Window NOAA times include queue time. A skipped survey records `noaa-skipped`. `window.__world.sources` lists contributing window sources. The Performance panel and copied diagnostics include Terrarium sketch latency and NOAA outcomes. Skipped coverage checks do not count as failed requests.
 
 The geographic bounds and low-elevation check reject obvious gaps. They are approximate. A low inland tile inside the search bounds can still return no data. The merge feathers four cells into the base around holes and tile edges. This reduces edge discontinuities but does not reconcile vertical datums. Verify live shoreline alignment before relying on a new survey.
 

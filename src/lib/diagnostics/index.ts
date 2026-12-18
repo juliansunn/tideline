@@ -21,6 +21,7 @@ export type Summary = {
   /** Before first view: what the startup is waiting on, oldest first. */
   waiting: Array<{ p: Provider; n: number; oldest: number }>;
   tiles: string;
+  terrain?: string;
   providers: ProviderSummary[];
   frames: { fps: number | null; interval: Stat; cpu: Stat };
   gpu: { state: GpuState; stat: Stat };
@@ -43,6 +44,24 @@ class Diagnostics {
   render: (() => RenderInfo) | null = null;
   work: (() => Record<string, number>) | null = null;
   tiles = '';
+  private sketchMs: number | null = null;
+  private surveys = { applied: 0, skipped: 0, empty: 0, failed: 0 };
+
+  terrainStart() {
+    this.sketchMs = null;
+    this.surveys = { applied: 0, skipped: 0, empty: 0, failed: 0 };
+  }
+  terrainSketch(ms: number) { this.sketchMs = Math.round(ms); }
+  survey(outcome: keyof typeof this.surveys) {
+    this.surveys[outcome]++;
+    if (outcome === 'empty' || outcome === 'failed') this.fallback('NOAA');
+  }
+  private terrainSummary() {
+    const { applied, skipped, empty, failed } = this.surveys;
+    if (this.sketchMs === null && !(applied + skipped + empty + failed)) return;
+    const base = this.sketchMs === null ? 'Terrarium sketch unavailable' : `Terrarium sketch in ${this.sketchMs} ms`;
+    return `${base} · NOAA tiles ${applied} applied, ${skipped} skipped, ${empty} empty, ${failed} failed`;
+  }
 
   ingest = (e: TapEvent) => this.store.ingest(e);
   /** A startup step began (shown with its time since navigation). */
@@ -89,6 +108,7 @@ class Diagnostics {
       firstView: s.firstView,
       waiting: s.firstView === null ? waiting : [],
       tiles: this.tiles,
+      terrain: this.terrainSummary(),
       providers: s.providers(nowE),
       frames: { fps: f.fps, interval: f.interval, cpu: f.cpu },
       gpu: { state: !this.gpuWanted ? 'off' : this.gpuMissing ? 'unavailable' : 'measuring', stat: s.gpuStat() },

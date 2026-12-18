@@ -36,6 +36,7 @@ export function report(s: Summary, b: BrowserInfo, capturedAt = new Date()): str
   for (const st of s.steps) L.push(`  ${st.name.padEnd(22)} ${s1(st.t)}`);
   L.push(s.firstView !== null ? `  time to first view: ${s1(s.firstView)}` : `  no first view yet (${s1(s.now)} so far, step: ${s.current})`);
   for (const w of s.waiting) L.push(`  waiting on ${w.p}: ${w.n} pending, oldest ${s1(w.oldest)}`);
+  if (s.terrain) L.push(`  ${s.terrain}`);
   if (s.tiles) L.push(`  tiles: ${s.tiles}`);
   L.push('');
   L.push('Requests by provider (pending · oldest · p50 · p95 · ok · failed · timeouts · aborted · fallbacks)');

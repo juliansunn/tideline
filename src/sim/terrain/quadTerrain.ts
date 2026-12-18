@@ -26,6 +26,7 @@ import { hostOf, loads, Cancelled } from '../loadQueue';
 import { lowMemory } from '../budget';
 import { gridMeshHeight } from '../meshHeight';
 import { coastalCandidate, blendCoast } from './coastal';
+import { diag } from '../../lib/diagnostics';
 import { stats } from '../stats';
 import { NAIP_BLANK_BYTES, naipTileUrl } from '../../data/elevation';
 import type { FarField } from '../farField';
@@ -393,6 +394,7 @@ async function dem(w: Workers, t: Tile) {
   const start = performance.now();
   const r = await w.run({ kind: 'dem', z: t.z, x: t.x, y: t.y });
   stats.note(r.elev ? 'noaa-tile' : r.failed ? 'noaa-error' : 'noaa-empty', performance.now() - start);
+  if (!r.elev) diag.survey(r.failed ? 'failed' : 'empty');
   return r.elev ?? null;
 }
 
@@ -1004,7 +1006,10 @@ export class QuadTerrain {
       if (eb) this.setElev(t, eb);
       if (noaa) {
         const parent = this.sampleParent(t);
-        if (parent) this.setElev(t, blendCoast(parent, noaa, TILE_PX));
+        if (parent) {
+          this.setElev(t, blendCoast(parent, noaa, TILE_PX));
+          diag.survey('applied');
+        }
       }
       if (mask) {
         const tex = new THREE.Texture(mask.image);
@@ -1031,6 +1036,7 @@ export class QuadTerrain {
             .then(detail => {
               if (detail && !gone()) {
                 this.setElev(t, blendCoast(eb, detail, TILE_PX));
+                diag.survey('applied');
                 this.epoch++;
               }
             }).catch(() => {}).finally(() => { t.refining = false; });
