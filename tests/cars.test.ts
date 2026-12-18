@@ -64,6 +64,30 @@ describe('junctions', () => {
     expect(side.length).toBe(2);
     expect(side.every((l) => l.stops[0].kind === 'stop')).toBe(true);
   });
+  it('uses mapped lights where known, and none where the map has none', () => {
+    // Primary × secondary: guessed lights. Mapped with no light there: none.
+    expect([...junctionsOf(cross(2, 3), []).values()][0].signals).toBe(false);
+    // Side streets meeting: a mapped light 12 m off the centre is the junction's.
+    const lanes = lanesOf(cross(5, 5), false, [{ x: 112, z: 100, kind: 'signal', all: false }]);
+    const into = lanes.filter((l) => l.stops.length);
+    expect(into).toHaveLength(4);
+    expect(into.every((l) => l.stops[0].kind === 'signal')).toBe(true);
+  });
+  it('stops the leg with a mapped stop sign; mapped side streets otherwise flow', () => {
+    // A stop sign on the north-south road 10 m north of the junction.
+    const lanes = lanesOf(cross(5, 5), false, [{ x: 100, z: 90, kind: 'stop', all: false }]);
+    const ns = lanes.filter((l) => l.pts[0] > 50 && l.pts[0] < 150 && l.stops.length);
+    expect(ns).toHaveLength(1);
+    expect(ns[0].pts[2]).toBe(0); // Only the approach from the north.
+    expect(lanes.filter(l => l.stops.length)).toHaveLength(1);
+    expect(lanes.filter((l) => l.pts[2] > 50 && l.pts[2] < 150 && l.pts[0] < 1 && l.stops.length)).toHaveLength(0);
+    // Mapped, nothing there: no all-way stop guessed.
+    expect(lanesOf(cross(5, 5), false, []).some((l) => l.stops.length)).toBe(false);
+  });
+  it('an all-way stop stops everyone', () => {
+    const lanes = lanesOf(cross(5, 5), false, [{ x: 105, z: 104, kind: 'stop', all: true }]);
+    expect(lanes.filter((l) => l.stops.length)).toHaveLength(4);
+  });
   it('no stops along a freeway', () => {
     const lanes = lanesOf(cross(0, 6), false);
     expect(lanes.filter((l) => l.cls === 0).every((l) => !l.stops.length)).toBe(true);

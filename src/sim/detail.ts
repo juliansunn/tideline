@@ -1049,13 +1049,15 @@ export class Detail {
 
   /** Every built tile's roads and where its frame is now: world = (ox + x·kx, oz + z·kz). */
   roadTiles() {
-    const far = this.scene.farField, out: Array<{ key: string; roads: Float32Array; ox: number; oz: number; kx: number; kz: number }> = [];
+    const far = this.scene.farField;
+    /** box: west, north, east, south (degrees); sx, sy: the tile's metres per degree (its roads' frame) */
+    const out: Array<{ key: string; roads: Float32Array; ox: number; oz: number; kx: number; kz: number; box: [number, number, number, number]; sx: number; sy: number }> = [];
     if (!far) return out;
     for (const [key, t] of this.tiles) {
       if (!t.roads) continue;
       const [x, y] = key.split('/').map(Number);
       const [ox, oz] = far.toLocal(lonOf(x), latOf(y));
-      out.push({ key, roads: t.roads, ox, oz, kx: far.scale.x / t.scale[0], kz: far.scale.y / t.scale[1] });
+      out.push({ key, roads: t.roads, ox, oz, kx: far.scale.x / t.scale[0], kz: far.scale.y / t.scale[1], box: [lonOf(x), latOf(y), lonOf(x + 1), latOf(y + 1)], sx: t.scale[0], sy: t.scale[1] });
     }
     return out;
   }
