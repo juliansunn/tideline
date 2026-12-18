@@ -71,6 +71,9 @@ const tileY = (lat: number, z: number) => {
 // A ring that just loaded (or came into range) blends in from what drew
 // there before: its own previous tiles where they overlap, else the next
 // ring out. uMorph runs 0 → 1 over MORPH_S.
+// Fade radially so neither the transition nor its corners trace the tile box.
+// Finish before the 0.004 overlap where the outer mesh can win the depth test.
+const INNER = 0.26, OUTER = 0.49;
 const SAMPLE = /* glsl */ `
 const float SEA = 1.5;
 uniform float uRise; // sea level what-if (m): ground up to SEA + uRise is sea
@@ -117,6 +120,12 @@ float meshElev(sampler2D t, ivec2 size, float grid, vec2 uv) {
 }
 bool inBox(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
 vec2 boxUV(vec2 merc, vec4 box) { return (merc - box.xy) / (box.zw - box.xy); }
+float edgeBlend(vec2 uv, vec2 merc) {
+  vec2 d = uv - 0.5;
+  float r2 = dot(d, d);
+  if (uHasPar < 0.5 || r2 <= ${INNER * INNER} || !inBox(boxUV(merc, uParMerc))) return 0.0;
+  return smoothstep(${INNER}, ${OUTER}, sqrt(r2));
+}
 float morphK() { return smoothstep(0.0, 1.0, uMorph); }
 float fromElev(vec2 merc, float own) {
   if (uHasPrev > 0.5) { vec2 uv = boxUV(merc, uPrevMerc); if (inBox(uv)) return meshElev(uPrevElev, uPrevSize, uPrevGrid, uv); }
@@ -153,6 +162,8 @@ ${SAMPLE}void main() {
   float e = ringElev(aUV);
   float k = morphK();
   if (k < 1.0) e = mix(fromElev(merc, e), e, k);
+  float edge = edgeBlend(aUV, merc);
+  if (edge > 0.0) e = mix(e, meshElev(uParElev, uParSize, uParGrid, boxUV(merc, uParMerc)), edge);
   float y = e > SEA + uRise ? e : uLevel;
   vH = y;
   vMerc = merc;
@@ -191,6 +202,8 @@ in vec2 vMerc;
 uniform sampler2D uRingElev;
 uniform sampler2D uRingImg;
 uniform ivec2 uRingSize;
+uniform vec2 uParCell;
+uniform sampler2D uParLake;
 uniform vec2 uRingCell;  // metres per elevation texel (x, z)
 uniform vec4 uHole;      // lon/lat box drawn by the ring inside: w, s, e, n
 uniform float uHoleIsWin; // the hole is the detailed window: only cut where its tile is in
@@ -229,10 +242,14 @@ void main() {
   float eOwn = re(vUV);
   float eFrom = k < 1.0 ? fromElev(vMerc, eOwn) : eOwn;
   float e = mix(eFrom, eOwn, k);
+  float edge = edgeBlend(vUV, vMerc);
+  vec2 puv = boxUV(vMerc, uParMerc);
+  if (edge > 0.0) e = mix(e, texElev(uParElev, uParSize, puv), edge);
   if (e <= SEA + uRise) {
     col = aerialOcean(vPos, V, uLevel, 0.0);
   } else {
     float lake = uHasLake > 0.5 ? texture(uRingLake, vUV).r : 0.0;
+    if (edge > 0.0) lake = mix(lake, textureLod(uParLake, puv, 0.0).r, edge);
     if (overlap && lake < 0.7) discard;
     if (lake >= 0.7) {
       fragColor = vec4(applyFog(inlandWater(vPos, V, e), vPos), 1.0);
@@ -240,6 +257,14 @@ void main() {
     }
     float dx = (re(vUV + vec2(px.x, 0.0)) - re(vUV - vec2(px.x, 0.0))) * uExag / (2.0 * uRingCell.x);
     float dz = (re(vUV + vec2(0.0, px.y)) - re(vUV - vec2(0.0, px.y))) * uExag / (2.0 * uRingCell.y);
+    // Match the outer ring's lighting too. Fine normals alone reveal the seam.
+    if (edge > 0.0) {
+      vec2 dp = 1.0 / vec2(uParSize);
+      float hx = texElev(uParElev, uParSize, puv + vec2(dp.x, 0.0)) - texElev(uParElev, uParSize, puv - vec2(dp.x, 0.0));
+      float hz = texElev(uParElev, uParSize, puv + vec2(0.0, dp.y)) - texElev(uParElev, uParSize, puv - vec2(0.0, dp.y));
+      dx = mix(dx, hx * uExag / (2.0 * uParCell.x), edge);
+      dz = mix(dz, hz * uExag / (2.0 * uParCell.y), edge);
+    }
     vec3 n = normalize(vec3(-dx, 1.0, -dz));
     vec3 albedo = ramp(e);
     if (uHasImg > 0.5) {
@@ -250,6 +275,11 @@ void main() {
       vec4 fi = fromImg(vMerc);
       vec3 from = mix(ramp(e), fi.rgb, fi.a * smoothstep(0.015, 0.05, max(fi.r, max(fi.g, fi.b))));
       albedo = mix(from, albedo, k);
+    }
+    if (edge > 0.0) {
+      vec3 img = liftShadows(texture(uParImg, puv).rgb);
+      vec3 parent = mix(ramp(e), img, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
+      albedo = mix(albedo, parent, edge);
     }
     albedo = rockFace(vPos, n, albedo, dist);
     float lambert = max(dot(n, uSun), 0.0);
@@ -428,6 +458,8 @@ export class FarField {
           uRingElev: { value: elevTex },
           uRingImg: { value: imgTex },
           uRingSize: { value: new THREE.Vector2(2, 2) },
+          uParLake: { value: this.blankElev },
+          uParCell: { value: new THREE.Vector2(1, 1) },
           uRingCell: { value: new THREE.Vector2(1000, 1000) },
           uMerc: { value: new THREE.Vector4(0, 0, 1, 1) },
           uOrigin: { value: this.origin },
@@ -516,7 +548,7 @@ export class FarField {
       sig += `|${r.loadedKey}:${Math.round(r.morph * 20)}`;
       // During a blend the parent's elevation can change even when the
       // parent mesh itself is entirely hidden.
-      if (r.morph < 1 && r.par) sig += '/' + r.par.loadedKey;
+      if (r.par) sig += '/' + r.par.loadedKey;
     }
     return sig;
   }
@@ -581,6 +613,8 @@ export class FarField {
         r.morph = Math.max(0, r.morph - dt / MORPH_S);
         if (r.morph <= 0) r.shown = false;
       }
+      // Outer tiles can arrive after this ring has finished its entrance.
+      if (r.shown && r.morph >= 1) r.par = coarser();
       if (r.prev && r.morph >= 1) this.dropPrev(r);
       r.mesh.visible = r.hMesh.visible = r.shown;
       if (r.shown) this.firstRing = true;
@@ -603,6 +637,8 @@ export class FarField {
       const hasPar = !!par;
       u.uHasPar.value = hasPar ? 1 : 0;
       if (hasPar) {
+        u.uParLake.value = par.lakeTex ?? this.blankElev;
+        u.uParCell.value = par.mat.uniforms.uRingCell.value;
         u.uParElev.value = par.elevTex;
         u.uParImg.value = par.imgTex;
         (u.uParSize.value as THREE.Vector2).copy(par.mat.uniforms.uRingSize.value as THREE.Vector2);
@@ -799,6 +835,15 @@ export class FarField {
           const m0 = r.merc[0] + u * (r.merc[2] - r.merc[0]), m1 = r.merc[1] + v * (r.merc[3] - r.merc[1]);
           const from = (r.prev && sampleBox(r.prev.elev, r.prev.size, r.grid, r.prev.merc, m0, m1, sea)) ?? (par?.loaded && par.elev ? sampleBox(par.elev, par.n * T, par.grid, par.merc, m0, m1, sea) : null) ?? h;
           h = from + (h - from) * k;
+        }
+        if (par?.elev && par.loaded) {
+          const r2 = (u - 0.5) ** 2 + (v - 0.5) ** 2;
+          if (r2 > INNER * INNER) {
+            const t = Math.min(1, (Math.sqrt(r2) - INNER) / (OUTER - INNER));
+            const mx = r.merc[0] + u * (r.merc[2] - r.merc[0]), my = r.merc[1] + v * (r.merc[3] - r.merc[1]);
+            const outer = sampleBox(par.elev, par.n * T, par.grid, par.merc, mx, my, sea);
+            if (outer !== null) h += (outer - h) * ease(t);
+          }
         }
         return h > sea ? h : 0;
       };
