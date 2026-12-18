@@ -2,7 +2,7 @@
 // surface and compare MSAA at the same drawing-buffer size.
 // BASE=http://127.0.0.1:3197 node scripts/lake-bench.mjs check-out/tahoe [--gpu]
 import { profileLake } from './lake-gpu.mjs';
-import { chromium } from 'playwright-core';
+import { openBenchPage } from './bench-browser.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 
 const gpu = process.argv.includes('--gpu');
@@ -14,9 +14,9 @@ if (!Number.isInteger(frames) || frames < 1 || !(cover >= 0 && cover <= 100)) th
 const viewport = { width: 640, height: 360 };
 const location = { lat: 38.966, lon: -120.07 };
 await mkdir(dir, { recursive: true });
-const browser = await chromium.launch({ channel: 'chrome', args: ['--use-angle=metal'] });
+const browser = await openBenchPage(viewport);
 try {
-  const page = await browser.newPage({ viewport, deviceScaleFactor: 2 });
+  const { page } = browser;
   page.on('crash', () => console.log('Browser tab crashed'));
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -66,7 +66,8 @@ try {
   }, { ...location, cover });
   if (errors.length) throw Error(errors[0]);
   console.log(setup);
-  const report = { setup, location, viewport, chrome: browser.version(), runs: [] };
+  const report = { setup, location, viewport: await page.evaluate(() => ({ width: innerWidth, height: innerHeight })),
+    device: browser.device, chrome: browser.version, runs: [] };
   if (gpu) {
     report.gpuTiming = await page.evaluate(profileLake, frames);
     if (errors.length) throw Error(errors[0]);
