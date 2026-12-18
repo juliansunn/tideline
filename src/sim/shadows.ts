@@ -1,5 +1,5 @@
 // Sun shadows from the 3D detail (buildings, bridges, trees) onto everything
-// near the eye: one orthographic depth map along the key light, centred ahead
+// near the eye: orthographic depth maps along the key light, centred ahead
 // of the eye and snapped to its own texels so it doesn't shimmer as the eye
 // moves. The terrain's own shadows are baked (lighting.ts); this adds what the
 // heightmap can't know about. Casters draw with their own vertex shaders (the
@@ -180,5 +180,29 @@ export class SunShadow {
 
   dispose() {
     this.rt.dispose();
+  }
+}
+
+/** High quality only. Coarse coverage to the edge of the detail layer.
+ * Keep the last projection AND texture between updates. A jump or time
+ * lapse can invalidate the projection before the next scheduled refresh. */
+export class FarShadow extends SunShadow {
+  static readonly radiusM = 4000;
+  private centre = new THREE.Vector3();
+  private light = new THREE.Vector3();
+  private age = 0;
+
+  constructor() {
+    super(2048);
+  }
+
+  update(renderer: THREE.WebGLRenderer, root: THREE.Object3D, extra: number, centre: THREE.Vector3, sun: THREE.Vector3) {
+    if (!this.stale && ++this.age < 6 && this.centre.distanceToSquared(centre) < 400 ** 2
+        && this.light.dot(sun) > 0.99996) return;
+    this.age = 0;
+    this.centre.copy(centre);
+    this.light.copy(sun);
+    this.place(centre, sun, FarShadow.radiusM);
+    this.render(renderer, root, extra);
   }
 }

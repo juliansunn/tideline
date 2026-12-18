@@ -53,26 +53,40 @@ uniform mat4 uShadowMat;    // world → (uv, depth)
 uniform float uShadowOn;    // strength: 0 off (night, cloud, high up, low quality)
 uniform float uShadowTexel; // one texel in uv
 uniform float uShadowOff;   // one texel in metres
+uniform highp sampler2DShadow uShadowFar;
+uniform mat4 uShadowFarMat;
+uniform float uShadowFarOff; // zero when the far cascade is disabled
+float shadowEdge(vec3 p) {
+  vec3 e = min(p, 1.0 - p);
+  return smoothstep(0.0, 0.08, min(min(e.x, e.y), e.z));
+}
+float nearVisibility(vec3 p, float grazing) {
+  float z = p.z - 0.00004;
+  // Low uses only hardware filtering. Widen the five-tap kernel at grazing
+  // angles where shadows stretch away from the caster.
+  float v = texture(uShadowMap, vec3(p.xy, z));
+  if (uShadowTexel >= 1.0 / 512.0) return v;
+  float t = uShadowTexel * (1.0 + 0.35 * grazing);
+  return v * 0.28
+    + (texture(uShadowMap, vec3(p.xy + vec2(t, t), z)) + texture(uShadowMap, vec3(p.xy + vec2(-t, t), z))
+     + texture(uShadowMap, vec3(p.xy + vec2(t, -t), z)) + texture(uShadowMap, vec3(p.xy - vec2(t, t), z))) * 0.18;
+}
 float sunShadow(vec3 pos, vec3 n) {
   if (uShadowOn < 0.005) return 1.0;
-  // Pushed off the surface by a texel or two (more where the sun grazes it): no acne.
-  float ndl = clamp(dot(n, uSun), 0.0, 1.0);
-  vec4 s = uShadowMat * vec4(pos + n * uShadowOff * (1.0 + 2.0 * (1.0 - ndl)), 1.0);
-  vec3 p = s.xyz / s.w;
-  vec2 e = min(p.xy, 1.0 - p.xy);
-  float edge = smoothstep(0.0, 0.08, min(e.x, e.y));
-  if (edge <= 0.0 || p.z >= 1.0) return 1.0;
-  float z = p.z - 0.00004;
-  // On 512 px maps the hardware comparison already blends four depth
-  // samples. Skip the extra taps across every receiving pixel on Low.
-  if (uShadowTexel >= 1.0 / 512.0) {
-    return mix(1.0, texture(uShadowMap, vec3(p.xy, z)), uShadowOn * edge);
+  float grazing = 1.0 - clamp(dot(n, uSun), 0.0, 1.0);
+  vec3 bias = n * (1.0 + 2.0 * grazing);
+  vec3 p = (uShadowMat * vec4(pos + bias * uShadowOff, 1.0)).xyz;
+  float edge = shadowEdge(p);
+  float v = edge > 0.0 ? nearVisibility(p, grazing) : 1.0;
+  float outer = 1.0;
+  if (edge < 1.0 && uShadowFarOff > 0.0) {
+    // Hardware PCF alone spans ~4 m here. Limit the normal offset to
+    // keep low buildings and trees attached to their shadows.
+    vec3 q = (uShadowFarMat * vec4(pos + bias * (0.5 * uShadowFarOff), 1.0)).xyz;
+    float fade = shadowEdge(q);
+    if (fade > 0.0) outer = mix(1.0, texture(uShadowFar, vec3(q.xy, q.z - 0.00004)), fade);
   }
-  float t = uShadowTexel * 0.9;
-  float v = texture(uShadowMap, vec3(p.xy, z)) * 0.36
-    + (texture(uShadowMap, vec3(p.xy + vec2(t, t), z)) + texture(uShadowMap, vec3(p.xy + vec2(-t, t), z))
-     + texture(uShadowMap, vec3(p.xy + vec2(t, -t), z)) + texture(uShadowMap, vec3(p.xy - vec2(t, t), z))) * 0.16;
-  return mix(1.0, v, uShadowOn * edge);
+  return mix(1.0, mix(outer, v, edge), uShadowOn);
 }
 float elevAt(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
 uniform bool uFloatLinear;

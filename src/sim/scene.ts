@@ -14,7 +14,7 @@ import { changedRect, seabedRect, type Rect } from './textureEdits';
 import { LakeCells } from './lakeCells';
 import { NOISE_N, noiseLattice } from './noiseLattice';
 import { Reflection } from './reflection';
-import { SunShadow, depthMaterial } from './shadows';
+import { FarShadow, SunShadow, depthMaterial } from './shadows';
 import { MAP_INLAND, MAP_OCEAN } from './flood';
 import { loads } from './loadQueue';
 import type { LightMap } from './lighting';
@@ -195,6 +195,7 @@ export class Scene {
     if (!Scene.blank) { Scene.blank = new THREE.DataTexture(new Uint8Array(4), 1, 1); Scene.blank.needsUpdate = true; }
     return Scene.blank;
   }
+  private farShadow: FarShadow | null = null;
   private shadow: SunShadow | null = null;
   /** Sun shadow map size (texels a side); 0 turns detail shadows off (quality ladder). */
   shadowSize = 2048;
@@ -600,6 +601,9 @@ export class Scene {
       uReflLevel: { value: 0 },
       uReflPass: { value: 0 },
       // Sun shadows from the detail layer (shadows.ts).
+      uShadowFar: { value: null },
+      uShadowFarMat: { value: new THREE.Matrix4() },
+      uShadowFarOff: { value: 0 },
       uShadowMap: { value: null },
       uShadowMat: { value: new THREE.Matrix4() },
       uShadowOn: { value: 0 },
@@ -1230,6 +1234,12 @@ export class Scene {
     if (!this.shadow) this.shadow = new SunShadow(this.shadowSize);
     const s = this.shadow;
     s.resize(this.shadowSize);
+    if (s.size < 2048 && this.farShadow) {
+      this.farShadow.dispose();
+      this.farShadow = null;
+      u.uShadowFar.value = null;
+      u.uShadowFarOff.value = 0;
+    }
     // Normally redraw every moving frame for even pacing. Lowest (4/6)
     // used to drop shadows altogether. Reuse its world-space map in motion
     // too, except on a camera jump where it no longer covers the view.
@@ -1261,6 +1271,13 @@ export class Scene {
       (u.uShadowMat.value as THREE.Matrix4).copy(s.matrix);
       u.uShadowTexel.value = 1 / s.size;
       u.uShadowOff.value = s.texel;
+    }
+    if (s.size >= 2048) {
+      const far = this.farShadow ??= new FarShadow();
+      far.update(this.renderer, this.layers, extra, c, sun);
+      u.uShadowFar.value = far.texture;
+      (u.uShadowFarMat.value as THREE.Matrix4).copy(far.matrix);
+      u.uShadowFarOff.value = far.texel;
     }
     u.uShadowOn.value = on;
   }
@@ -1703,6 +1720,7 @@ export class Scene {
     this.post?.dispose();
     this.reflection?.dispose();
     this.shadow?.dispose();
+    this.farShadow?.dispose();
     this.renderer.dispose();
   }
 }

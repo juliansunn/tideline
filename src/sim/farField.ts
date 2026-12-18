@@ -279,7 +279,7 @@ void main() {
       albedo = mix(albedo, parent, edge);
     }
     albedo = rockFace(vPos, n, albedo, dist);
-    float lambert = max(dot(n, uSun), 0.0);
+    float lambert = max(dot(n, uSun), 0.0) * sunShadow(vPos, n);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1 * rainDarkening(step(uLevel, e));
     if (lake > 0.3) col = mix(col, inlandWater(vPos, V, e), smoothstep(0.3, 0.7, lake));
