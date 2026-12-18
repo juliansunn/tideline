@@ -1,7 +1,7 @@
 // Streamed Lake Tahoe, fixed forecast and camera. Capture the final water
 // surface and compare MSAA at the same drawing-buffer size.
 // BASE=http://127.0.0.1:3197 node scripts/lake-bench.mjs check-out/tahoe [--gpu]
-import { profileLake } from './lake-gpu.mjs';
+import { profileHdr } from './lake-gpu.mjs';
 import { openBenchPage } from './bench-browser.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 
@@ -69,7 +69,7 @@ try {
   const report = { setup, location, viewport: await page.evaluate(() => ({ width: innerWidth, height: innerHeight })),
     device: browser.device, chrome: browser.version, runs: [] };
   if (gpu) {
-    report.gpuTiming = await page.evaluate(profileLake, frames);
+    report.gpuTiming = await page.evaluate(profileHdr, { pairs: frames });
     if (errors.length) throw Error(errors[0]);
     const { wallMs, elapsedMs, samples, mirror, summary } = report.gpuTiming;
     console.log({ wallMs, elapsedMs, samples, mirror });

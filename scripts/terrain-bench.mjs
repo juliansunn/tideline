@@ -1,5 +1,5 @@
 // BASE=http://localhost:3032 MODE=stream NOAA=delay node scripts/terrain-bench.mjs
-import { readFileSync } from 'node:fs';
+import { surveyReplay } from './santa-cruz-survey.mjs';
 import { chromium } from 'playwright-core';
 
 const sites = {
@@ -15,23 +15,10 @@ try {
     page.on('pageerror', e => console.warn(e.message.slice(0, 160)));
     let requests = 0;
     page.context().on('request', r => { if (r.url().includes('DEM_all')) requests++; });
-    const fixture = NOAA === 'fixture' && new Float32Array(readFileSync('tests/fixtures/santa-cruz/terrain.f32').buffer);
-    if (NOAA) await page.context().route(/DEM_all/, async r => {
+    if (NOAA === 'fixture' || NOAA === 'empty') {
+      await page.context().route(/DEM_all/, surveyReplay(NOAA === 'empty'));
+    } else if (NOAA) await page.context().route(/DEM_all/, async r => {
       if (NOAA === 'delay') await new Promise(resolve => setTimeout(resolve, 90000).unref());
-      if (NOAA === 'empty' || fixture) {
-        const [w,h] = new URL(r.request().url()).searchParams.get('size').split(',').map(Number);
-        const grid = new Float32Array(w*h).fill(-99999);
-        const params = new URL(r.request().url()).searchParams;
-        if (fixture && params.get('bboxSR') === '4326') {
-          const [west,south,east,north] = params.get('bbox').split(',').map(Number);
-          for (let y=0; y<h; y++) for (let x=0; x<w; x++) {
-            const i = Math.floor((west+(east-west)*(x+.5)/w+122.07)/.08*1280);
-            const j = Math.floor((36.976-north+(north-south)*(y+.5)/h)/.03*601);
-            if (i>=0 && i<1280 && j>=0 && j<601) grid[y*w+x] = fixture[j*1280+i]+.042672;
-          }
-        }
-        return r.fulfill({body: Buffer.from(grid.buffer), headers:{'Access-Control-Allow-Origin':'*'}});
-      }
       return r.abort();
     });
     if (process.env.NO_IMAGE) await page.context().route('https://*.nationalmap.gov/**', r => r.abort());
