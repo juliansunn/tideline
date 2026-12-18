@@ -7,6 +7,9 @@ import { waterMask } from './waterMask';
 import { paintGround } from '../groundPaint';
 import type { AnyJob, TileJob } from './workers';
 import { elevationJob, isElevationJob } from './elevationJobs';
+import { tapWorkerFetch } from '../../lib/diagnostics/tap';
+
+tapWorkerFetch(); // request timings for the Performance panel (workers.ts forwards them)
 
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
 

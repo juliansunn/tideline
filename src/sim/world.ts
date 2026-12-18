@@ -10,6 +10,7 @@ import { terrariumGrid } from './terrarium';
 import { budget } from './budget';
 import { landGrid, levelLakes, type WaterMask } from './terrain/waterMask';
 import { MAP_INLAND } from './flood';
+import { diag } from '../lib/diagnostics';
 
 /** Zoom of the water map tiles the window's land grid comes from (~15 m per mask pixel). */
 const LAND_Z = 13;
@@ -228,6 +229,7 @@ export class World {
       ? await Promise.race([coastal, new Promise<null>(resolve => setTimeout(() => resolve(null), 1500))])
       : await coastal;
     if (!elev && !this.disposed) {
+      diag.fallback('NOAA'); // no NOAA grid (yet): race global heights
       const { dLon, dLat } = this.opts;
       const fallback = terrariumGrid([(i - 1) * dLon, (j - 1) * dLat, (i + 2) * dLon, (j + 2) * dLat], COARSE.w, COARSE.h, 12);
       // A missing grid can't win the race. Keep the other request alive.
@@ -257,6 +259,7 @@ export class World {
           this.full.set(k, r.elev);
         } else {
           // No NOAA coverage here: global ~15 m heights instead.
+          diag.fallback('NOAA');
           const { dLon, dLat } = this.opts;
           const g = await terrariumGrid([i * dLon, j * dLat, (i + 1) * dLon, (j + 1) * dLat], TILE.w, TILE.h, LAND_Z, this.landFrom ? this.waterTile : undefined);
           if (!g) throw new Error('no terrain');

@@ -17,6 +17,7 @@ import { moonPhase } from './astro';
 import { CLEAR, blendWind, litShare, moonPhaseName, moonPosition, nextSunEvent, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import { Governor } from './governor';
+import { diag } from '../lib/diagnostics';
 import { Jobs } from './jobs';
 import { stats } from './stats';
 import {
@@ -1279,6 +1280,7 @@ export class Engine {
   readonly nav: MapNav;
 
   private frame = (nowMs: number) => {
+    const work0 = performance.now(), dtMs = this.prev ? nowMs - this.prev : 0;
     const dt = Math.min(0.1, Math.max(0, (nowMs - this.prev) / 1000));
     this.prev = nowMs;
     const { start, end } = this.tides;
@@ -1322,7 +1324,10 @@ export class Engine {
 
     this.updateFlood();
     this.updateFocus(nowMs);
+    const gl = scene.renderer.getContext() as WebGL2RenderingContext;
+    diag.gpuBegin(gl);
     scene.render(this.waveClock);
+    diag.gpuEnd();
     this.chart.t = this.t;
     this.chart.now = Date.now() / 1000;
     this.chart.runup = scene.showSwash ? this.runup : 0;
@@ -1340,6 +1345,7 @@ export class Engine {
       this.renderProbe();
     }
     this.emit();
+    diag.frame(dtMs, performance.now() - work0);
     this.raf = requestAnimationFrame(this.frame);
   };
 }

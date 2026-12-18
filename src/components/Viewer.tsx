@@ -35,6 +35,8 @@ import {
 } from '@/lib/areas';
 import { runTour, tourStops, type TourProgress } from '@/sim/areaBuild';
 import { snap as snapGrid } from '@/data/geo';
+import { diag } from '@/lib/diagnostics';
+import PerfPanel from '@/components/PerfPanel';
 
 /** Weather and swell over time (Open-Meteo), tide context: fetched by the
  *  browser itself (src/data/conditions.ts), snapped to a ~5 km grid as before. */
@@ -641,6 +643,25 @@ function SeaLevel({ rise, onChange }: { rise: number; onChange: (m: number) => v
   );
 }
 
+/** What the Performance panel reads about the renderer and outstanding work (read only while it's open). */
+function registerProbes(engine: Engine, snap: () => Snapshot | null) {
+  const renderer = engine.scene.renderer, gl = renderer.getContext() as WebGL2RenderingContext;
+  let gpu = '', webgpu: boolean | null = null;
+  void Promise.resolve(hasWebGpu()).then((v) => { webgpu = !!v; }, () => { webgpu = false; });
+  diag.render = () => {
+    if (!gpu) {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      gpu = String(gl.getParameter(dbg ? dbg.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || 'unknown GPU');
+    }
+    const q = snap()?.quality;
+    return {
+      api: 'WebGL 2', gpu, width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, dpr: +renderer.getPixelRatio().toFixed(2),
+      quality: q ? (q.mode === 'auto' ? `auto (${q.level})` : q.level) : '–', webgpu,
+    };
+  };
+  diag.work = () => Object.fromEntries(Object.entries(stats.busy).map(([k, f]) => [k, f()]));
+}
+
 /** The 3D world, opened at a point: explore it, change it, fly through it. */
 export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(scene: Scene): void; reveal(): void }; lat: number; lon: number; name?: string }) {
   const sceneRef = useRef<HTMLCanvasElement>(null);
@@ -656,6 +677,10 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   const [progress, setProgress] = useState('Loading…');
   /** The World settings drawer (sea, weather, layers, view). */
   const [drawerOpen, setDrawerOpen] = useState(false);
+  /** World settings' Performance section (measures only while open). */
+  const [perfOpen, setPerfOpen] = useState(false);
+  const snapRef = useRef<Snapshot | null>(null);
+  snapRef.current = snap;
   // Quadtree terrain preview: read after mount (the URL / storage aren't there on the server).
   const [quadTerrain, setQuadTerrain] = useState(false);
   useEffect(() => setQuadTerrain(Scene.quadWanted()), []);
@@ -837,7 +862,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
     let cancelled = false;
     const isCancelled = () => cancelled;
     (async () => {
-      const data = await loadWorld(lat, lon, name, setProgress);
+      const data = await loadWorld(lat, lon, name, (p) => { diag.step(p.replace(/…$/, '')); setProgress(p); });
       if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const { region, terrain } = data.info;
       const sources = (tides: string, datums: string) =>
@@ -848,6 +873,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       // Let the loading screen paint before the engine's setup (one long task otherwise).
       await new Promise((r) => setTimeout(r, 0));
       if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
+      diag.step('Starting the renderer');
       const engine = new Engine(sceneRef.current, chartRef.current, {
         info: data.info, elev: data.world.elev, land: data.world.land, tides: data.tides, waves: { error: 'pending' },
         imagery: data.world.canvas, explore: { waveFactor: data.waveFactor },
@@ -855,8 +881,10 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       engine.scene.datum = data.info.region.datums.navd88; // the quadtree's heights are NAVD88
       engineRef.current = engine;
       stream?.connect(engine.scene);
-      const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { setViewReady(true); stream?.reveal(); offReady(); } });
-      sessionRef.current = attachWorld(engine, data.world, { tiles: setTiles, conditions:setConditions, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
+      const offReady = engine.every(100, () => { if (engine.scene.firstViewReady) { diag.firstView(); setViewReady(true); stream?.reveal(); offReady(); } });
+      diag.step('Loading the view');
+      registerProbes(engine, () => snapRef.current);
+      sessionRef.current = attachWorld(engine, data.world, { tiles: (t) => { diag.tiles = t; setTiles(t); }, conditions:setConditions, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
       sessionRef.current.deck.setVolumetric(volumeRef.current);
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads, __tlDeck: sessionRef.current.deck });
@@ -898,6 +926,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       window.removeEventListener('keydown', onKey);
       engineRef.current?.dispose();
       engineRef.current = null;
+      diag.render = diag.work = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lat, lon]);
@@ -928,6 +957,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   // While flying, only the mode switch and the flight instruments show.
   const chrome = !chromeHidden && !flying;
   const loading = !!tiles;
+  /** Before the first view: World settings shows only Performance, above the loading screen. */
+  const early = !viewReady && !error;
 
   return (
     <>
@@ -968,11 +999,11 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       )}
       {/* World settings stay reachable while flying (folded when you take off). */}
       {!chromeHidden && (
-        <button type="button" className="drawer-toggle" aria-expanded={drawerOpen} aria-controls="world-settings"
-          onClick={() => setDrawerOpen((o) => !o)}>{drawerOpen ? 'Close' : 'World settings'}</button>
+        <button type="button" className={`drawer-toggle${early ? ' early' : ''}`} aria-expanded={drawerOpen} aria-controls="world-settings"
+          onClick={() => { if (early) setPerfOpen(true); setDrawerOpen((o) => !o); }}>{drawerOpen ? 'Close' : 'World settings'}</button>
       )}
 
-      <aside id="world-settings" className={`drawer${drawerOpen && !chromeHidden ? ' open' : ''}`} aria-label="World settings" hidden={!drawerOpen || chromeHidden}>
+      <aside id="world-settings" className={`drawer${drawerOpen && !chromeHidden ? ' open' : ''}${early ? ' early' : ''}`} aria-label="World settings" hidden={!drawerOpen || chromeHidden}>
         {s?.simulated && (
           <div className="whatif">
             <span>You&apos;ve changed this world.</span>
@@ -980,6 +1011,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
           </div>
         )}
 
+        {!early && (<>
         <details className="section" open={hereOpen} onToggle={(e) => setHereOpen(e.currentTarget.open)}>
           <summary>Here now</summary>
           <div className="section-body here">
@@ -1225,6 +1257,12 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
               </dl>
             )}
           </div>
+        </details>
+        </>)}
+
+        <details className="section" open={perfOpen || early} onToggle={(e) => { if (!early) setPerfOpen(e.currentTarget.open); }}>
+          <summary>Performance</summary>
+          {(perfOpen || early) && drawerOpen && !chromeHidden && <PerfPanel />}
         </details>
       </aside>
 
