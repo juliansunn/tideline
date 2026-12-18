@@ -136,6 +136,7 @@ and `/api/waves` are functions whose responses the CDN caches (3 h for tides, 15
 - Tide predictions: NOAA CO-OPS, public domain.
 - Elevation: NOAA NCEI Continuously Updated DEM (CUDEM) 1/9 arc-second, public domain; AWS Terrain Tiles (Terrarium) for the far field and inland.
 - Imagery: USDA NAIP and the USGS imagery basemap via The National Map, public domain.
+- Road traffic uses simulated demand and signal timing. With cars enabled, the browser requests nearby traffic lights and signs from OpenStreetMap (ODbL) via Overpass, one tile at a time. Results are cached for 30 days where available. While offline or waiting, cars use estimated junction rules. Give-way signs are treated as stops.
 - Buildings and trees: OpenStreetMap via OpenFreeMap (ODbL), Overture Maps, NLCD tree canopy (USFS, public domain).
 - Waves: NOAA NDBC and Scripps CDIP buoys; forecasts from Open-Meteo (CC BY 4.0).
 - Weather: Open-Meteo forecast API (CC BY 4.0).
