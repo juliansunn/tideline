@@ -1,0 +1,27 @@
+// Byte codes shared with BUILDING_FS. Explicit tags take precedence over land use.
+const materials = new Map(Object.entries({
+  brick: 1, concrete: 2, glass: 3, metal: 4, steel: 4, plaster: 5, stucco: 5,
+  stone: 6, wood: 7, timber_framing: 7,
+}));
+type Tags = Record<string, unknown>;
+function kind(tag: unknown, area: number, h: number) {
+  switch (tag) {
+    case 'house': case 'detached': case 'terrace': case 'garage': case 'semidetached_house': return 0;
+    case 'apartments': case 'hotel': case 'dormitory': return 1;
+    case 'residential': return h <= 8 && area < 350 ? 0 : 1;
+    case 'office': return 2;
+    case 'commercial': return h <= 9 ? 3 : 2;
+    case 'shop': case 'retail': case 'supermarket': case 'mall': return 3;
+    case 'industrial': case 'warehouse': case 'factory': case 'hangar': case 'shed': return 4;
+    case 'school': case 'hospital': case 'church': case 'mosque': case 'civic': case 'education': case 'religious': return 5;
+    default: return undefined;
+  }
+}
+export function buildingStyle(tags: Tags, landuse: unknown, area: number, h: number, aspect: number) {
+  const fallback = h <= 8 ? (area < 350 ? 0 : area > 1200 || aspect > 3 ? 4 : 3) : h >= 36 || area > 1200 ? 2 : 1;
+  const type = kind(tags.class, area, h) ?? kind(tags.subtype, area, h) ?? kind(landuse, area, h) ?? fallback;
+  const material = materials.get(String(tags.facade_material)) ?? 0;
+  const floors = Number(tags.num_floors);
+  const floor = floors > 0 ? Math.max(25, Math.min(60, Math.round(h * 10 / floors))) : type < 2 ? 30 : type === 4 ? 50 : 36;
+  return { type, material, floor };
+}
