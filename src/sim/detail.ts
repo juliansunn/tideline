@@ -134,6 +134,8 @@ in vec3 position;
 in vec3 normal;
 in vec3 color;
 in vec2 facade;
+in vec4 aStyle;
+flat out vec4 vStyle;
 in float aGround;
 in vec2 aAnchor;
 in float aSize;
@@ -183,6 +185,7 @@ void main() {
   vPos = w.xyz;
   vN = normal;
   vCol = color;
+  vStyle = aStyle;
   vFacade = facade * uQ.y;
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
@@ -214,6 +217,7 @@ in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
 in vec2 vFacade;
+flat in vec4 vStyle;
 in vec2 vRoofUv;
 in float vLook;
 flat in float vSeed;
@@ -251,17 +255,73 @@ void main() {
     vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
     spec = wet * n.y * sky * (0.05 + 0.34 * grazing * grazing * grazing);
   }
-  // Compute derivatives before clipping the lowest row at the foundation.
-  vec2 cell = vec2(vFacade.x / 3.2, (vFacade.y - 1.0) / 3.6);
-  vec2 px = max(fwidth(cell), vec2(0.0001));
-  if (vFacade.x >= 0.0 && cell.y >= 0.0) {
+  // Use metre coordinates for both glazing and fine material detail.
+  // Derivatives must be evaluated before the wall/roof and floor branches.
+  float kind = vStyle.x;
+  float surface = vStyle.y;
+  float floorH = max(2.5, vStyle.z * 0.1);
+  float bay = kind == 0.0 ? 4.4 : kind == 4.0 ? 6.0 : kind == 2.0 ? 2.4 : 3.2;
+  vec2 cell = vFacade / vec2(bay, floorH);
+  vec2 footprint = max(fwidth(vFacade), vec2(0.0001));
+  vec2 px = footprint / vec2(bay, floorH);
+  if (vFacade.x >= 0.0) {
+    // Contact shadow at the foundation, including exposed downhill walls.
+    albedo *= 0.65 + 0.35 * smoothstep(0.0, 3.0, vFacade.y);
+    if (surface != 0.0 && surface != 3.0 && max(footprint.x, footprint.y) < 0.6) {
+      bool brick = surface == 1.0;
+      bool siding = surface == 7.0 || surface == 4.0;
+      vec2 repeatM = brick ? vec2(0.24, 0.085) : siding ? vec2(4.0, 0.19)
+        : surface == 6.0 ? vec2(0.68, 0.33) : vec2(3.2, floorH);
+      vec2 p = vFacade / repeatM;
+      if (brick || surface == 6.0) p.x += 0.5 * mod(floor(p.y), 2.0);
+      vec2 width = footprint / repeatM;
+      vec2 line = abs(fract(p + 0.5) - 0.5);
+      vec2 joint = (1.0 - smoothstep(vec2(0.0), width + 0.012 / repeatM, line))
+        * (1.0 - smoothstep(vec2(0.08), vec2(0.48), width));
+      float seam = max(joint.y, siding ? 0.0 : joint.x);
+      float fade = 1.0 - smoothstep(0.25, 0.6, max(footprint.x, footprint.y));
+      if (surface == 5.0) albedo *= 1.0 + (hash(floor(vFacade * 8.0)) - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.1, max(footprint.x, footprint.y)));
+      else albedo *= 1.0 + (brick ? 0.22 : -0.18) * seam * fade;
+    }
+  }
+  if (vFacade.x >= 0.0 && cell.y >= 0.0 && (kind != 0.0 || cell.y < 2.0)) {
     vec2 f = fract(cell);
-    vec2 edge = vec2(0.32, 0.30) - abs(f - vec2(0.5, 0.55));
+    vec2 pane = vec2(0.56, 0.55);
+    float centre = 0.55;
+    bool opaqueDoor = false;
+    if (kind == 0.0) {
+      pane = vec2(0.32, 0.44);
+      if (cell.y < 1.0 && floor(cell.x) == 1.0) {
+        opaqueDoor = true;
+        pane = vec2(0.24, 0.68);
+        centre = 0.34;
+      }
+    } else if (kind == 4.0) {
+      // Loading bays at street level, narrow clerestories above.
+      bool loading = cell.y < 1.0 && mod(floor(cell.x), 3.0) == 1.0;
+      opaqueDoor = loading;
+      pane = loading ? vec2(0.62, 0.74) : vec2(0.68, 0.14);
+      centre = loading ? 0.37 : 0.8;
+    } else if (kind == 3.0 && cell.y < 1.0) {
+      pane = vec2(0.92, 0.72);
+      centre = 0.42;
+    } else if (kind == 2.0 || surface == 3.0) {
+      pane = vec2(0.94, surface == 3.0 ? 0.94 : 0.64);
+    }
+    vec2 edge = pane * 0.5 - abs(f - vec2(0.5, centre));
     // Average each axis independently. At a grazing angle the panes
     // merge horizontally long before the floors merge vertically.
     vec2 resolved = 1.0 - smoothstep(vec2(0.20), vec2(0.58), px);
-    vec2 coverage = mix(vec2(0.64, 0.60), clamp(edge / px + 0.5, 0.0, 1.0), resolved);
+    vec2 coverage = mix(pane, clamp(edge / px + 0.5, 0.0, 1.0), resolved);
+    if (kind == 1.0 || (kind == 3.0 && cell.y < 1.0)) {
+      float band = 1.0 - smoothstep(0.04, 0.08 + px.y, abs(f.y - 0.9));
+      albedo *= 1.0 - 0.28 * band * resolved.y;
+    }
     float win = coverage.x * coverage.y;
+    if (opaqueDoor) {
+      albedo *= 1.0 - 0.52 * win * resolved.x;
+      win = 0.0;
+    }
     float aa = min(resolved.x, resolved.y);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
     if (day * aa * win > 0.0) {
