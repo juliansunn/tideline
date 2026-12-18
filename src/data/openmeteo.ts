@@ -8,7 +8,7 @@ export type MarineHour = { t: number; sea: Partition; swell: Partition; swell2: 
 export type Marine = { gridLat: number; gridLon: number; hourly: MarineHour[] };
 export type WeatherHour = {
   t: number; airC: number | null; windMs: number | null; windDir: number | null; gustMs: number | null;
-  cloud: number | null; visKm: number | null; precipMm: number | null; code: number | null;
+  humidityPct?: number | null; cloud: number | null; visKm: number | null; precipMm: number | null; code: number | null;
 };
 export type Weather = { tz: string; hourly: WeatherHour[]; sun: Array<{ rise: number; set: number }> };
 
@@ -58,7 +58,7 @@ export function parseWeather(body: { timezone: string; hourly: Hourly; daily: Ho
   return {
     tz: body.timezone,
     hourly: (h.time as number[]).map((t, i) => ({
-      t, airC: at('temperature_2m', i), windMs: at('wind_speed_10m', i), windDir: at('wind_direction_10m', i),
+      t, humidityPct: at('relative_humidity_2m', i), airC: at('temperature_2m', i), windMs: at('wind_speed_10m', i), windDir: at('wind_direction_10m', i),
       gustMs: at('wind_gusts_10m', i), cloud: at('cloud_cover', i), visKm: vis(i), precipMm: at('precipitation', i),
       code: at('weather_code', i),
     })),
@@ -69,7 +69,7 @@ export function parseWeather(body: { timezone: string; hourly: Hourly; daily: Ho
 export async function weather(lat: number, lon: number): Promise<Weather> {
   const params = new URLSearchParams({
     latitude: String(lat), longitude: String(lon),
-    hourly: 'temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,cloud_cover,visibility,precipitation,weather_code',
+    hourly: 'temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,cloud_cover,visibility,precipitation,weather_code',
     daily: 'sunrise,sunset', wind_speed_unit: 'ms', past_days: '1', forecast_days: '7', timezone: 'auto', timeformat: 'unixtime',
   });
   return parseWeather((await getJSON(`https://api.open-meteo.com/v1/forecast?${params}`, { retries: 1 })) as never);

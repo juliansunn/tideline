@@ -82,7 +82,7 @@ void main() {
   vec3 V = normalize(uEye - vPos);
   float spec = pow(max(dot(reflect(-uSun, n), V), 0.0), 40.0) * 0.5;
   vec3 col = vCol * (uAmbient * (0.75 + 0.35 * n.y) + uSunColor * lambert) + uSunColor * spec;
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
 }`;
 
 const LVS = /* glsl */ `${COMMON}

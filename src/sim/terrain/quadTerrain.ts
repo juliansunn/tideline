@@ -317,7 +317,7 @@ void main() {
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1 * rainDarkening(step(uLevel, e));
   }
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
 }`;
 /** For tiles with no sea or lake: that code costs every pixel, used or not. */
 const DRY_FS = FS.replace('const bool WATER = true;', 'const bool WATER = false;');

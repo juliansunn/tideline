@@ -80,7 +80,7 @@ const ladderQuality = (l: number, terrainStep: number): Quality => {
   const device = Math.min(window.devicePixelRatio || 1, 2);
   return { dpr: Math.max(0.6, device * q.dpr), waterGrid: q.waterGrid, terrainStep: l >= 6 ? 2 : terrainStep };
 };
-type WeatherRow = { t: number; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null; airC?: number | null; code?: number | null };
+type WeatherRow = { t: number; humidityPct?: number | null; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null; airC?: number | null; code?: number | null };
 
 export type Snapshot = {
   /** The time shown (unix s, to the minute) and the window it can move in. */
@@ -114,6 +114,7 @@ export type Snapshot = {
   /** exaggeration set from the land (true) or by hand */
   exagAuto: boolean;
   waveExag: number;
+  hazeStrength: number;
   waveSpeed: number;
   layers: Layers;
   hasImagery: boolean;
@@ -561,6 +562,10 @@ export class Engine {
     this.requestLight();
     this.emit(true);
   }
+  setHazeStrength(x: number) {
+    this.scene.hazeStrength = Math.max(0, Math.min(2, x));
+    this.emit(true);
+  }
   setWaveExag(x: number) {
     this.scene.waveExag = x;
     this.emit(true);
@@ -988,7 +993,7 @@ export class Engine {
     const sun = sunPosition(this.t, this.lat, this.lon);
     const moon = moonPosition(this.t, this.lat, this.lon);
     const w = this.weatherNow();
-    this.scene.sky = skyState(sun, moon, moonPhase(this.t), w);
+    this.scene.sky = skyState(sun, moon, moonPhase(this.t), w, this.coastal);
     this.scene.shared.uLit.value = litShare(this.t, this.lon);
     this.scene.moonNorth = toWorld({ alt: this.lat, az: 0 });
     const wind = w.windMs;
@@ -1256,6 +1261,7 @@ export class Engine {
       exag: Math.round(this.scene.exag * 10) / 10,
       exagAuto: this.autoExag,
       waveExag: this.scene.waveExag,
+      hazeStrength: this.scene.hazeStrength,
       waveSpeed: this.waveSpeed,
       layers: { imagery: this.scene.useImagery, swash: this.scene.showSwash, focus: this.scene.showFocus },
       hasImagery: this.scene.hasImagery,

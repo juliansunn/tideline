@@ -66,3 +66,31 @@ test('sunset stays fixed during playback and flips to sunrise after crossing', (
   expect(event(sunset).at).toBeGreaterThan(sunset);
   expect(nextSunEvent(t, 89, 0).at).toBeNull();
 });
+
+describe('aerial perspective', () => {
+  const sky = (alt = 6, az = 90, coastal = true, humidityPct = 98, visKm = 10) =>
+    skyState({ alt, az }, { alt: -30, az: 0 }, 0, { ...CLEAR, humidityPct, visKm }, coastal);
+
+  test('low mist follows humid coastal mornings and clears in good visibility', () => {
+    expect(sky().marine).toBeCloseTo(1);
+    expect(sky(6, 90, false).marine).toBe(0);
+    expect(sky(6, 270).marine).toBe(0);
+    expect(sky(50).marine).toBe(0);
+    expect(sky(6, 90, true, 55).marine).toBe(0);
+    expect(sky(6, 90, true, 98, 40).marine).toBe(0);
+  });
+
+  test('clear days favour blue scatter, haze favours forward scatter', () => {
+    const clear = sky(50, 90, true, 50, 40);
+    expect(clear.rayleigh).toBeGreaterThan(sky().rayleigh);
+    expect(clear.mieGlow).toBeLessThan(sky().mieGlow);
+    expect(sky(-20).mieGlow).toBe(0);
+    expect(sky(-20).rayleigh).toBe(0);
+  });
+
+  test('interpolates humidity with a dry fallback for older forecasts', () => {
+    const row = { t: 0, visKm: 20, windMs: 4, windDir: 180, precipMm: 0, cloud: 0 };
+    expect(weatherAt([{ ...row, humidityPct: 80 }, { ...row, t: 3600, humidityPct: 100 }], 1800)?.humidityPct).toBe(90);
+    expect(weatherAt([row], 0)?.humidityPct).toBe(60);
+  });
+});
