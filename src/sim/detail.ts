@@ -1001,6 +1001,7 @@ export class Detail {
       // (three's Float16BufferAttribute would copy the array first)
       g.setAttribute('color', Object.assign(new THREE.BufferAttribute(b.color, 3), { isFloat16BufferAttribute: true }));
       g.setAttribute('facade', new THREE.BufferAttribute(b.facade, 2));
+      g.setAttribute('aStyle', new THREE.BufferAttribute(b.style, 4));
       g.setAttribute('aGround', new THREE.BufferAttribute(b.aGround, 1));
       g.setAttribute('aAnchor', new THREE.BufferAttribute(b.aAnchor, 2));
       g.setAttribute('aSize', new THREE.BufferAttribute(b.aSize, 1));
