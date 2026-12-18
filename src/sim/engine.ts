@@ -47,7 +47,7 @@ export type QualityMode = 'auto' | 0 | 1 | 2;
 /** Quality levels, best first, each a little cheaper than the last (see
  *  governor.ts). What goes first is what costs most and shows least: how
  *  often the sun-shadow map and the water reflection are redrawn (every
- *  frame, 2nd, 3rd; a stale map is a frame or two behind, unseen), their
+ *  frame through every sixth frame on the lowest rungs), their
  *  sizes, then antialiasing and bloom, and the pixel ratio (a share of the
  *  device's, capped at 2) last, since soft pixels are what shows most.
  *  Also: water grid, distance trees start thinning at (m; kept high:
@@ -56,7 +56,8 @@ export type QualityMode = 'auto' | 0 | 1 | 2;
  *  stays on at every level: it's where the sharp photo and painted roads
  *  come from, at two texture reads a pixel (dropping it at level 5 made the
  *  roads blur away mid-session).
- *  sh/shN: shadow map size (0 off) / redrawn every shN frames; rf/rfN: reflection
+ *  Keep a 512px shadow map even at Lowest. Throttle depth passes instead.
+ *  sh/shN: shadow map size / refresh interval in frames; rf/rfN: reflection
  *  size (share of the drawing buffer, 0 off) / every rfN frames; aa: MSAA on. */
 type Rung = { dpr: number; waterGrid: number; thinD: number; sh: number; shN: number; rf: number; rfN: number; aa: boolean; bloom: boolean };
 const LADDER: Rung[] = [
@@ -68,8 +69,8 @@ const LADDER: Rung[] = [
   { dpr: 0.88, waterGrid: 300, thinD: 700, sh: 1024, shN: 3, rf: 0.35, rfN: 3, aa: false, bloom: false },
   { dpr: 0.77, waterGrid: 260, thinD: 650, sh: 512, shN: 3, rf: 0.35, rfN: 3, aa: false, bloom: false },
   { dpr: 0.68, waterGrid: 220, thinD: 600, sh: 512, shN: 3, rf: 0, rfN: 1, aa: false, bloom: false },
-  { dpr: 0.6, waterGrid: 200, thinD: 550, sh: 0, shN: 1, rf: 0, rfN: 1, aa: false, bloom: false },
-  { dpr: 0.5, waterGrid: 160, thinD: 500, sh: 0, shN: 1, rf: 0, rfN: 1, aa: false, bloom: false },
+  { dpr: 0.6, waterGrid: 200, thinD: 550, sh: 512, shN: 4, rf: 0, rfN: 1, aa: false, bloom: false },
+  { dpr: 0.5, waterGrid: 160, thinD: 500, sh: 512, shN: 6, rf: 0, rfN: 1, aa: false, bloom: false },
 ];
 /** The panel's fixed choices (High, Medium, Low) as ladder levels. */
 const MODE_LEVEL = [0, 3, 6];
