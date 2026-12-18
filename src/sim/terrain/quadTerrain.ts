@@ -25,7 +25,7 @@ import { GDRAW_GLSL } from '../groundMap';
 import { hostOf, loads, Cancelled } from '../loadQueue';
 import { lowMemory } from '../budget';
 import { gridMeshHeight } from '../meshHeight';
-import { coastalCandidate, blendCoast } from './coastal';
+import { coastalCandidate, blendCoast, COAST_MAX_M } from './coastal';
 import { diag } from '../../lib/diagnostics';
 import { stats } from '../stats';
 import { NAIP_BLANK_BYTES, naipTileUrl } from '../../data/elevation';
@@ -964,6 +964,20 @@ export class QuadTerrain {
   }
 
   private load(t: Tile) {
+    // Selection queues the whole chain in one frame. A pending parent
+    // means we cannot yet rule out high ground or fill a survey's holes.
+    // Leave this tile new so the next selection checks again.
+    let survey = false;
+    if (t.z === NOAA_Z && surveyArea(t)) {
+      const parent = this.parentOf(t);
+      const base = parent && this.elevOf(parent);
+      if (parent?.state !== 'ready' || !base) {
+        if (t.imgState === 'none') void this.loadImage(t);
+        return;
+      }
+      survey = base.minE <= COAST_MAX_M;
+      if (!survey) diag.survey('skipped');
+    }
     t.state = 'loading';
     const prio = () => {
       if (this.disposed || performance.now() - t.wantedAt > 1500) return null;
@@ -973,11 +987,8 @@ export class QuadTerrain {
       ? loads.add(`qt:t:${t.key}`, 's3.amazonaws.com', prio, signal => this.workers.run({ kind: 'terrarium', url: TERRAIN(t.z, t.x, t.y) }, signal).then((r) => r.elev ?? null), !!this.opts.stream)
       : Promise.resolve(null);
     // z16 morphs from the visible z15 parent when the survey arrives.
-    const np = t.z === NOAA_Z && surveyArea(t)
-      ? loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, async () => {
-        const up = this.parentOf(t);
-        return surveyArea(t, up?.elev ?? undefined) ? dem(this.workers, t) : null;
-      })
+    const np = survey
+      ? loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => dem(this.workers, t))
       : Promise.resolve(null);
     // Imagery on its own track: the shape draws once the heights are in, and
     // the imagery fades in over the coarser one when it lands. (Its host is

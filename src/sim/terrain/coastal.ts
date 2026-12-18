@@ -6,9 +6,11 @@ const regions = [
   [-172, -15, -168, -10], [-179, 0, -155, 8], [165, 18, 168, 21],
 ];
 
+export const COAST_MAX_M = 100;
+
 export function coastalCandidate([w, s, e, n]: number[], heights?: Float32Array) {
   if (!regions.some(([l, b, r, t]) => w <= r && e >= l && s <= t && n >= b)) return false;
-  return !heights || heights.some(h => h <= 100);
+  return !heights || heights.some(h => h <= COAST_MAX_M);
 }
 
 /** Feather the last four cells into the same global surface on both sides

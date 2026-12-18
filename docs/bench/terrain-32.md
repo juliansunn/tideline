@@ -4,18 +4,22 @@ Run `BASE=http://localhost:3032 NO_IMAGE=1 node scripts/terrain-bench.mjs` again
 
 ## Cold browser observations
 
-Single runs, local Next dev, headless Chrome, 640 × 360, fresh browser contexts with US imagery blocked. Seconds from navigation. First view uses scene readiness in default mode and the preview's first draw submission in stream mode. Detail means all nine simulation tiles loaded and their window surveys settled, excluding imagery and other visual layers. Each time is measured when the benchmark observes readiness, so long frames can add delay. These runs span development of the change and are not performance thresholds.
+Single runs, local production build (next start), headless Chrome, 640 × 360, fresh browser contexts with US imagery blocked. Seconds from navigation. First view uses scene readiness in default mode and the preview's first draw submission in stream mode. Detail means all nine simulation tiles loaded and their window surveys settled, excluding imagery and other visual layers. Each time is measured when the benchmark observes readiness, so long frames can add delay. Both runs used NOAA=fixture. Only Santa Cruz requested NOAA. Use PANEL=1 to print the Performance panel summary.
 
 | Location | Default first | Default detail | Stream first | Stream detail |
 | --- | ---: | ---: | ---: | ---: |
-| Tokyo | 5.41 | 7.78 | 1.55 | 7.49 |
-| Cape Town | 4.27 | 4.88 | 1.51 | 5.84 |
-| Rio | 2.59 | 3.19 | 1.49 | 5.71 |
-| Alps | 3.14 | 4.06 | 0.65 | 5.66 |
-| Tahoe | 2.90 | 13.72 | 2.83 | 7.04 |
-| Santa Cruz, survey replay | 2.56 | 3.33 | 1.73 | 22.46 |
+| Tokyo | 3.37 | 3.59 | 1.43 | 4.44 |
+| Cape Town | 3.59 | 3.59 | 1.47 | 3.40 |
+| Rio | 3.33 | 3.34 | 1.66 | 4.04 |
+| Alps | 2.62 | 2.63 | 0.58 | 2.96 |
+| Tahoe | 2.18 | 2.79 | 0.49 | 3.37 |
+| Santa Cruz, survey replay | 3.52 | 3.94 | 1.48 | 3.95 |
 
-Live Santa Cruz reached first view in 6.37 s in default mode. All nine base tiles loaded, but NOAA did not settle within the subsequent 45 s observation window. The replay above tests successful refinement independently of service latency.
+During an earlier run, streaming requested NOAA for Tahoe before its parent heights arrived. Waiting for those heights before scheduling z16 surveys brought the request count to zero. The benchmark checks this for every site outside Santa Cruz.
+
+## Service checks in development
+
+Live Santa Cruz reached first view in 2.02 s and all nine base tiles in 2.64 s. NOAA did not settle within the subsequent 90 s observation window. The replay above tests successful refinement independently of service latency.
 
 With a 90 s NOAA delay, default first view took 3.72 s and streaming preview took 1.83 s. The browser check exits after all global tiles arrive. One streaming run exceeded the 45 s observation timeout despite loading all nine tiles, so the streaming number is from an isolated rerun. Fake timers also exercise the entire delay in both window modes. Empty and aborted DEM exports left nine global tiles and only AWS in the source list in both modes.
 
