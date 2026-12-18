@@ -45,19 +45,15 @@ const RINGS = [
 const NONE: [number, number, number, number] = [0, 0, 0, 0];
 const SEA_M = 1.5; // as SEA in the shaders
 
-/** Heights alone can't tell the sea from land below sea level (the
- *  Sacramento delta, the South Bay behind its levees), so the water map's
- *  verdict goes into the heights the rings draw, as isSea in waterMask.ts has
- *  it: low ground in the ocean polygon is sea; mapped land below the sea line
- *  is lifted just above it, dry until a raised sea overtops the levees.
- *  At close zooms, exclude deck returns even above the usual shore cutoff
- *  inside fully covered ocean pixels. Rivers and lakes keep their heights. */
-export function bakeWater(elev: Float32Array, w: WaterMask, z = 0) {
+/** Trust mapped ocean even where the DEM picks up decks or coastal cliffs.
+ *  Keep the depths, inland lake heights and dry land behind levees. Only
+ *  fall back to the shore cutoff when the mask request failed. */
+export function bakeWater(elev: Float32Array, w: Pick<WaterMask, 'ocean' | 'lake'> | null) {
   const dry = SEA_M + LEVEE_HOLD_M + 0.01;
   for (let i = 0; i < elev.length; i++) {
     const e = elev[i];
-    if (w.ocean[i] >= 128) { if (e <= OCEAN_SHORE_M || (z >= 13 && w.ocean[i] === 255)) elev[i] = Math.min(e, 0); }
-    else if (w.lake[i] < 128 && e <= SEA_M) elev[i] = dry;
+    if (w ? w.ocean[i] >= 128 : e <= OCEAN_SHORE_M) elev[i] = Math.min(e, 0);
+    else if (w && w.lake[i] < 128 && e <= SEA_M) elev[i] = dry;
   }
 }
 
@@ -161,7 +157,8 @@ ${SAMPLE}void main() {
   float lat = degrees(atan(sinh(3.14159265 * (1.0 - 2.0 * merc.y))));
   float e = ringElev(aUV);
   float k = morphK();
-  if (k < 1.0) e = mix(fromElev(merc, e), e, k);
+  // Newly resolved sea must meet the window immediately, even during the morph.
+  if (k < 1.0 && e > SEA + uRise) e = mix(fromElev(merc, e), e, k);
   float edge = edgeBlend(aUV, merc);
   if (edge > 0.0) e = mix(e, meshElev(uParElev, uParSize, uParGrid, boxUV(merc, uParMerc)), edge);
   float y = e > SEA + uRise ? e : uLevel;
@@ -240,7 +237,7 @@ void main() {
   vec2 px = 1.0 / vec2(uRingSize);
   float k = morphK();
   float eOwn = re(vUV);
-  float eFrom = k < 1.0 ? fromElev(vMerc, eOwn) : eOwn;
+  float eFrom = k < 1.0 && eOwn > SEA + uRise ? fromElev(vMerc, eOwn) : eOwn;
   float e = mix(eFrom, eOwn, k);
   float edge = edgeBlend(vUV, vMerc);
   vec2 puv = boxUV(vMerc, uParMerc);
@@ -697,7 +694,7 @@ export class FarField {
     const water = loads.add(`ring:w:${k}`, 'tiles.openfreemap.org', priority, async () =>
       (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z, x: xx, y })).water ?? null).catch(() => null);
     p = Promise.all([heights, image, water]).then(([elev, img, wm]) => {
-      if (elev && wm) bakeWater(elev, wm, z);
+      if (elev) bakeWater(elev, wm);
       wm?.image.close();
       return { elev, img, lake: wm && wm.lake.some((v) => v >= 128) ? wm.lake : null };
     }, err => {
@@ -831,7 +828,7 @@ export class FarField {
       const vert = (i: number, j: number) => {
         const u = i / (r.grid - 1), v = j / (r.grid - 1);
         let h = bilinear(e, size, u, v);
-        if (k < 1) {
+        if (k < 1 && h > sea) {
           const m0 = r.merc[0] + u * (r.merc[2] - r.merc[0]), m1 = r.merc[1] + v * (r.merc[3] - r.merc[1]);
           const from = (r.prev && sampleBox(r.prev.elev, r.prev.size, r.grid, r.prev.merc, m0, m1, sea)) ?? (par?.loaded && par.elev ? sampleBox(par.elev, par.n * T, par.grid, par.merc, m0, m1, sea) : null) ?? h;
           h = from + (h - from) * k;

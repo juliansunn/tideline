@@ -989,6 +989,11 @@ void main() {
   // them from looking ruled. Only shore the sea reaches (the mask), so low
   // ground behind a dune doesn't darken.
   vec2 m = texture(uMask, vUV).rg;
+  // No photographic sea through the translucent water while the window
+  // grows out of the rings. Restore the detailed bed as waves take over.
+  if (uWaterEdge > 0.0 && m.r >= 0.6 && e < uLevel) {
+    albedo = mix(vec3(0.01, 0.075, 0.14), albedo, waterDetail(vUV, uWaterEdge));
+  }
   float rel = e - uLevel;
   float runLoc = uShowSwash ? uRunup * max(m.g * 1.8, 0.3) : 0.0;
   float shoreK = max(smoothstep(0.15, 0.35, m.r), smoothstep(0.0, 0.06, m.g));
@@ -1167,6 +1172,8 @@ in vec4 vTz;
 in vec4 vSurf;
 in vec2 vFine;
 uniform sampler2D uMask;
+uniform sampler2D uLand;
+uniform float uHasLand;
 uniform float uChop;
 out highp vec4 fragColor;
 
@@ -1174,7 +1181,14 @@ void main() {
   if (any(lessThan(vUV, vec2(0.0))) || any(greaterThan(vUV, vec2(1.0)))) discard;
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
   float wet = texture(uMask, vUV).r;
-  if (wet < 0.6) discard;
+  if (wet < 0.6) {
+    // Shifting the window clears the incoming strip of the flood mask.
+    // Draw mapped, submerged ocean at the tide until the worker catches up.
+    if (uWaterEdge <= 0.0 || uHasLand < 0.5) discard;
+    ivec2 cell = ivec2(round(vUV * vec2(uSize - 1)));
+    float code = texelFetch(uLand, cell, 0).r * 255.0;
+    if (abs(code - 2.0) > 0.5 || elevAt(cell) >= uLevel) discard;
+  }
   vec2 xz = vUV * uExtent;
   float depth = max(uLevel - softElev(vUV), 0.0);
   vec3 view = uEye - vPos;
