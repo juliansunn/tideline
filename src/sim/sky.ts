@@ -84,7 +84,7 @@ export function toWorld({ alt, az }: AltAz): [number, number, number] {
   return [sin(az) * cos(alt), sin(alt), -cos(az) * cos(alt)];
 }
 
-export type Weather = { cloud: number; rainMm: number; windMs: number; windFrom: number; visKm: number };
+export type Weather = { humidityPct?: number; cloud: number; rainMm: number; windMs: number; windFrom: number; visKm: number };
 export const CLEAR: Weather = { cloud: 0.15, rainMm: 0, windMs: 4, windFrom: 270, visKm: 30 };
 
 /** Measured wind folded into the forecast's: the measurement at its time,
@@ -124,9 +124,12 @@ export type SkyState = {
   wind: [number, number]; // m/s toward x, z
   fogNear: number;
   fogFar: number;
+  rayleigh: number; // clear-air share of optical depth
+  marine: number; // extra low-level mist
+  mieGlow: number; // forward scatter at the sun
 };
 
-export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather): SkyState {
+export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather, coastal = false): SkyState {
   const el = sun.alt;
   const day = smooth(-4, 8, el);
   const golden = Math.exp(-(((el - 3) / 7) ** 2)); // low sun: warm light and sky
@@ -158,6 +161,12 @@ export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather)
   const nightLift = (1 - day) * (1 - 0.5 * tw); // ambient floor at dusk and night
   const rain = smooth(0, 6, w.rainMm);
   const visM = Math.min(40000, Math.max(600, w.visKm * 1000)) * (1 - 0.25 * rain);
+  // Forecast visibility already includes aerosol extinction. Estimate its
+  // share instead of adding a second column of haze on top of that forecast.
+  const humid = smooth(72, 98, w.humidityPct ?? 60);
+  const clear = smooth(3000, 32000, visM) * (1 - 0.65 * humid);
+  const morning = smooth(-5, 4, el) * (1 - smooth(9, 26, el)) * smooth(-0.1, 0.25, sin(sun.az));
+  const marine = coastal ? morning * humid * (1 - rain) * (1 - smooth(18000, 40000, visM)) : 0;
   const to = (w.windFrom + 180) * RAD; // wind blows toward
   return {
     key: useSun ? toWorld({ alt: Math.max(el, 1.5), az: sun.az }) : toWorld({ alt: Math.max(moon.alt, 5), az: moon.az }),
@@ -176,10 +185,13 @@ export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather)
     wind: [Math.sin(to) * w.windMs, -Math.cos(to) * w.windMs],
     fogNear: Math.min(400, visM * 0.1),
     fogFar: visM,
+    rayleigh: clear * (1 - overcast) * day,
+    marine,
+    mieGlow: (0.62 + 0.48 * (1 - clear)) * (1 - 0.7 * cloud) * smooth(-3, 1, el),
   };
 }
 
-type HourLike = { t: number; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null };
+type HourLike = { t: number; humidityPct?: number | null; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null };
 
 /** Weather at time t from hourly forecast rows (linear between hours). */
 export function weatherAt(hours: HourLike[], t: number): Weather | null {
@@ -198,6 +210,7 @@ export function weatherAt(hours: HourLike[], t: number): Weather | null {
     rainMm: lerp(a.precipMm, b.precipMm, 0),
     windMs: lerp(a.windMs, b.windMs, 4),
     windFrom: (da + dd * f + 360) % 360,
+    humidityPct: lerp(a.humidityPct ?? null, b.humidityPct ?? null, 60),
     visKm: lerp(a.visKm, b.visKm, 30),
   };
 }

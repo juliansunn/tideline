@@ -151,6 +151,7 @@ export class Scene {
   useImagery = false;
   hasImagery = false;
   waveExag = 3;
+  hazeStrength = 1;
   chop = 0.1;
   /** Swell slots as drawn: H0 (m, real, at the region edge), period, travel direction; null = off. */
   swells: Array<{ h: number; period: number; dir: [number, number] } | null> = [null, null, null];
@@ -614,6 +615,7 @@ export class Scene {
       uDeckOn: { value: 0 },
       uRain: { value: 0 },
       uWind: { value: new THREE.Vector2() },
+      uHaze: { value: new THREE.Vector4(1, 0, 0, 0.75) },
       uFogNear: { value: 5000 },
       uFogFar: { value: 32000 },
       uEdgeFade: { value: 0 },
@@ -1469,6 +1471,7 @@ export class Scene {
     u.uCloud.value = sk.cloud;
     u.uRain.value = sk.rain;
     (u.uWind.value as THREE.Vector2).set(...sk.wind);
+    (u.uHaze.value as THREE.Vector4).set(this.hazeStrength, sk.rayleigh, sk.marine, sk.mieGlow);
     u.uFogNear.value = sk.fogNear;
     u.uFogFar.value = sk.fogFar;
     // Wind across the screen, for the rain's slant.

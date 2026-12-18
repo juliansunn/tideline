@@ -305,7 +305,7 @@ void main() {
     }
   }
   vec3 col = mix(farLook(far), litColor(albedo, n, sh) + spec, vLook) + glowC;
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
 }`;
 
 // Streetlights (detailBuild.ts lampsOf): aLamp = (x, ground, z, code), code
@@ -425,7 +425,7 @@ out highp vec4 fragColor;
 ${LIT}
 void main() {
   vec3 col = litColor(vec3(0.22, 0.23, 0.24), normalize(vN), 1.0);
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
 }`;
 
 const LAMP_FS = /* glsl */ `${COMMON}
@@ -544,7 +544,7 @@ void main() {
     nearCol += uRain * top * (0.055 + 0.06 * bunch) * (uAmbient + uSunColor * sh * max(dot(nt, uSun), 0.0));
   }
   vec3 col = mix(farLook(vFar), nearCol, vLook) * rainDarkening(1.0);
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
 }`;
 
 /** Trunk (brown) + crown (white, tinted per instance) as one geometry with vertex colours. */

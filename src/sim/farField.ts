@@ -287,7 +287,7 @@ void main() {
     col = albedo * light * 1.1 * rainDarkening(step(uLevel, e));
     if (lake > 0.3) col = mix(col, inlandWater(vPos, V, e), smoothstep(0.3, 0.7, lake));
   }
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
 }`;
 
 function gridGeometry(n: number) {

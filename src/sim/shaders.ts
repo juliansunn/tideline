@@ -37,6 +37,7 @@ uniform float uDeckOn;
 uniform float uRain;
 uniform vec2 uWind;      // m/s, toward
 uniform vec2 uOceanOffset;
+uniform vec4 uHaze; // strength, Rayleigh share, coastal mist, Mie glow
 uniform float uFogNear;
 uniform float uFogFar;
 uniform float uTime;
@@ -296,16 +297,20 @@ vec4 moonDisc(vec3 r) {
 // haze, so distant ground fades into the same glow as the sky behind it.
 vec3 sunWarm() { return uSunColor + vec3(0.12, 0.06, 0.0) * smoothstep(-0.05, 0.02, uSunDisc.y); }
 vec3 sunGlow(vec3 r) {
-  float s = max(dot(r, uSunDisc), 0.0);
-  vec3 c = sunWarm() * (pow(s, 6.0) * 0.3 + pow(s, 64.0) * 0.45) * (1.0 - 0.7 * uCloud);
+  // Henyey-Greenstein phase with g=0.72, normalised to 1 at the sun.
+  float mu = clamp(dot(r, uSunDisc), -1.0, 1.0);
+  float p = 0.0784 / (1.5184 - 1.44 * mu);
+  vec3 c = sunWarm() * (p * sqrt(p) * uHaze.w);
   vec2 h = uSunDisc.xz / max(length(uSunDisc.xz), 1e-4);
   float az = max(dot(r.xz / max(length(r.xz), 1e-4), h), 0.0);
   float y = max(r.y, 0.0);
   return c + uGlow * (az * az * exp(-y * 6.0) + 0.15 * exp(-y * 3.0));
 }
+vec3 skyLight(vec3 r) {
+  return mix(uHorizon, uZenith, sqrt(max(r.y, 0.0))) + sunGlow(r);
+}
 vec3 skyColor(vec3 r) {
-  float y = max(r.y, 0.0);
-  vec3 c = mix(uHorizon, uZenith, pow(y, 0.5)) + sunGlow(r);
+  vec3 c = skyLight(r);
   // Stars and the moon at night.
   if (uNight > 0.01 && r.y > 0.0) {
     vec2 sp = vec2(atan(r.z, r.x), asin(r.y)) * 180.0;
@@ -333,22 +338,38 @@ vec3 skyColor(vec3 r) {
   }
   return c;
 }
-// Haze between the eye and a point, scaled to visibility. The haze sits in
-// the lowest few km of air: the path's length is weighted by the mean haze
-// density along it, so looking down from high up stays clear while the
-// horizon still fades. Beyond 12 km of hazy path it thins (stylised: distant
-// ridges should still read against the sky).
-float hazeAt(vec3 pos) {
-  float d = length(pos - uEye);
-  float dn = max(d - uFogNear, 0.0);
-  const float H = 4000.0; // haze scale height (scene units)
-  float y0 = max(uEye.y, 0.0), y1 = max(pos.y, 0.0);
-  float w = abs(y1 - y0) < 1.0 ? exp(-y0 / H) : H * (exp(-y0 / H) - exp(-y1 / H)) / (y1 - y0);
-  float de = dn * w;
-  return (1.0 - exp(-(1.1 * min(de, 12000.0) + 0.3 * max(de - 12000.0, 0.0)) / uFogFar)) * 0.9;
+// Mean exponential density along a straight ray. The midpoint limit avoids
+// subtracting almost equal densities when looking along the horizon.
+float airDensity(float lo, float hi, float H) {
+  float dy = hi - lo;
+  if (abs(dy) < 1.0) return exp(-0.5 * (lo + hi) / H);
+  return H * (exp(-lo / H) - exp(-hi / H)) / dy;
 }
-// The haze's colour along the view to pos: the horizon's, brighter toward the sun.
-vec3 hazeColor(vec3 pos) { return uFogColor + sunGlow(normalize(pos - uEye)); }
+float opticalDepth(vec3 pos) {
+  float d = max(length(pos - uEye) - uFogNear, 0.0);
+  float y0 = max(uEye.y, 0.0), y1 = max(pos.y, 0.0);
+  float density = airDensity(y0, y1, 4000.0);
+  if (uHaze.z > 0.001) density += 1.8 * uHaze.z * airDensity(y0, y1, 250.0 * uExag);
+  float path = d * density;
+  // Thin the atmosphere past 12 km and retain 10% ridge contrast.
+  return uHaze.x * (1.1 * min(path, 12000.0) + 0.3 * max(path - 12000.0, 0.0)) / uFogFar;
+}
+// Scalar transmittance for fading lights and cloud opacity.
+float hazeAt(vec3 pos) { return (1.0 - exp(-opticalDepth(pos))) * 0.9; }
+vec3 hazeColor(vec3 pos) { return skyLight(normalize(pos - uEye)); }
+vec3 aerialPerspective(vec3 col, vec3 pos, float edge) {
+  float tau = opticalDepth(pos);
+  vec3 ray = normalize(pos - uEye);
+  float mu = dot(ray, uSunDisc);
+  // Approximate spectral Rayleigh extinction plus neutral aerosol extinction.
+  // Clear air scatters more blue into the view. The extra tint vanishes at
+  // high optical depth so distant surfaces approach the sky's own radiance.
+  vec3 extinction = vec3(1.0) + uHaze.y * vec3(-0.28, 0.0, 0.54);
+  vec3 trans = exp(-tau * extinction);
+  float phase = 0.75 * (1.0 + mu * mu);
+  vec3 scatter = skyLight(ray) + (1.0 - edge) * phase * uHaze.y * trans.g * vec3(-0.09, 0.01, 0.13);
+  return mix(col, scatter, max(vec3(edge), 0.9 * (1.0 - trans)));
+}
 // Mean square slope of wind-roughened water (Cox & Munk), wind in m/s.
 float windSlope2() { return 0.003 + 0.00512 * min(length(uWind), 15.0); }
 // The water's slope variance a pixel doesn't resolve: little up close (the
@@ -477,12 +498,12 @@ vec3 aerialOcean(vec3 pos, vec3 V, float h, float shallows) {
   return waterShade(body, n, V, waterSlope2(foot) * (1.0 + flow * 0.36), pos, foot, h);
 }
 vec3 applyFog(vec3 col, vec3 pos) {
-  float f = hazeAt(pos);
+  float f = 0.0;
   if (uEdgeFade > 0.0) {
     float e = min(min(pos.x, uExtent.x - pos.x), min(pos.z, uExtent.y - pos.z));
     f = max(f, 1.0 - smoothstep(0.0, uEdgeFade, e));
   }
-  return mix(col, hazeColor(pos), f);
+  return aerialPerspective(col, pos, f);
 }
 `;
 

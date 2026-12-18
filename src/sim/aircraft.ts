@@ -53,7 +53,7 @@ void main() {
   vec3 smoke = vec3(0.13, 0.12, 0.11) * (uAmbient + uSunColor * 0.4);
   vec3 col = mix(smoke, mix(vec3(1.6, 0.25, 0.03), vec3(5.0, 2.6, 0.7), facing * heat), smoothstep(0.02, 0.5, heat));
   float a = smoothstep(0.0, 0.55, facing) * (1.0 - smoothstep(1.0, 2.5, uT)) * 0.92;
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), a);
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), a);
 }`;
 
 const VS = /* glsl */ `${COMMON}
@@ -132,7 +132,7 @@ void main() {
   col += skyColor(normalize(n + vec3(0.0, 0.3, 0.0))) * pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.18;
   // Lights glow (more by night), enough for the bloom to catch.
   col = mix(col, vCol * (2.0 + 4.0 * uNight), vGlow);
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), 1.0);
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
 }`;
 
 // Glazing: the sky mirrored at a glance, and seen through face on.
@@ -149,7 +149,7 @@ void main() {
   vec3 V = normalize(uEye - vPos);
   float fres = 0.08 + 0.92 * pow(1.0 - max(dot(n, V), 0.0), 4.0);
   vec3 col = mix(craftLit(vCol, n, V, 1.0), skyColor(reflect(-V, n)), fres * 0.7);
-  fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos)), mix(0.35, 0.9, fres));
+  fragColor = vec4(aerialPerspective(col, vPos, 0.0), mix(0.35, 0.9, fres));
 }`;
 
 export type FlightState = {

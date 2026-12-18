@@ -1204,6 +1204,9 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         <details className="section">
           <summary>View</summary>
           <div className="section-body">
+            <label className="range" htmlFor="opt-haze">Haze strength <span>{Math.round((s?.hazeStrength ?? 1) * 100)}%</span></label>
+            <input type="range" id="opt-haze" min="0" max="2" step="0.05" value={s?.hazeStrength ?? 1}
+              onChange={(e) => engine()?.setHazeStrength(Number(e.target.value))} />
             <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×{s?.exagAuto ? ' (auto)' : ''}</span>
               {s && !s.exagAuto && <button type="button" className="link" onClick={() => engine()?.setAutoExag()}>Auto</button>}</label>
             <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
