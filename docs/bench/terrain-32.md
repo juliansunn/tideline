@@ -35,3 +35,20 @@ The geographic bounds and low-elevation check reject obvious gaps. They are appr
 - Consider [Copernicus GLO-30](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM) for missing land. Its 30 m surface includes buildings and trees and uses EGM2008. Apply the published modified-product credit for derived tiles. Test range reads on the [AWS distribution](https://registry.opendata.aws/copernicus-dem/) before adding another tile cache.
 - Pilot [LINZ coastal 1 m DEM](https://data.linz.govt.nz/layer/122508-new-zealand-coastal-lidar-1m-dem/) within published New Zealand footprints. Credit LINZ under CC BY 4.0. Transform NZVD2016 to the local tide reference and verify overlapping soundings before using it near water. At equal area a 1 m raster has 900 times as many cells as a 30 m raster. Deliver it only at close zoom. Measure compressed bytes and cache hits before estimating hosting costs.
 - Track international aerial imagery separately. Elevation must remain usable with photos disabled.
+
+## Santa Cruz shoreline check · 2026-12-18
+
+Run `npm test -- tests/shoreline.test.ts` to replay the archived Santa Cruz
+survey. The test converts the fixture back to NAVD88, compares the mean
+sea level crossing in each column from south to north and detects a
+deliberate two-row displacement (about 11 m). Gaps cannot form a crossing.
+
+Run `LIVE_NOAA=1 npm test -- tests/shoreline.test.ts` for a fresh export
+at the fixture's exact bounds and resolution. The check requires at least
+95% of reference crossings to match a crossing and allows up to one row
+(about 5.55 m) of north-south displacement at p95. These thresholds flag
+changes for inspection. The reference is an earlier survey of the same
+area, so this measures regression against that archive only.
+
+The replay passed. The live run returned `NOAA elevation unavailable`
+after 160 s across both layers. Live shoreline alignment remains unverified.
