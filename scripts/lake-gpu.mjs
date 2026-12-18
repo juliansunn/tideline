@@ -1,20 +1,21 @@
-// Run inside the streamed viewer via lake-bench.mjs --gpu. Submit all draws
+// Replay the live viewer at Lake Tahoe or Santa Cruz. Submit all draws
 // synchronously, so workers cannot install new tiles between paired samples.
-export async function profileLake(pairs) {
+export async function profileHdr({ pairs, surf = false }) {
   const s = window.__tideline.scene, deck = window.__tlDeck;
   const renderer = s.renderer, gl = renderer.getContext();
   const ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
   if (!ext) throw Error('GPU timer queries unavailable');
-  if (!s.post?.samples || s.reflLast === null || !deck.mesh.visible || !deck.noise)
-    throw Error('Expected HDR MSAA, lake mirror and volume');
+  if (!s.post?.samples) throw Error('Expected HDR MSAA');
+  if (!surf && (s.reflLast === null || !deck?.mesh.visible || !deck.noise))
+    throw Error('Expected lake mirror and volume');
   const single = new s.post.constructor(renderer, 0);
   const pending = [];
   const eye = s.eye();
-  const original = deck.mesh.onBeforeRender;
+  const original = deck?.mesh.onBeforeRender;
   const every = s.reflEvery;
   const stats = window.__tlStats;
   const start = stats.seq;
-  const rt = s.reflection.rt;
+  const rt = s.reflection?.rt;
   const samples = [];
   const main = post => {
     post.begin();
@@ -41,22 +42,26 @@ export async function profileLake(pairs) {
     single: () => main(single),
     msaa: () => msaa(true),
     colorOnly: () => msaa(false),
+  };
+  if (!surf) Object.assign(draws, {
     copy: mirror,
     reuse: () => {
       deck.mesh.onBeforeRender = cached;
       try { mirror(); } finally { deck.mesh.onBeforeRender = original; }
     },
-  };
+  });
   try {
-    s.reflEvery = 1;
+    if (!surf) s.reflEvery = 1;
     for (const post of [single, s.post]) {
       post.begin();
       samples.push(gl.getParameter(gl.SAMPLES));
       main(post);
     }
-    mirror();
-    if (s.reflLast === null || !deck.depthCopies[1] || !deck.mat.uniforms.uClipClouds.value)
-      throw Error('Missing mirror depth');
+    if (!surf) {
+      mirror();
+      if (s.reflLast === null || !deck.depthCopies[1] || !deck.mat.uniforms.uClipClouds.value)
+        throw Error('Missing mirror depth');
+    }
     for (const draw of Object.values(draws)) draw();
     const color = draw => {
       const pixels = new Uint16Array(hdr.width * hdr.height * 4);
@@ -72,7 +77,7 @@ export async function profileLake(pairs) {
     // Metal, elapsed queries on a deep queue can overlap substantially.
     const pixel = new Uint16Array(4);
     const drain = target => renderer.readRenderTargetPixels(target, 0, 0, 1, 1, pixel);
-    drain(rt);
+    drain(surf ? hdr : rt);
     gl.getParameter(ext.GPU_DISJOINT_EXT);
     const begin = performance.now();
     for (let i = 0; i < pairs; i++) {
@@ -107,7 +112,7 @@ export async function profileLake(pairs) {
     for (const row of ms) {
       row.aaDelta = row.msaa - row.single;
       row.resolveDelta = row.msaa - row.colorOnly;
-      row.depthDelta = row.copy - row.reuse;
+      if (!surf) row.depthDelta = row.copy - row.reuse;
     }
     const summary = {};
     for (const name of Object.keys(ms[0])) {
@@ -115,7 +120,7 @@ export async function profileLake(pairs) {
       const at = q => +sorted[Math.ceil(q * pairs) - 1].toFixed(3);
       summary[name] = { p25: at(0.25), p50: at(0.5), p75: at(0.75), p95: at(0.95) };
     }
-    return { wallMs, elapsedMs, samples, mirror: [rt.width, rt.height], summary, ms };
+    return { wallMs, elapsedMs, samples, mirror: surf ? null : [rt.width, rt.height], summary, ms };
   } finally {
     for (const { query } of pending) gl.deleteQuery(query);
     renderer.setRenderTarget(null);

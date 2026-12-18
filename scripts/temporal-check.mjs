@@ -13,7 +13,7 @@ import { chromium } from 'playwright-core';
 const resolve = /* glsl */ `
 precision highp float;
 precision highp sampler2D;
-uniform sampler2D current, depth, history;
+uniform sampler2D current, depth, history, reactive;
 uniform vec2 jitter; // in input pixels
 uniform mat4 invVP, previousVP; // unjittered
 uniform float blend; // negative selects the single-frame bilinear control
@@ -34,6 +34,9 @@ void main() {
   // so even half float history can represent the continental far plane.
   result = vec4(c, -log2(max(world.w, 1e-9)));
   if (blend < 0.0) { result.rgb = texture(current, uv).rgb; return; }
+  // Exclude both sides of motion. History behind a transparent layer has
+  // valid geometric depth but invalid colour, including after it moves away.
+  if (texelFetch(reactive, p, 0).r > 0.0) { result.a = -1000.0; return; }
   if (blend == 0.0 || z >= 1.0) return;
   vec4 clip = previousVP * (world / world.w);
   if (clip.w <= 0.0 || any(greaterThan(abs(clip.xyz), vec3(clip.w)))) return;
@@ -105,7 +108,9 @@ try {
     function run(scale, dx) {
       const w = W * scale, h = H * scale;
       const src = new T.WebGLRenderTarget(w, h, { depthTexture: new T.DepthTexture(w, h) });
-      let prev = new T.Matrix4();
+      const mask = new T.WebGLRenderTarget(w, h, { depthBuffer: false });
+      let prev = new T.Matrix4(), useMask = false;
+      let cut = 0, world = 0, lastCut, lastWorld;
       function draw(x, jx, jy, blend, occluded = false) {
         cam.position.x = x;
         cam.updateMatrixWorld();
@@ -116,7 +121,16 @@ try {
         wall.visible = occluded;
         r.setRenderTarget(src);
         r.render(scene, cam);
-        const params = { jitter: [jx, jy], current: src.texture, depth: src.depthTexture,
+        r.setRenderTarget(mask);
+        if (useMask) {
+          edge.visible = false;
+          r.render(scene, cam);
+          edge.visible = true;
+        } else r.clear();
+        if (cut !== lastCut || world !== lastWorld) blend = 0;
+        lastCut = cut;
+        lastWorld = world;
+        const params = { reactive: mask.texture, jitter: [jx, jy], current: src.texture, depth: src.depthTexture,
           history: last.texture, invVP: vp.clone().invert(), previousVP: prev, blend };
         for (const [name, value] of Object.entries(params)) u[name] = { value };
         r.setRenderTarget(next);
@@ -164,13 +178,61 @@ try {
         changed++;
         maxGhost = Math.max(maxGhost, Math.abs(fresh[i] - revealed[i]));
       }
+      const checks = {};
+      if (dx === 0) {
+        const delta = (a, b) => {
+          let max = 0;
+          for (let i = 0; i < a.length; i += 4) max = Math.max(max, Math.abs(a[i] - b[i]));
+          return max;
+        };
+        // Move the edge in local coordinates while keeping depth unchanged.
+        // Camera cuts and origin changes arrive as explicit discontinuities.
+        for (const reason of ['control', 'cut', 'shift']) {
+          edge.position.x = -8;
+          draw(0, 0, 0, 0);
+          edge.position.x = 0;
+          if (reason === 'cut') cut++;
+          if (reason === 'shift') world++;
+          draw(0, 0, 0, 0.875);
+          checks[reason] = delta(fresh, read());
+        }
+        // Synthetic transparent overlays with no depth writes. A narrow
+        // streak, a broad veil and a horizontal band stand in for the
+        // footprints of rain, clouds and water respectively.
+        wall.material.transparent = true;
+        wall.material.depthWrite = false;
+        wall.material.needsUpdate = true;
+        for (const [name, width, height, alpha] of [
+          ['rain', 0.08, 1, 0.8], ['cloud', 2, 0.6, 0.35], ['water', 3, 0.4, 0.65],
+        ]) {
+          wall.scale.set(width, height, 1);
+          wall.material.opacity = alpha;
+          draw(0, 0, 0, 0, true);
+          const covered = read();
+          for (useMask of [false, true]) {
+            draw(0, 0, 0, 0);
+            draw(0, 0, 0, 0.875, true);
+            const enter = delta(covered, read());
+            draw(0, 0, 0, 0, true);
+            draw(0, 0, 0, 0.875);
+            const leave = delta(fresh, read());
+            checks[name + (useMask ? 'Masked' : 'Control')] = { enter, leave };
+          }
+        }
+        wall.scale.setScalar(1);
+        wall.material.opacity = 1;
+        wall.material.transparent = false;
+        wall.material.depthWrite = true;
+        wall.material.needsUpdate = true;
+      }
       src.dispose();
-      return { scale, dx, point, bilinear, temporal, changed, maxGhost };
+      mask.dispose();
+      return { scale, dx, point, bilinear, temporal, changed, maxGhost, checks };
     }
     return [1, 0.75].flatMap(scale => [0, 0.25, 0.5, 0.65, 1.2].map(dx => run(scale, dx)));
   }, resolve);
   assert.deepEqual(errors, []);
-  console.table(results);
+  console.table(results.map(({ checks, ...row }) => row));
   // Motion can be worse than linear filtering for individual pan speeds.
   // Track the mean separately from the easier stationary case.
   for (const scale of [1, 0.75]) {
@@ -178,6 +240,14 @@ try {
     assert.ok(moving.reduce((sum, r) => sum + r.temporal - r.bilinear, 0) < 0);
   }
   for (const row of results) {
+    if (row.dx === 0) {
+      const c = row.checks;
+      console.table(c);
+      assert.ok(c.control > 0.1 && c.cut < 0.001 && c.shift < 0.001);
+      for (const name of ['rain', 'cloud', 'water']) for (const event of ['enter', 'leave']) {
+        assert.ok(c[name + 'Control'][event] > 0.1 && c[name + 'Masked'][event] < 0.001, name + ' ' + event);
+      }
+    }
     assert.ok(row.changed > 400 && row.maxGhost < 0.001);
     assert.ok(row.temporal < row.point, 'Temporal error should beat point sampling');
   }
