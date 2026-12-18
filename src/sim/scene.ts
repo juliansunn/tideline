@@ -197,6 +197,7 @@ export class Scene {
   private shadow: SunShadow | null = null;
   /** Sun shadow map size (texels a side); 0 turns detail shadows off (quality ladder). */
   shadowSize = 2048;
+  private shadowEye = new THREE.Vector3();
   private shadowC = new THREE.Vector3();
   private shadowSun = new THREE.Vector3();
   /** Reflection target size as a fraction of the screen's; 0 turns reflections off (quality ladder). */
@@ -206,7 +207,7 @@ export class Scene {
   reflEvery = 1;
   private shadowFrame = 0;
   private reflFrame = 0;
-  /** The view didn't move since last frame (renderShadows/renderReflection skip only then). */
+  /** The view didn't move since last frame. */
   private camStill = false;
   // Keep Three's double precision. Rounding kilometre-scale translations
   // to Float32 could mark an unmoving camera as moving on every frame.
@@ -1227,13 +1228,15 @@ export class Scene {
     if (!this.shadow) this.shadow = new SunShadow(this.shadowSize);
     const s = this.shadow;
     s.resize(this.shadowSize);
-    // Redrawn every shadowEvery-th frame (quality ladder) while the view is
-    // still; in between the last map stands. Moving, every frame: skipping
-    // then makes frame times uneven (judder).
-    if (!s.stale && this.camStill && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
+    // Normally redraw every moving frame for even pacing. Lowest (4/6)
+    // used to drop shadows altogether. Reuse its world-space map in motion
+    // too, except on a camera jump where it no longer covers the view.
+    const reuse = this.camStill || (this.shadowEvery >= 4 && this.shadowEye.distanceToSquared(this.eyePos()) < (s.radius * 0.25) ** 2);
+    if (!s.stale && reuse && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
       u.uShadowOn.value = on;
       return;
     }
+    this.shadowEye.fromArray(eye);
     // The sun as drawn moves on only once it's turned 0.05°: in between, the
     // map can stay as it is (render skips the pass when nothing changed).
     if (this.shadowSun.dot(sunNow) < SUN_HOLD) this.shadowSun.copy(sunNow);
