@@ -22,6 +22,7 @@ try {
     const errors = [];
     page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
     await page.route('**/fixture.html', r => r.fulfill({ contentType: 'text/html', body: '<body style="margin:0"><link rel="icon" href="data:,">' }));
+    await page.addInitScript(() => { window.process = { env: { TL_BUILD: 'material-check', NODE_ENV: 'test' } }; });
     await page.goto(new URL('/fixture.html', server.resolvedUrls.local[0]).href);
     const stats = await page.evaluate(async () => {
       const { BUILDING_VS, BUILDING_FS, THREE: T } = await import('/src/sim/detail.ts');
@@ -46,11 +47,12 @@ try {
       backdrop.frustumCulled = false;
       scene.add(backdrop);
       const building = mat(BUILDING_VS, BUILDING_FS);
-      function block(x, z, w, d, h, color, windows = true) {
+      function block(x, z, w, d, h, color, windows = true, kind = 0, surface = 0) {
         const geo = new T.BoxGeometry(w, h, d).translate(x, h / 2, z);
         const { position: pos, normal, uv } = geo.attributes;
         const attribute = (name, size, fn) => geo.setAttribute(name,
           new T.Float32BufferAttribute(Array.from({ length: pos.count }, (_, i) => fn(i)).flat(), size));
+        attribute('aStyle', 4, () => [kind, surface, 36, 0]);
         attribute('aGround', 1, () => [0]);
         attribute('aAnchor', 2, () => [x - w / 2, z - d / 2]);
         attribute('aSize', 1, () => [w]);
@@ -63,8 +65,9 @@ try {
       const walls = ['#d9d2c5', '#c9bda8', '#b9c0c4', '#d8d4cc', '#c8cfc4'];
       for (let j = 0; j < 5; j++) for (let i = -4; i <= 4; i++) {
         const k = i + 4 + 7 * j, x = i * 31, z = -j * 29;
-        const h = 1 + 3.6 * (i === 0 && j === 0 ? 8 : 3 + k * 7 % 9);
-        block(x, z, 22.4, 16, h, walls[k % walls.length]);
+        const kind = k % 6;
+        const h = 3.6 * (kind === 0 || kind === 4 ? 2 : 3 + k * 7 % 9);
+        block(x, z, 22.4, 16, h, walls[k % walls.length], true, kind, k % 8);
         block(x + 3, z - 2, 4, 6, h + 1.6, '#a89f94', false);
       }
       block(0, 0, 400, 400, 0.05, '#888888', false);
@@ -72,7 +75,7 @@ try {
       function frame(i, alt, az, y, rain, cloud) {
         const s = skyState({ alt, az }, { alt: -30, az: 70 }, 0.35, { ...CLEAR, cloud, rainMm: rain });
         cam.position.set(19, y, 40);
-        cam.lookAt(0, y > 30 ? 20 : 16, 0);
+        cam.lookAt(0, y > 30 ? 14 : 6, 0);
         cam.updateMatrixWorld();
         const values = {
           uEye: cam.position, uSun: s.key, uSunColor: s.keyColor, uSunDisc: s.sunDir,
