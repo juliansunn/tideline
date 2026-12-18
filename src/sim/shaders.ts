@@ -62,6 +62,11 @@ float sunShadow(vec3 pos, vec3 n) {
   float edge = smoothstep(0.0, 0.08, min(e.x, e.y));
   if (edge <= 0.0 || p.z >= 1.0) return 1.0;
   float z = p.z - 0.00004;
+  // On 512 px maps the hardware comparison already blends four depth
+  // samples. Skip the extra taps across every receiving pixel on Low.
+  if (uShadowTexel >= 1.0 / 512.0) {
+    return mix(1.0, texture(uShadowMap, vec3(p.xy, z)), uShadowOn * edge);
+  }
   float t = uShadowTexel * 0.9;
   float v = texture(uShadowMap, vec3(p.xy, z)) * 0.36
     + (texture(uShadowMap, vec3(p.xy + vec2(t, t), z)) + texture(uShadowMap, vec3(p.xy + vec2(-t, t), z))
