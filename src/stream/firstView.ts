@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { diag } from '../lib/diagnostics';
 import { attachOrbit } from './previewOrbit';
 import type { Scene } from '../sim/scene';
 import { texelM, xOfLon, yOfLat } from '../sim/terrain/tiles';
@@ -144,7 +145,7 @@ export class FirstView {
     Object.assign(this.full.camera, { yaw, pitch, distance, target: [x + target[0], target[1], z + target[2]] });
   }
   private schedule = () => {
-    if (this.raf || !this.heights || !this.textures.length || this.abort.signal.aborted) return;
+    if (this.raf || !this.heights || this.abort.signal.aborted) return;
     this.raf = requestAnimationFrame(() => {
       this.raf = 0;
       const { target, yaw, pitch, distance } = this.orbit;
@@ -167,6 +168,7 @@ export class FirstView {
       this.view.lookAt(...target);
       this.marks.draw ??= performance.now();
       this.renderer.render(this.scene, this.view);
+      if (!this.marks.submit) diag.firstView();
       this.marks.submit ??= performance.now();
       this.marks.last = performance.now();
     });

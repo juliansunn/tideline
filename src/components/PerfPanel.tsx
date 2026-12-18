@@ -45,6 +45,7 @@ export default function PerfPanel() {
             ))}
           </>
         ) : <p>First view in <strong>{sec(s.firstView)}</strong></p>}
+        {s.terrain && <p className="fine">{s.terrain}</p>}
         {s.tiles && <p className="fine">Tiles: {s.tiles}</p>}
       </div>
 

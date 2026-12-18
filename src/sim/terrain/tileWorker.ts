@@ -23,7 +23,7 @@ self.onmessage = async (e: MessageEvent<AnyJob & { id: number }>) => {
       if (!r.elev && !r.img) return post({ id, none: true });
       return post({ id, ...r }, r.elev ? [r.elev.buffer] : r.img ? [r.img] : []);
     } catch {
-      return post({ id, none: true });
+      return post({ id, failed: true });
     }
   }
   const { kind, url, z = 0, x = 0, y = 0, roads, minBytes = 0, cache = false } = e.data as TileJob;
