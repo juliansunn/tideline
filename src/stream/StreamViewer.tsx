@@ -6,6 +6,7 @@ import dynamic from 'next/dynamic';
 import { focusTile } from './tiles';
 import { FirstView } from './firstView';
 import type { Scene } from '../sim/scene';
+import '@/lib/diagnostics'; // start timing requests from the first script, before the viewer loads
 
 const Viewer = dynamic(() => import('../components/Viewer'), { ssr: false });
 

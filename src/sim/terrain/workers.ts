@@ -6,6 +6,8 @@ import { decodeTerrarium } from './decode';
 import { waterMask, type WaterMask } from './waterMask';
 import { paintGround } from '../groundPaint';
 import { elevationJob, isElevationJob, type ElevationJob } from './elevationJobs';
+import { diag } from '../../lib/diagnostics';
+import type { TapEvent } from '../../lib/diagnostics/store';
 
 export type TileJob = {
   kind: 'terrarium' | 'water' | 'image'; url: string; z?: number; x?: number; y?: number;
@@ -41,7 +43,8 @@ export class Workers {
     if (typeof Worker === 'undefined') return mainThread(msg); // same code, on this thread
     if (!this.pool.length) for (let i = 0; i < Math.max(Math.min(2, this.max), Math.min(this.max, (navigator.hardwareConcurrency ?? 4) >> 1)); i++) {
       const w = new Worker(new URL('./tileWorker.ts', import.meta.url), { type: 'module' });
-      w.onmessage = (e: MessageEvent<{ id: number } & TileResult>) => {
+      w.onmessage = (e: MessageEvent<({ id: number } & TileResult) | { diag: TapEvent[]; id?: undefined }>) => {
+        if ('diag' in e.data) { for (const d of e.data.diag) diag.ingest(d); return; }
         const done = this.waiting.get(e.data.id);
         this.waiting.delete(e.data.id);
         done?.(e.data);
