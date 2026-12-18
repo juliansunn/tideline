@@ -5,6 +5,8 @@
 // worker (detailWorker.ts); the ground comes in as a grid sampled on the
 // main thread, since the scene's height data lives there.
 
+import { buildingStyle, FootprintTags } from './buildingStyle';
+import { buildingPalette } from './buildingPalette';
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import { DataUtils, ShapeUtils, Vector2 } from 'three';
@@ -37,8 +39,9 @@ const hex = (c: string): [number, number, number] => { const n = parseInt(c.slic
 // sRGB hex → linear, as THREE.Color.set does with colour management on.
 const lin = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
 const colour = (c: string) => hex(c).map(lin) as [number, number, number];
-// Painted walls: stucco, siding and brick-ish neutrals (walls barely show from above, so no data for them).
-const WALLS = ['#e6e1d6', '#d9d2c5', '#cfc6b6', '#c9bda8', '#bfb6ab', '#d8d4cc', '#b9c0c4', '#c8cfc4', '#e8dcc4', '#a89f94', '#ece9e2'].map(colour);
+const roofColors = new Map(Object.entries({
+  roof_tiles: '#b86442', slate: '#60646a', metal: '#aaaeb2', tar_paper: '#575658', gravel: '#aba498', solar_panels: '#37445a',
+}).map(([key, value]) => [key, colour(value)]));
 const CONCRETE = colour('#b4b0a8');
 /** Roof photo colour → albedo: the photo already has the sun in it, the shader lights it again. */
 const ROOF_GAIN = 1.1;
@@ -127,13 +130,35 @@ export function roofColour(img: Img, ring: Pt[]): [number, number, number] | nul
 /** A pitched roof over a rectangle: eaves at height eave (overhanging by over),
  *  ridge along the long side, slope tan. Hipped (four slopes) or gabled (two
  *  slopes and two wall-coloured gable ends). Triangles as x, y, z lists. */
-export function pitchedRoof(r: Rect, eave: number, tan: number, hip: boolean, over = 0.35) {
+export function pitchedRoof(r: Rect, eave: number, tan: number, hip: boolean, over = 0.35, shape?: unknown) {
   const vx = -r.uz, vz = r.ux;
   const P = (s: number, t: number, y: number) => [r.cx + r.ux * s + vx * t, y, r.cz + r.uz * s + vz * t];
   const A = r.a + over, B = r.b + over, ye = eave - over * tan, yr = eave + r.b * tan;
   const roof: number[] = [], gable: number[] = [];
   const tri = (out: number[], ...p: number[][]) => { for (const q of p) out.push(...q); };
   const quad = (out: number[], a: number[], b: number[], c: number[], d: number[]) => { tri(out, a, b, c); tri(out, a, c, d); };
+  if (shape === 'pyramidal') {
+    for (const d of [-1, 1]) {
+      tri(roof, P(-A, d*B, ye), P(A, d*B, ye), P(0, 0, yr));
+      tri(roof, P(d*A, -B, ye), P(d*A, B, ye), P(0, 0, yr));
+    }
+    return { roof, gable };
+  }
+  if (shape === 'skillion') {
+    quad(roof, P(-A,-B,ye), P(A,-B,ye), P(A,B,yr), P(-A,B,yr));
+    quad(gable, P(-A,B,eave), P(A,B,eave), P(A,B,yr), P(-A,B,yr));
+    for (const d of [-1,1]) tri(gable, P(d*A,-B,eave), P(d*A,B,eave), P(d*A,B,yr));
+    return { roof, gable };
+  }
+  if (shape === 'mansard') {
+    const a = A - B * 0.3, b = B * 0.7, h = eave + (yr - eave) * 0.8;
+    for (const d of [-1,1]) {
+      quad(roof, P(-A,d*B,ye), P(A,d*B,ye), P(a,d*b,h), P(-a,d*b,h));
+      quad(roof, P(d*A,-B,ye), P(d*A,B,ye), P(d*a,b,h), P(d*a,-b,h));
+    }
+    roof.push(...pitchedRoof({ ...r, a, b }, h, (yr-h)/b, true, 0).roof);
+    return { roof, gable };
+  }
   const L = hip ? Math.max(0, A - B) : A;
   for (const sd of [1, -1]) quad(roof, P(-A, sd * B, ye), P(A, sd * B, ye), P(L, 0, yr), P(-L, 0, yr));
   for (const e of [1, -1]) {
@@ -225,7 +250,7 @@ export type BuildInput = {
 /** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none).
  *  Packed small for the upload (a town is millions of vertices): normal as
  *  normalized bytes, color as half floats, roofUv as normalized shorts. */
-export type Buildings = { position: Float32Array | Int16Array; normal: Int8Array; color: Uint16Array; facade: Float32Array | Int16Array; /** what position and facade are multiplied by in the shader (1: floats) */ q: [number, number]; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Int16Array; /** of everything but color and roofUv: equal → a photo rebuild changes only those two */ shape: number };
+export type Buildings = { style: Uint8Array; position: Float32Array | Int16Array; normal: Int8Array; color: Uint16Array; facade: Float32Array | Int16Array; /** what position and facade are multiplied by in the shader (1: floats) */ q: [number, number]; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Int16Array; /** of everything but color and roofUv: equal → a photo rebuild changes only those two */ shape: number };
 /** FNV-1a over some arrays' bytes (4 at a time). */
 function hashArrays(arrs: ArrayBufferView[]) {
   let h = 0x811c9dc5;
@@ -708,9 +733,37 @@ export function buildTile(inp: BuildInput): BuildOutput {
   maskVector(open, vt, tileW);
   lap('mask');
   const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
+  // One record per building. Expand only once, when the final vertex count is known.
+  const styles: number[] = [];
+  // Bin zones to avoid scanning every land-use polygon for every house.
+  type Zone = { outer: Pt[]; holes: Pt[][]; use: string };
+  const zones: Zone[][] = Array.from({ length: GRID * GRID }, () => []);
+  const land = vt?.layers.landuse;
+  const cell = (u: number) => Math.min(GRID - 1, Math.max(0, Math.floor(u * GRID)));
+  if (land) for (let i = 0; i < land.length; i++) {
+    const f = land.feature(i), use = String(f.properties.class);
+    if (!['residential', 'commercial', 'industrial', 'retail'].includes(use)) continue;
+    for (const poly of polygons(f.loadGeometry())) {
+      const zone = { ...poly, use };
+      let left = GRID, right = 0, top = GRID, bottom = 0;
+      for (const p of poly.outer) {
+        const x = cell(p.x / land.extent), y = cell(p.y / land.extent);
+        left = Math.min(left, x); right = Math.max(right, x);
+        top = Math.min(top, y); bottom = Math.max(bottom, y);
+      }
+      for (let j = top; j <= bottom; j++) for (let k = left; k <= right; k++) zones[j * GRID + k].push(zone);
+    }
+  }
+  function zoneAt(u: number, v: number) {
+    if (!land) return;
+    const x = u * land.extent, y = v * land.extent;
+    for (const z of zones[cell(v) * GRID + cell(u)]) {
+      if (insideRing(x, y, z.outer) && !z.holes.some(h => insideRing(x, y, h))) return z.use;
+    }
+  }
   let nb = 0;
-  /** known: the height was mapped (not a default); flat: mapped as a flat roof */
-  type Pick = { top: number; minH: number; colour?: unknown; roofColour?: unknown; known: boolean; flat?: boolean };
+  /** known: the height was mapped (not a default) */
+  type Pick = { top: number; minH: number; colour?: unknown; known: boolean };
   const img = inp.roofImg ?? null;
   const aImg = inp.atlasImg ?? img;
   const atlas = aImg ? new RoofAtlas() : null;
@@ -727,12 +780,26 @@ export function buildTile(inp: BuildInput): BuildOutput {
     const sz = onDeck ? -size : size;
     for (let k = 0; k < tris.length; k += 3) { pos.push(tris[k], tris[k + 1], tris[k + 2]); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(base); anc.push(ax0, az0); siz.push(sz); }
   };
+  // Read Overture once. Keep OSM metadata without extruding duplicate geometry.
+  const ovBuildings = ov?.layers.building;
+  const tagged = new FootprintTags();
+  type Feature = ReturnType<NonNullable<typeof ovBuildings>['feature']>;
+  const extras: Feature[] = [];
+  if (ovBuildings) for (let i = 0; i < ovBuildings.length; i++) {
+    const f = ovBuildings.feature(i), p = f.properties;
+    if (isExtraBuilding(p)) extras[i] = f;
+    else if (p['@geometry_source'] === 'OpenStreetMap' && !p.is_underground && f.type === 3 &&
+      ovBuildings.extent === vt?.layers.building?.extent &&
+      (p.class || p.subtype || p.roof_shape || p.roof_material || p.facade_material || p.facade_color || p.roof_color || p.num_floors)) {
+      tagged.add(f.bbox(), p);
+    }
+  }
   const addLayer = (bl: VectorTile['layers'][string] | undefined, pick: (p: Record<string, unknown>) => Pick | null) => {
     if (!bl) return;
     const ext = bl.extent;
     for (let i = 0; i < bl.length; i++) {
-      const f = bl.feature(i);
-      if (f.type !== 3) continue;
+      const f = bl === ovBuildings ? extras[i] : bl.feature(i);
+      if (!f || f.type !== 3) continue;
       const pk = pick(f.properties as Record<string, unknown>);
       if (!pk) continue;
       const { top, minH } = pk;
@@ -767,21 +834,30 @@ export function buildTile(inp: BuildInput): BuildOutput {
         for (const p of ring) { bx0 = Math.min(bx0, mx(p.x, ext)); bx1 = Math.max(bx1, mx(p.x, ext)); bz0 = Math.min(bz0, mz(p.y, ext)); bz1 = Math.max(bz1, mz(p.y, ext)); }
         const size = Math.max(Math.hypot(bx1 - bx0, bz1 - bz0) * 0.7, top * inp.exag * 0.7);
         const seed = nb + i * 0.37;
-        const wall = typeof pk.colour === 'string' && pk.colour.startsWith('#') ? colour(pk.colour) : WALLS[Math.floor(hash(seed) * WALLS.length)];
-        const mapped = typeof pk.roofColour === 'string' && pk.roofColour.startsWith('#') ? colour(pk.roofColour) : null;
-        const roof = mapped ?? (img && roofColour(img, frac)) ?? wall.map((v) => v * 0.78);
         // Houses: small, plain, about rectangular, height not mapped as tall →
         // a pitched roof (hipped or gabled) over walls one or two storeys high.
         const M = ring.map((p) => ({ x: mx(p.x, ext), z: mz(p.y, ext) }));
         const area = Math.abs(ringArea(M.map((p) => ({ x: p.x, y: p.z }))));
         if (inp.lite && !(pk.known && top >= LITE_TALL) && area < LITE_AREA) continue; // would be a pixel or two out there
+        const tags = (bl !== ovBuildings && tagged.match(x0 * ext, y0b * ext, x1 * ext, y1b * ext)) || f.properties;
+        const use = zoneAt((x0+x1)/2, (y0b+y1b)/2);
+        const w = bx1-bx0, d = bz1-bz0;
+        const { type, material, floor } = buildingStyle(tags, use, area, top-minH, Math.max(w,d)/Math.max(1,Math.min(w,d)));
+        const palette = buildingPalette(lon0, lat0, seed, type, material);
+        const paint = pk.colour ?? tags.facade_color, roofPaint = tags.roof_color;
+        const explicit = typeof paint === 'string' && paint.startsWith('#') ? colour(paint) : null;
+        const wall = explicit ?? palette.wall;
+        const mapped = typeof roofPaint === 'string' && roofPaint.startsWith('#') ? colour(roofPaint) : null;
+        const roof = mapped ?? (img && roofColour(img, frac)) ?? roofColors.get(String(tags.roof_material)) ?? palette.roof;
+        styles.push(pos.length/3, type, material, floor, explicit ? 1 : 0);
+        const shape = tags.roof_shape;
         let pitched: { roof: number[]; gable: number[] } | null = null, eave = 0;
-        if (!inp.lite && !pk.flat && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= 600 && (!pk.known || top <= 14)) {
+        if (!inp.lite && shape !== 'flat' && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= (shape ? 1500 : 600) && (shape || !pk.known || top <= 14)) {
           const r = minRect(M);
           if (area / (4 * r.a * r.b) > 0.8 && r.b > 2) {
             const tan = Math.tan((20 + 14 * hash(seed * 3.3)) * D);
             eave = pk.known ? Math.max(2.6, top - r.b * tan) : hash(seed * 1.9) < 0.3 ? 5.8 : 3.1;
-            pitched = pitchedRoof(r, eave, tan, hash(seed * 2.7) < 0.6);
+            pitched = pitchedRoof(r, eave, tan, shape ? shape !== 'gabled' : hash(seed * 2.7) < 0.6, 0.35, shape);
           }
         }
         const y0 = minH ? minH : onDeck ? (base === 0 ? -10 : -0.5) : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
@@ -826,10 +902,12 @@ export function buildTile(inp: BuildInput): BuildOutput {
   // OpenMapTiles' render_height is 5 when nothing is mapped.
   addLayer(vt?.layers.building, (p) => (p.hide_3d ? null : { top: Number(p.render_height ?? 6), minH: Number(p.render_min_height ?? 0), colour: p.colour, known: p.render_height != null && Number(p.render_height) !== 5 }));
   lap('osmBuildings');
-  addLayer(ov?.layers.building, (p) => (isExtraBuilding(p)
-    ? { top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0, colour: p.facade_color, roofColour: p.roof_color, known: Number(p.height) > 0 || Number(p.num_floors) > 0, flat: p.roof_shape === 'flat' }
-    : null));
+  addLayer(ovBuildings, p => ({
+    top: overtureHeight(p), minH: Number(p.min_height ?? 0) || 0,
+    known: Number(p.height) > 0 || Number(p.num_floors) > 0,
+  }));
   lap('overture');
+  styles.push(pos.length / 3); // sentinel before nonbuilding geometry
   onDeck = false;
   addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz,
     solid: (ring, g, bottom, top) => solids.push({ ring, bottom, top, ground: g, ax: ring[0].x, az: ring[0].z, flags: ABS | BRIDGE }) }, laid);
@@ -873,7 +951,14 @@ export function buildTile(inp: BuildInput): BuildOutput {
       };
       out.roofAtlas = atlas.build(aImg, position, roofUv, fracOf, aImg.w >= 2048 ? 2048 : 1024);
     }
+    const style = new Uint8Array(4 * pos.length / 3);
+    for (let i = 0; i + 5 < styles.length; i += 5) {
+      for (let j = styles[i] * 4; j < styles[i+5] * 4; j += 4) {
+        style[j] = styles[i+1]; style[j+1] = styles[i+2]; style[j+2] = styles[i+3]; style[j+3] = styles[i+4];
+      }
+    }
     const bl = {
+      style,
       position: position as Float32Array | Int16Array, normal: packSnorm8(flatNormals(position, gnd, siz, inp.exag)), color: packHalf(col), facade: new Float32Array(fac) as Float32Array | Int16Array,
       aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv: packSnorm16(roofUv), shape: 0, q: [1, 1] as [number, number],
     };
@@ -881,7 +966,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
     const qp = packQ(position, POS_Q), qf = packQ(bl.facade as Float32Array, FAC_Q);
     if (qp) { bl.position = qp; bl.q[0] = 1 / POS_Q; }
     if (qf) { bl.facade = qf; bl.q[1] = 1 / FAC_Q; }
-    bl.shape = hashArrays([bl.position, bl.normal, bl.facade, bl.aGround, bl.aAnchor, bl.aSize]);
+    bl.shape = hashArrays([bl.position, bl.normal, bl.facade, bl.style, bl.aGround, bl.aAnchor, bl.aSize]);
     out.buildings = bl;
   }
 
