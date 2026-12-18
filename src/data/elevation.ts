@@ -97,28 +97,36 @@ export function fillGaps(a: Float32Array, w: number, h: number) {
       }
 }
 
-/** Elevation in metres above NAVD88, row 0 north. */
-export async function sceneElevation(tile: Tile, w = SCENE.width, h = SCENE.height): Promise<{ grid: Float32Array; sources: string[] }> {
+/** Preserve holes for viewers with a global base. Only standalone scenes
+ * extrapolate across missing cells. */
+export async function coastalGrid(bbox: Tile['bbox'], w: number, h: number, sr: Record<string, string> = {}) {
   const sources: string[] = [];
-  let grid = await demLayer(tile.bbox, w, h, CUDEM_RULE).catch(() => null);
-  const missing = (g: Float32Array | null) => {
-    if (!g) return 1;
-    let n = 0;
-    for (let i = 0; i < g.length; i++) if (Number.isNaN(g[i])) n++;
-    return n / g.length;
-  };
-  if (grid && missing(grid) < 0.999) sources.push('NOAA NCEI CUDEM 1/9 arc-second topobathy (NAVD88)');
-  if (missing(grid) > 0.001) {
-    const backup = await demLayer(tile.bbox, w, h, NAVD88_RULE).catch(() => null);
+  let failures = 0;
+  const layer = (rule: object) => demLayer(bbox, w, h, rule, sr).catch(() => { failures++; return null; });
+  const grid = await layer(CUDEM_RULE) ?? new Float32Array(w * h).fill(NaN);
+  if (grid.some(Number.isFinite)) sources.push('NOAA NCEI CUDEM 1/9 arc-second topobathy (NAVD88)');
+  if (grid.some(Number.isNaN)) {
+    const backup = await layer(NAVD88_RULE);
     if (backup) {
-      if (!grid) grid = backup;
-      else for (let i = 0; i < grid.length; i++) if (Number.isNaN(grid[i])) grid[i] = backup[i];
-      sources.push('NOAA NCEI coastal DEMs (NAVD88)');
+      let used = false;
+      for (let i = 0; i < grid.length; i++) if (Number.isNaN(grid[i]) && Number.isFinite(backup[i])) {
+        grid[i] = backup[i];
+        used = true;
+      }
+      if (used) sources.push('NOAA NCEI coastal DEMs (NAVD88)');
     }
   }
-  if (!grid || missing(grid) > 0.5) throw new FetchError('NOAA has no seamless land and seafloor elevation for this stretch of coast yet');
-  fillGaps(grid, w, h);
+  if (!sources.length && failures) throw new FetchError('NOAA elevation unavailable');
   return { grid, sources };
+}
+
+export async function sceneElevation(tile: Tile, w = SCENE.width, h = SCENE.height) {
+  const result = await coastalGrid(tile.bbox, w, h);
+  const { grid } = result;
+  if (grid.reduce((n, v) => n + Number(Number.isNaN(v)), 0) > grid.length / 2)
+    throw new FetchError('NOAA has no seamless land and seafloor elevation for this stretch of coast yet');
+  fillGaps(grid, w, h);
+  return result;
 }
 
 /** Web Mercator tile size the terrain tiles use (pixels per side). */
@@ -135,20 +143,8 @@ export async function demTile(z: number, x: number, y: number): Promise<{ grid: 
   const R = 6378137, o = Math.PI * R, w = (2 * o) / 2 ** z;
   const bbox: Tile['bbox'] = [-o + x * w, o - (y + 1) * w, -o + (x + 1) * w, o - y * w];
   const n = DEM_TILE_PX, sr = { bboxSR: '3857', imageSR: '3857' };
-  const sources: string[] = [];
-  const nan = (g: Float32Array) => { let k = 0; for (let i = 0; i < g.length; i++) if (Number.isNaN(g[i])) k++; return k / g.length; };
-  let grid = await demLayer(bbox, n, n, CUDEM_RULE, sr).catch(() => null);
-  if (grid && nan(grid) < 0.999) sources.push('NOAA NCEI CUDEM 1/9 arc-second topobathy (NAVD88)');
-  if (!grid || nan(grid) > 0.001) {
-    const backup = await demLayer(bbox, n, n, NAVD88_RULE, sr).catch(() => null);
-    if (backup && nan(backup) < 0.999) {
-      if (!grid) grid = backup;
-      else for (let i = 0; i < grid.length; i++) if (Number.isNaN(grid[i])) grid[i] = backup[i];
-      sources.push('NOAA NCEI coastal DEMs (NAVD88)');
-    }
-  }
-  if (!grid || nan(grid) > 0.98) return null;
-  return { grid, sources };
+  const result = await coastalGrid(bbox, n, n, sr);
+  return result.sources.length ? result : null;
 }
 
 export async function sceneImagery(tile: Tile, w = 2048, preferBasemap = false): Promise<ArrayBuffer | null> {

@@ -1,7 +1,7 @@
 // Tile-worker jobs that fetch NOAA elevation and USGS imagery straight from
 // the public services (src/data/elevation.ts), so the app's host serves none
 // of these bytes. Same code in a worker (tileWorker.ts) or on the main thread.
-import { DEM_TILE_PX, demTile, gridTile, sceneElevation, sceneImagery } from '../../data/elevation';
+import { DEM_TILE_PX, demTile, gridTile, coastalGrid, sceneImagery } from '../../data/elevation';
 import { SCENE } from '../../data/grid';
 
 export type ElevationJob =
@@ -22,6 +22,6 @@ export async function elevationJob(m: ElevationJob): Promise<ElevationResult> {
     return buf ? { img: await createImageBitmap(new Blob([buf])) } : {};
   }
   const w = m.coarse ? (SCENE.width * 3) / 8 : SCENE.width, h = m.coarse ? (SCENE.height * 3) / 8 : SCENE.height;
-  const { grid, sources } = await sceneElevation(tile, w, h);
-  return { elev: grid, sources };
+  const { grid, sources } = await coastalGrid(tile.bbox, w, h);
+  return sources.length ? { elev: grid, sources } : {};
 }

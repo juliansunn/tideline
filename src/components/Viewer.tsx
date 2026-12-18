@@ -115,7 +115,7 @@ async function loadWorld(lat: number, lon: number, name: string | undefined, pro
       time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       camera: { target: [lon, lat], heading: (-f.yaw * 180) / Math.PI, pitch: (f.pitch * 180) / Math.PI, distance: f.distance },
     },
-    terrain: { width: world.W, height: world.H, cell_m: cell, sources: ['NOAA NCEI DEM mosaic'], imagery: true },
+    terrain: { width: world.W, height: world.H, cell_m: cell, sources: ['AWS Terrain Tiles', 'NOAA NCEI DEM mosaic where available'], imagery: true },
     demo: false,
   };
   // With WebGPU bakes, refraction is solved on a 2× finer grid (desktop).
@@ -866,7 +866,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const { region, terrain } = data.info;
       const sources = (tides: string, datums: string) =>
-        `Elevation: ${terrain.sources.join('; ')}, AWS Terrain Tiles. Imagery: USGS NAIP and USGS imagery. Tides: ${tides}. Datums: ${datums}.`;
+        `Elevation: ${terrain.sources.join('; ')}. Imagery: USGS NAIP and USGS imagery. Tides: ${tides}. Datums: ${datums}.`;
       setMeta({ name: region.name, sources: sources(data.tides.method, region.datum_source) });
       // The engine reports 5×/s; re-render only when something shown changed.
       const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));

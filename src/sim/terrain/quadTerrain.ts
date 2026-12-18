@@ -25,6 +25,7 @@ import { GDRAW_GLSL } from '../groundMap';
 import { hostOf, loads, Cancelled } from '../loadQueue';
 import { lowMemory } from '../budget';
 import { gridMeshHeight } from '../meshHeight';
+import { coastalCandidate, blendCoast } from './coastal';
 import { stats } from '../stats';
 import { NAIP_BLANK_BYTES, naipTileUrl } from '../../data/elevation';
 import type { FarField } from '../farField';
@@ -50,7 +51,7 @@ const ROOT_Z = 2;
 // fetched straight from NOAA in a tile worker; asked for only where the z15 tile has low ground (they
 // cover the coast). Cells NOAA lacks are filled from the z15 tile.
 const NOAA_Z = 16;
-const NOAA_BELOW_M = 100;
+
 /** The coast simulation's heights come from this level (≈ 7.6 m texels at
  *  37° N, a little finer than the simulation's grid); its coastal tiles also
  *  get NOAA's DEM, for the bathymetry the wave refraction runs on. */
@@ -339,6 +340,7 @@ type Src = { tile: Tile; rect: THREE.Vector3 };
 
 type Tile = {
   z: number; x: number; y: number; key: string;
+  refining?: boolean;
   state: 'new' | 'loading' | 'ready';
   elev: Float32Array | null;
   elevTex: THREE.DataTexture | null;
@@ -382,14 +384,17 @@ function rectIn(t: { z: number; x: number; y: number }, a: { z: number; x: numbe
   return out.set((t.x - a.x * k) * s, (t.y - a.y * k) * s, s);
 }
 
-function dem(w: Workers, t: { z: number; x: number; y: number }): Promise<Float32Array | null> {
-  return w.run({ kind: 'dem', z: t.z, x: t.x, y: t.y })
-    .then((r) => (r.elev && r.elev.length === TILE_PX * TILE_PX ? r.elev : null))
-    .catch(() => null);
+function surveyArea(t: Tile, heights?: Float32Array) {
+  return coastalCandidate([lonOfX(t.x, t.z), latOfY(t.y + 1, t.z),
+    lonOfX(t.x + 1, t.z), latOfY(t.y, t.z)], heights);
 }
-function minOf(e: Float32Array) { let m = Infinity; for (let i = 0; i < e.length; i++) if (e[i] < m) m = e[i]; return m; }
-/** NOAA's cells, and the tile's own Terrarium heights where NOAA has none. */
-function fillNaN(e: Float32Array, own: Float32Array) { for (let i = 0; i < e.length; i++) if (Number.isNaN(e[i])) e[i] = own[i]; return e; }
+
+async function dem(w: Workers, t: Tile) {
+  const start = performance.now();
+  const r = await w.run({ kind: 'dem', z: t.z, x: t.x, y: t.y });
+  stats.note(r.elev ? 'noaa-tile' : r.failed ? 'noaa-error' : 'noaa-empty', performance.now() - start);
+  return r.elev ?? null;
+}
 
 function bilinear(e: Float32Array, u: number, v: number) {
   const n = TILE_PX;
@@ -669,7 +674,7 @@ export class QuadTerrain {
     const y0 = Math.floor(yOfLat(n, SIM_Z)), y1 = Math.floor(yOfLat(s, SIM_Z) - 1e-9);
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
       const t = this.get(SIM_Z, x, y);
-      if (!t || t.state !== 'ready' || !t.elev) return false;
+      if (!t || t.state !== 'ready' || !t.elev || t.refining) return false;
     }
     return true;
   }
@@ -701,7 +706,7 @@ export class QuadTerrain {
             const a = this.get(SIM_Z - d, tx >> d, ty >> d);
             if (a?.state === 'ready' && a.elev) src = a;
           }
-          if (!src || src.z < SIM_Z) complete = false;
+          if (!src || src.z < SIM_Z || src.refining) complete = false;
           wsrc = src && this.waterOf(src);
         }
         if (!src) { out[r * cols + c] = NaN; continue; }
@@ -965,19 +970,12 @@ export class QuadTerrain {
     const tp: Promise<Float32Array | null> = t.z <= ELEV_MAX_Z
       ? loads.add(`qt:t:${t.key}`, 's3.amazonaws.com', prio, signal => this.workers.run({ kind: 'terrarium', url: TERRAIN(t.z, t.x, t.y) }, signal).then((r) => r.elev ?? null), !!this.opts.stream)
       : Promise.resolve(null);
-    const np: Promise<Float32Array | null> = t.z === NOAA_Z
-      ? loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => {
-        // Decided when it starts, by when the z15 heights are usually in.
-        const up = this.get(ELEV_MAX_Z, t.x >> (t.z - ELEV_MAX_Z), t.y >> (t.z - ELEV_MAX_Z));
-        if (up?.elev && up.minE > NOAA_BELOW_M) return Promise.resolve(null);
-        return dem(this.workers, t);
+    // z16 morphs from the visible z15 parent when the survey arrives.
+    const np = t.z === NOAA_Z && surveyArea(t)
+      ? loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, async () => {
+        const up = this.parentOf(t);
+        return surveyArea(t, up?.elev ?? undefined) ? dem(this.workers, t) : null;
       })
-      : Promise.resolve(null);
-    const simNoaa: Promise<Float32Array | null> = t.z === SIM_Z && !this.opts.stream
-      ? tp.then((e) => {
-        if (!e || minOf(e) > NOAA_BELOW_M) return null;
-        return loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => dem(this.workers, t));
-      }).catch(() => null)
       : Promise.resolve(null);
     // Imagery on its own track: the shape draws once the heights are in, and
     // the imagery fades in over the coarser one when it lands. (Its host is
@@ -986,7 +984,7 @@ export class QuadTerrain {
     const wp: Promise<WaterMask | null> = MASK_ZOOMS.includes(t.z)
       ? loads.add(`qt:w:${t.key}`, 'tiles.openfreemap.org', prio, async () => (await this.workers.run({ kind: 'water', url: await this.vectorTiles, z: t.z, x: t.x, y: t.y })).water ?? null)
       : Promise.resolve(null);
-    void Promise.allSettled([tp, t.z === SIM_Z ? simNoaa : np, wp]).then(async ([a, c, w]) => {
+    void Promise.allSettled([tp, np, wp]).then(async ([a, c, w]) => {
       const mask = w.status === 'fulfilled' ? w.value : null;
       const eb = a.status === 'fulfilled' ? a.value : null;
       const noaa = c.status === 'fulfilled' ? c.value : null;
@@ -1003,8 +1001,11 @@ export class QuadTerrain {
         if (gone()) { mask?.image.close(); return; }
         if (t.imgState === 'none') { mask?.image.close(); t.state = 'new'; return; } // imagery cancelled: later
       }
-      if (eb && !noaa) this.setElev(t, eb);
-      if (noaa) this.setElev(t, eb ? fillNaN(noaa, eb) : this.fillFromAbove(t, noaa));
+      if (eb) this.setElev(t, eb);
+      if (noaa) {
+        const parent = this.sampleParent(t);
+        if (parent) this.setElev(t, blendCoast(parent, noaa, TILE_PX));
+      }
       if (mask) {
         const tex = new THREE.Texture(mask.image);
         tex.colorSpace = THREE.NoColorSpace;
@@ -1022,6 +1023,18 @@ export class QuadTerrain {
         t.state='ready';
         this.epoch++;
         stats.note('qt-tile');
+        // Publish global heights before requesting simulation detail. The
+        // simulation takes its final sample once the survey settles.
+        if (eb && t.z === SIM_Z && !this.opts.stream && surveyArea(t, eb)) {
+          t.refining = true;
+          void loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => dem(this.workers, t))
+            .then(detail => {
+              if (detail && !gone()) {
+                this.setElev(t, blendCoast(eb, detail, TILE_PX));
+                this.epoch++;
+              }
+            }).catch(() => {}).finally(() => { t.refining = false; });
+        }
       };
       if(textures.length) this.stage(t,textures,textures.length*TILE_PX*TILE_PX*4,publish);
       else publish();
@@ -1040,16 +1053,15 @@ export class QuadTerrain {
     t.elevTex = tex;
   }
 
-  /** NOAA heights with the cells it lacks (NaN) taken from the coarser tile
-   *  above (bilinear, as drawn), or 0 if none is in. */
-  private fillFromAbove(t: Tile, e: Float32Array): Float32Array {
+  private sampleParent(t: Tile) {
     let up: Tile | undefined;
     for (let a = this.parentOf(t); a; a = this.parentOf(a)) if (a.state === 'ready' && a.elev) { up = a; break; }
-    const r = up ? rectIn(t, up) : null;
+    if (!up) return null;
+    const r = rectIn(t, up);
+    const e = new Float32Array(TILE_PX * TILE_PX);
     for (let j = 0; j < TILE_PX; j++) for (let i = 0; i < TILE_PX; i++) {
       const k = j * TILE_PX + i;
-      if (!Number.isNaN(e[k])) continue;
-      e[k] = up && r ? bilinear(up.elev!, r.x + ((i + 0.5) / TILE_PX) * r.z, r.y + ((j + 0.5) / TILE_PX) * r.z) : 0;
+      e[k] = bilinear(up.elev!, r.x + ((i + 0.5) / TILE_PX) * r.z, r.y + ((j + 0.5) / TILE_PX) * r.z);
     }
     return e;
   }

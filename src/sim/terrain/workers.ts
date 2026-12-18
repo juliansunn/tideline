@@ -17,11 +17,11 @@ export type TileJob = {
   minBytes?: number; cache?: boolean;
 };
 export type Timing = {fetchMs:number; decodeMs:number; bytes:number; hit:boolean};
-export type TileResult = { timing?: Timing; elev?: Float32Array; water?: WaterMask; img?: ImageBitmap; sources?: string[] };
+export type TileResult = { failed?: boolean; timing?: Timing; elev?: Float32Array; water?: WaterMask; img?: ImageBitmap; sources?: string[] };
 export type AnyJob = TileJob | ElevationJob;
 
 async function mainThread(msg: AnyJob): Promise<TileResult> {
-  if (isElevationJob(msg)) return elevationJob(msg).catch(() => ({}));
+  if (isElevationJob(msg)) return elevationJob(msg).catch(() => ({failed: true}));
   if (msg.kind === 'image') {
     const img = await bitmap(msg.url, msg.minBytes);
     return { img: img && msg.roads ? await paintGround(img, msg.roads, msg.z ?? 0, msg.x ?? 0, msg.y ?? 0) : img ?? undefined };

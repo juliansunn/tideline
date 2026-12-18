@@ -1,7 +1,5 @@
-// Fallback heights from AWS Terrain Tiles (Terrarium PNG, global, free, no
-// key) for explore tiles the NOAA coastal DEM doesn't cover (inland, or
-// offshore gaps), so the world never turns into a fake sea where data is
-// missing. ~15 m per pixel at z13.
+// Global heights for the first view and the base beneath coastal surveys.
+// Terrarium PNGs encode metres in RGB, ~15 m per pixel at z13.
 
 import { MAP_NONE, MAP_OCEAN, MAP_LAND } from './flood';
 import type { WaterMask } from './terrain/waterMask';
@@ -16,9 +14,9 @@ function tile(z: number, x: number, y: number): Promise<Float32Array | null> {
   if (!p) {
     p = (async () => {
       try {
-        const r = await fetch(URL_(z, x, y));
+        const r = await fetch(URL_(z, ((x % 2 ** z) + 2 ** z) % 2 ** z, y), { signal: AbortSignal.timeout(20_000) });
         if (!r.ok) return null;
-        const bm = await createImageBitmap(await r.blob());
+        const bm = await createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
         const c = new OffscreenCanvas(T, T);
         const ctx = c.getContext('2d', { willReadFrequently: true })!;
         ctx.drawImage(bm, 0, 0);

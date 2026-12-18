@@ -144,7 +144,7 @@ export class FirstView {
     Object.assign(this.full.camera, { yaw, pitch, distance, target: [x + target[0], target[1], z + target[2]] });
   }
   private schedule = () => {
-    if (this.raf || !this.heights || !this.textures.length || this.abort.signal.aborted) return;
+    if (this.raf || !this.heights || this.abort.signal.aborted) return;
     this.raf = requestAnimationFrame(() => {
       this.raf = 0;
       const { target, yaw, pitch, distance } = this.orbit;

@@ -4,13 +4,16 @@
 // the gaps meanwhile, the next ring is prefetched, and crossing into a
 // neighbouring tile shifts the window by one tile (see Engine.shiftWorld).
 
+import { LoadQueue } from './loadQueue';
+import { stats } from './stats';
+import { diag } from '../lib/diagnostics';
+import { blendCoast, coastalCandidate } from './terrain/coastal';
 import { shiftGrid } from './shift';
 import { Workers } from './terrain/workers';
 import { terrariumGrid } from './terrarium';
 import { budget } from './budget';
 import { landGrid, levelLakes, type WaterMask } from './terrain/waterMask';
 import { MAP_INLAND } from './flood';
-import { diag } from '../lib/diagnostics';
 
 /** Zoom of the water map tiles the window's land grid comes from (~15 m per mask pixel). */
 const LAND_Z = 13;
@@ -103,6 +106,7 @@ export class World {
   /** With a height source: when each window tile was first wanted (ms). */
   private wantedSince = new Map<Key, number>();
   private queue: string[] = [];
+  private imageQueue: string[] = [];
   private inflight = new Set<string>();
   private disposed = false;
   /** Fetch NOAA heights and USGS imagery straight from those services (elevationJobs.ts), off the main thread. */
@@ -167,7 +171,7 @@ export class World {
 
   /** Fetch the coarse 3×3 block for the first camera and simulation. */
   sketch() {
-    return this.loadCoarse(this.ci, this.cj, this.simulationOnly);
+    return this.loadCoarse(this.ci, this.cj);
   }
 
   /** First paint from what is in (the coarse block), then stream the tiles. */
@@ -194,6 +198,7 @@ export class World {
     if (src === this.src) return;
     this.src?.want([]);
     this.src = src;
+    this.imageQueue = [];
     this.queue = []; // the server's tiles: not wanted while a source is set
     this.sampled.clear();
     this.wantedSince.clear();
@@ -203,12 +208,12 @@ export class World {
   }
 
   /** Coarse terrain resolves the promise; the coarse image paints when it lands. */
-  private async loadCoarse(i: number, j: number, initialStream = false) {
+  private async loadCoarse(i: number, j: number) {
     const k = key(i, j);
     this.trim(this.coarse);
     this.trim(this.coarseImg);
     if (this.coarse.has(k)) return;
-    if (!this.simulationOnly && !this.coarseImg.has(k) && !this.src) {
+    if (coastalCandidate(this.box(i, j)) && !this.simulationOnly && !this.coarseImg.has(k) && !this.src) {
       this.coarseImg.set(k, null);
       void this.image(i, j, true).then((img) => {
         if (!img || this.disposed) { img?.close(); return; }
@@ -220,23 +225,58 @@ export class World {
         if (any) this.changed({ elev: false, image: true });
       });
     }
-    const coastal = this.workers.run({ kind: 'grid', band: this.opts.band, i, j, coarse: true })
-      .then((r) => r.elev ?? null).catch(() => null);
-    // The stream can't start its terrain tree until the sketch is ready.
-    // Inland, both coastal DEM requests can take 90 s to report no data.
-    // Give NOAA a head start, then use whichever coarse grid arrives first.
-    let elev = initialStream
-      ? await Promise.race([coastal, new Promise<null>(resolve => setTimeout(() => resolve(null), 1500))])
-      : await coastal;
-    if (!elev && !this.disposed) {
-      diag.fallback('NOAA'); // no NOAA grid (yet): race global heights
-      const { dLon, dLat } = this.opts;
-      const fallback = terrariumGrid([(i - 1) * dLon, (j - 1) * dLat, (i + 2) * dLon, (j + 2) * dLat], COARSE.w, COARSE.h, 12);
-      // A missing grid can't win the race. Keep the other request alive.
-      const first = await Promise.race([coastal, fallback]);
-      elev = first ?? (await fallback) ?? (await coastal);
+    const { dLon, dLat } = this.opts;
+    const start = performance.now();
+    const elev = await terrariumGrid([(i - 1) * dLon, (j - 1) * dLat, (i + 2) * dLon, (j + 2) * dLat], COARSE.w, COARSE.h, 12);
+    stats.note(elev ? 'terrarium-sketch' : 'terrarium-missing', performance.now() - start);
+    if (elev && !this.disposed) {
+      this.sources.add('AWS Terrain Tiles');
+      this.coarse.set(k, elev);
     }
-    if (elev && !this.disposed) this.coarse.set(k, elev);
+  }
+
+  // Slow surveys never occupy a slot needed by global heights.
+  private surveys = new LoadQueue(3, 3);
+  private surveyed = new WeakSet<Float32Array>();
+  private refiningTiles = new Set<Key>();
+  get refining() {
+    let count = 0;
+    for (const k of this.refiningTiles) {
+      const [i, j] = k.split(',').map(Number);
+      if (Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1) count++;
+    }
+    return count;
+  }
+  private async refine(i: number, j: number, base: Float32Array) {
+    const k = key(i, j);
+    if (this.surveyed.has(base) || Math.abs(i - this.ci) > 1 || Math.abs(j - this.cj) > 1) return;
+    this.surveyed.add(base);
+    if (!coastalCandidate(this.box(i, j), base)) {
+      stats.note('noaa-skipped');
+      return;
+    }
+    const current = () => !this.disposed && this.full.get(k) === base;
+    const start = performance.now();
+    this.refiningTiles.add(k);
+    try {
+      const r = await this.surveys.add(k, 'gis.ngdc.noaa.gov',
+        () => current() ? -Math.hypot(i - this.ci, j - this.cj) : null,
+        () => this.workers.run({ kind: 'grid', band: this.opts.band, i, j }));
+      if (!current()) return;
+      stats.note(r.elev ? 'noaa-grid' : r.failed ? 'noaa-error' : 'noaa-empty', performance.now() - start);
+      if (!r.elev) return;
+      r.sources?.forEach(s => this.sources.add(s));
+      this.surveyed.add(r.elev);
+      this.full.set(k, blendCoast(base, r.elev, TILE.w));
+      if (!this.src && Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1) {
+        this.place(i, j, true, false);
+        this.changed({ elev: true, image: false });
+      }
+    } catch {
+      if (current()) stats.note('noaa-error', performance.now() - start);
+    } finally {
+      this.refiningTiles.delete(k);
+    }
   }
 
   private async image(i: number, j: number, coarse = false): Promise<ImageBitmap | null> {
@@ -248,24 +288,20 @@ export class World {
   private async loadTile(kind: 't' | 'i', i: number, j: number) {
     const k = key(i, j);
     const id = kind + k;
-    if (this.inflight.has(id) || this.failed.has(id) || (kind === 't' ? this.full.has(k) : this.imgs.has(k))) return;
     this.inflight.add(id);
     try {
       if (kind === 't') {
-        const r = await this.workers.run({ kind: 'grid', band: this.opts.band, i, j });
+        const start = performance.now();
+        const g = await terrariumGrid(this.box(i, j), TILE.w, TILE.h, LAND_Z, this.landFrom ? this.waterTile : undefined);
         if (this.disposed) return;
-        if (r.elev) {
-          r.sources?.forEach((s) => this.sources.add(s));
-          this.full.set(k, r.elev);
-        } else {
-          // No NOAA coverage here: global ~15 m heights instead.
-          diag.fallback('NOAA');
-          const { dLon, dLat } = this.opts;
-          const g = await terrariumGrid([i * dLon, j * dLat, (i + 1) * dLon, (j + 1) * dLat], TILE.w, TILE.h, LAND_Z, this.landFrom ? this.waterTile : undefined);
-          if (!g) throw new Error('no terrain');
-          this.sources.add('AWS Terrain Tiles');
-          this.full.set(k, g);
+        if (!g) {
+          stats.note('terrarium-missing', performance.now() - start);
+          throw new Error('no terrain');
         }
+        stats.note('terrarium-grid', performance.now() - start);
+        this.sources.add('AWS Terrain Tiles');
+        this.full.set(k, g);
+        void this.refine(i, j, g);
         this.trim(this.full);
       } else {
         const img = await this.image(i,j);
@@ -312,9 +348,14 @@ export class World {
     for (let dj = -2; dj <= 2; dj++)
       for (let di = -2; di <= 2; di++) want.push([this.ci + di, this.cj + dj, Math.max(Math.abs(di), Math.abs(dj)) * 10 + Math.abs(di) + Math.abs(dj) - (di || dj ? 6 * (this.bias?.(di, dj) ?? 0) : 0)]);
     want.sort((a, b) => a[2] - b[2]);
-    this.queue = this.simulationOnly
-      ? want.filter(([i,j])=>Math.abs(i-this.ci)<=1 && Math.abs(j-this.cj)<=1).map(([i,j])=>'t'+key(i,j))
-      : want.flatMap(([i, j]) => ['t' + key(i, j), 'i' + key(i, j)]);
+    const visible = want.filter(([i, j]) => Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1);
+    // Prefetched global tiles only need surveys once they enter the window.
+    for (const [i, j] of visible) {
+      const grid = this.full.get(key(i, j));
+      if (grid && !this.surveyed.has(grid)) void this.refine(i, j, grid);
+    }
+    this.queue = (this.simulationOnly ? visible : want).map(([i, j]) => key(i, j));
+    this.imageQueue = this.simulationOnly ? [] : want.filter(([i, j]) => coastalCandidate(this.box(i, j))).map(([i, j]) => key(i, j));
     this.pump();
   }
 
@@ -371,10 +412,18 @@ export class World {
   }
 
   private pump() {
-    while (this.inflight.size < WINDOW_INFLIGHT && this.queue.length && !this.disposed) {
-      const id = this.queue.shift()!;
-      const [i, j] = id.slice(1).split(',').map(Number);
-      void this.loadTile(id[0] as 't' | 'i', i, j).then(() => this.pump());
+    // Keep imagery requests from occupying the last height slot.
+    for (const kind of ['t', 'i'] as const) {
+      const queue = kind === 't' ? this.queue : this.imageQueue;
+      const limit = kind === 't' ? WINDOW_INFLIGHT : 2;
+      let active = [...this.inflight].filter(id => id.startsWith(kind)).length;
+      while (active < limit && queue.length && !this.disposed) {
+        const k = queue.shift()!;
+        if (this.inflight.has(kind + k) || this.failed.has(kind + k) || (kind === 't' ? this.full : this.imgs).has(k)) continue;
+        const [i, j] = k.split(',').map(Number);
+        active++;
+        void this.loadTile(kind, i, j).then(() => this.pump());
+      }
     }
   }
 
@@ -513,14 +562,14 @@ export class World {
   }
 
   /** Per window slot (row-major from the north-west): 1 once the tile's
-   *  full terrain and its imagery are in. Until then the scene shows the
+   *  full terrain is in. Until then the scene shows the
    *  horizon rings there instead of a placeholder. */
   tileReady(): number[] {
     const out: number[] = [];
     for (let row = 0; row < 3; row++)
       for (let col = 0; col < 3; col++) {
         const k = key(this.ci - 1 + col, this.cj + 1 - row);
-        out.push(this.src ? (this.sampled.get(k)?.complete ? 1 : 0) : this.full.has(k) && (this.simulationOnly || this.imgs.has(k)) ? 1 : 0);
+        out.push(this.src ? (this.sampled.get(k)?.complete ? 1 : 0) : this.full.has(k) ? 1 : 0);
       }
     return out;
   }
@@ -538,6 +587,7 @@ export class World {
   dispose() {
     this.src?.want([]);
     this.disposed = true;
+    this.imageQueue = [];
     this.queue = [];
     this.workers.dispose();
     for (const m of [this.imgs,this.coarseImg]) { for (const img of m.values()) img?.close(); m.clear(); }
