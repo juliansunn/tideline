@@ -867,7 +867,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const { region, terrain } = data.info;
       const sources = (tides: string, datums: string) =>
-        `Elevation: ${terrain.sources.join('; ')}. Imagery: ${inUsgsCoverage(lat, lon) ? 'USGS NAIP and USGS imagery' : EOX_ATTRIBUTION}. Tides: ${tides}. Datums: ${datums}.`;
+        `Elevation: ${terrain.sources.join('; ')}. Imagery: ${inUsgsCoverage(lat, lon) ? `USGS NAIP and USGS imagery; distant land: ${EOX_ATTRIBUTION}` : EOX_ATTRIBUTION}. Tides: ${tides}. Datums: ${datums}.`;
       setMeta({ name: region.name, sources: sources(data.tides.method, region.datum_source) });
       // The engine reports 5×/s; re-render only when something shown changed.
       const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));

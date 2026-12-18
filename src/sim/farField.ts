@@ -13,7 +13,7 @@ import { gridMeshHeight } from './meshHeight';
 import { stats } from './stats';
 import { GDRAW_GLSL } from './groundMap';
 import { hostOf, loads } from './loadQueue';
-import { fallbackTileUrl, photoTileUrl } from '../data/imagery';
+import { eoxTileUrl, fallbackTileUrl, photoTileUrl } from '../data/imagery';
 import { budget } from './budget';
 import { gpuOnly } from './gpuOnly';
 import { tilesUrl } from './labels';
@@ -22,7 +22,12 @@ import { OCEAN_SHORE_M, levelLakes, type WaterMask } from './terrain/waterMask';
 import { LEVEE_HOLD_M } from './flood';
 
 const TERRAIN = (z: number, x: number, y: number) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
-const IMAGERY = (z: number, x: number, y: number) => photoTileUrl(z, x, y)!; // USGS, else EOX Sentinel-2 (imagery.ts)
+// USGS, else EOX Sentinel-2 (imagery.ts) for the z13 ring next to the window.
+// The outer rings take EOX everywhere: USGS below z12 switches to coarser,
+// differently coloured mosaics (tan and blurry at z8), so each ring showed as a
+// patch; EOX keeps one look at every zoom.
+const EOX_BELOW = 12;
+const IMAGERY = (z: number, x: number, y: number) => (z < EOX_BELOW ? eoxTileUrl(z, x, y) : photoTileUrl(z, x, y)!);
 const T = 256;
 const M_PER_DEG = 111_132;
 
