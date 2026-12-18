@@ -1,18 +1,20 @@
 // Full viewer, fixed forecast, identical camera samples, AB then BA.
 // BASE=http://127.0.0.1:3000 node scripts/cloud-bench.mjs check-out/cloud [--proxy]
-import { chromium } from 'playwright-core';
+import { openBenchPage } from './bench-browser.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 
 const proxy = process.argv.includes('--proxy');
+assert.ok(!(proxy && process.env.CDP), 'Use --proxy only with local Chrome');
 const dir = process.argv.slice(2).find(arg => !arg.startsWith('--')) ?? (proxy ? 'check-out/proxy' : 'check-out/cloud');
 const base = process.env.BASE ?? 'http://127.0.0.1:3000';
 const viewport = proxy ? { width: 390, height: 844 } : { width: 1280, height: 720 };
 const frames = Number(process.env.FRAMES ?? 60);
+assert.ok(Number.isInteger(frames) && frames > 0, 'Expected positive FRAMES');
 await mkdir(dir, { recursive: true });
-const browser = await chromium.launch({ channel: 'chrome', args: ['--use-angle=metal'] });
+const browser = await openBenchPage(viewport, proxy ? 2 : 1);
+const { page } = browser;
 try {
-  const page = await browser.newPage({ viewport, deviceScaleFactor: proxy ? 2 : 1 });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (/Shader Error|GL_INVALID|VALIDATE_STATUS/.test(m.text())) errors.push(m.text()); });
@@ -41,18 +43,29 @@ try {
     const day = Math.floor((e.tides.start + e.tides.end) / 172800) * 86400;
     e.setTime(day + 22 * 3600);
     const start = performance.now();
-    while ((!stats.tiles.some(t => t.shown) || stats.busy.detail()) && performance.now() - start < 30000)
+    while ((!stats.tiles.some(t => !t.lite && t.shown) || stats.busy.detail()) && performance.now() - start < 30000)
       await new Promise(r => setTimeout(r, 200));
+    // Count tiles waiting for the five ground probes separately from network
+    // work. A streamed camera can cull the terrain behind it indefinitely.
+    const detail = window.__detail;
+    const blocked = [...detail.wantRing].filter(([key, ring]) =>
+      ring <= detail.ringR && !detail.tiles.has(key) && detail.groundSig(...key.split('/').map(Number)).includes('-'));
+    const town = stats.tiles.filter(t => !t.lite && !t.replace);
     const gl = s.renderer.getContext();
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     return {
       gpu: ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL),
       buffer: [gl.drawingBufferWidth, gl.drawingBufferHeight], time: e.t,
-      townSettledByMs: stats.tiles.some(t => t.shown) && !stats.busy.detail() ? performance.now() : null,
+      viewport: { width: innerWidth, height: innerHeight },
+      observedMs: Math.round(performance.now()),
+      firstTownMs: town.filter(t => t.shown).map(t => t.shown).sort((a, b) => a - b)[0] ?? null,
+      town: { ...stats.detailParts?.(), waitingForGround: blocked.length, asked: town.length, shown: town.filter(t => t.shown).length,
+        failed: town.filter(t => t.end === 'failed').length },
+      townSettledByMs: stats.tiles.some(t => !t.lite && t.shown) && !stats.busy.detail() ? performance.now() : null,
     };
   });
   console.log(setup);
-  const report = { proxy, viewport, chrome: browser.version(), ...setup, results: [], errors };
+  const report = { proxy, cdp: Boolean(process.env.CDP), device: browser.device, chrome: browser.version, ...setup, results: [], errors };
   for (const name of ['clear', 'storm', 'flight', 'reflection']) {
     const samples = { layer: [], volume: [] };
     for (const mode of ['layer', 'volume', 'volume', 'layer']) {
@@ -110,7 +123,7 @@ try {
     }
     for (const [mode, ms] of Object.entries(samples)) {
       const sorted = [...ms].sort((a, b) => a - b);
-      const row = { name, mode, p50: sorted[Math.ceil(ms.length / 2) - 1],
+      const row = { name, mode, fps: +(ms.length * 1000 / ms.reduce((sum, v) => sum + v, 0)).toFixed(1), p50: sorted[Math.ceil(ms.length / 2) - 1],
         p95: sorted[Math.ceil(ms.length * 0.95) - 1], stalls: ms.filter(v => v > 50).length };
       console.log(row);
       report.results.push({ ...row, ms });

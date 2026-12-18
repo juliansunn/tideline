@@ -52,3 +52,8 @@ area, so this measures regression against that archive only.
 
 The replay passed. The live run returned `NOAA elevation unavailable`
 after 160 s across both layers. Live shoreline alignment remains unverified.
+
+A separate production browser replay using `MODE=stream SITE=SantaCruz
+NOAA=fixture NO_IMAGE=1` showed the preview at 0.59 s, all nine base
+tiles at 6.11 s and the local survey applied by 9.27 s under load.
+The source list included both AWS Terrain Tiles and NOAA CUDEM.

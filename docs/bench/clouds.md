@@ -271,3 +271,47 @@ data. A second pass writes 60 frames with two tree shapes. Nearby trees
 now pick up lighting as the crown grows. Previously the full-size crown
 still looked flat halfway through its one-second fade. Check a streamed
 flight separately for geometry, photo replacement and tree placement.
+
+## Production recheck
+
+On 2026-12-18 Chrome 159 used the Apple M5 Metal renderer. The runs
+used the forecast, cameras and 120 intervals per cell described above.
+The desktop and CPU proxy ran separately against a production build.
+Both used the laptop GPU. Each cell gives achieved fps / p95 interval
+in ms. FPS uses elapsed time across all sampled frames.
+
+| Scene | Desktop layer | Desktop volume | CPU proxy layer | CPU proxy volume |
+|---|---:|---:|---:|---:|
+| clear | 28.5 / 66.6 | 28.8 / 66.6 | 31.9 / 83.2 | 44.2 / 33.4 |
+| storm | 30.4 / 66.6 | 26.8 / 66.7 | 35.3 / 50.1 | 31.4 / 50.1 |
+| flight | 29.4 / 50 | 26.8 / 50.1 | 43.1 / 49.9 | 39.3 / 50 |
+| reflection | 27.4 / 66.7 | 26.2 / 66.7 | 30.4 / 66.7 | 27.2 / 66.6 |
+
+Both runs used `b21a32a`. The desktop missed 60 fps. The CPU proxy
+showed its first town tile at 5.98 s. After 34.72 s, 11 initial full
+tiles had appeared and 14 were missing, with zero builds pending and
+zero failed builds. Neither run reached full detail within the observation
+window. The proxy uses a different drawing buffer and cannot establish
+the physical phone result.
+
+A separate desktop run with mapped traffic enabled (`7b97a9e`) showed its first
+town tile at 4.73 s. At 33.84 s all 21 requested full tiles had appeared.
+All 28 missing tiles had at least one unavailable ground probe. There were
+no pending builds or failures. The streamed terrain sampler reports
+only surfaces drawn in the current frame, whereas the detail block
+extends behind the camera. This can prevent the full block from ever
+settling. A missing tile count alone cannot establish a visible gap.
+Frame rates ranged from 26.6 to 40.5 fps across the eight cases.
+Other desktop apps were active, so these runs do not establish an idle
+baseline.
+
+For a physical phone use the [Android connection steps](flight.md#physical-android).
+Run this command while USB forwarding is active, leaving Chrome in front.
+
+```sh
+CDP=http://127.0.0.1:9222 BASE=http://localhost:3000 node scripts/cloud-bench.mjs check-out/cloud-phone
+```
+
+The script records native viewport, pixel ratio, buffer, renderer, frame
+intervals, first town tile, pending work and missing ground. The desktop
+and proxy commands above still work. Keep GPU timing runs separate.

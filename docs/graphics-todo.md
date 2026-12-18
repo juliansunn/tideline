@@ -1,8 +1,7 @@
-# Tideline graphics handoff · 2026-12-17
+# Tideline graphics handoff · 2026-12-18
 
-Start from local `main` containing the cloud merge `1f16fe5`, the
-lake and street pass `303e954` and the Tahoe follow-up. The older `perf/audit-3` worktree
-may have independent flight work in progress.
+The latest desktop benchmarks use a production build based on `b21a32a`,
+which includes the flight changes and background coastal surveys.
 Check `git status -sb`, `git log -5 --oneline` and `git worktree list`
 before editing. The original `visual/atmosphere` worktree predates the surf
 optimization. Coordinate with Claude on antialiasing, streaming, shared shaders
@@ -76,26 +75,39 @@ targets and [benchmark notes](bench/README.md) for results.
   `rings`, `split` and `full` images for Tahoe and Monterey Bay. Land
   sharpness and nearshore detail should still change.
 
+## Production checks · 2026-12-18
+
+- [x] Repeated [Santa Cruz cloud cases](bench/clouds.md#production-recheck)
+  on desktop and a CPU-throttled proxy. Full detail missed the 5 s target.
+- [x] Checked [real tile swaps over forested cliffs](bench/flight.md).
+  The largest measured ground change was 21.7 cm. Desktop mirror depth
+  timings varied too much to support a change.
+- [x] Isolated [antialiasing at the surf camera](bench/surf.md). MSAA
+  cost 9.5–9.7 ms. Skipping the final depth resolve gave mixed results.
+  Synthetic depth, cut, origin shift and transparent motion tests passed.
+- [x] Compared [daylight sky and water through HDR](webgpu-renderer.md#daylight-sky-and-water-replay)
+  on desktop. WebGL2 and WebGPU matched within one channel step across
+  2.07 million pixels. Patched frame p95 was almost identical. Keep WebGL2.
+
 ## Next steps in priority order
 
-1. [ ] Repeat the matched cases on a physical phone and an idle desktop.
-   Targets remain 60 fps desktop, 30 fps phone and full detail within 5 s.
-2. [ ] Profile the mirror depth copy on mobile GPUs. Check real tile swaps
-   in a streamed flight over forested cliffs. Keep the current cloud sample caps for now.
-3. [ ] The [surf benchmark](bench/README.md) attributes 12–14 ms to
-   antialiasing at 2× High. Repeat the isolated GPU comparison at
-   the surf camera before changing `post.ts`. The temporal
-   prototype improved most synthetic edges but slightly worsened the
-   fastest upscaled pan. Test depth history, camera cuts, world shifts and
-   motion masks for water, rain and clouds before enabling it live.
-4. [ ] Extend [WebGPU parity testing](webgpu-renderer.md) to sky and water
-   feeding the HDR chain.
-   Compare frame time and upload stalls before deciding on migration.
+1. [ ] Run the [cloud cases](bench/clouds.md#production-recheck) and
+   [mirror depth test](bench/flight.md#physical-android) on physical phone
+   hardware. Repeat on an idle desktop to control for background load.
+   Keep cloud sample caps. Targets remain 60 fps on desktop, 30 fps
+   on phone and full detail within 5 s.
+2. [ ] Separate visible town coverage from the full tile block. In the desktop
+   run all 28 missing tiles were waiting for ground samples.
+3. [ ] Test live water, rain and cloud motion masks and history resets
+   before enabling temporal antialiasing. The fastest upscaled pan still
+   loses detail in the [offline test](bench/surf.md#temporal-history).
+4. [ ] Compare WebGPU upload stalls in the live streaming path and on
+   phone hardware before considering migration.
 
 ## Reproduce locally
 
 Run from the repository root with Node 24, Chrome and dependencies installed.
-The last six checks run independently of the Next development server.
+The last seven checks run independently of the Next development server.
 
 ```sh
 npm run typecheck
@@ -106,6 +118,7 @@ node scripts/material-check.mjs /tmp/buildings.png
 node scripts/cliff-check.mjs check-out/cliff
 node scripts/temporal-check.mjs
 node --experimental-transform-types scripts/webgpu-post.mjs
+node --experimental-transform-types scripts/webgpu-post.mjs --coast
 ```
 
 The interactive comparison is local only in
