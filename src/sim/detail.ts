@@ -288,15 +288,18 @@ void main() {
     vec2 f = fract(cell);
     vec2 pane = vec2(0.56, 0.55);
     float centre = 0.55;
+    bool opaqueDoor = false;
     if (kind == 0.0) {
       pane = vec2(0.32, 0.44);
       if (cell.y < 1.0 && floor(cell.x) == 1.0) {
+        opaqueDoor = true;
         pane = vec2(0.24, 0.68);
         centre = 0.34;
       }
     } else if (kind == 4.0) {
       // Loading bays at street level, narrow clerestories above.
       bool loading = cell.y < 1.0 && mod(floor(cell.x), 3.0) == 1.0;
+      opaqueDoor = loading;
       pane = loading ? vec2(0.62, 0.74) : vec2(0.68, 0.14);
       centre = loading ? 0.37 : 0.8;
     } else if (kind == 3.0 && cell.y < 1.0) {
@@ -315,6 +318,10 @@ void main() {
       albedo *= 1.0 - 0.28 * band * resolved.y;
     }
     float win = coverage.x * coverage.y;
+    if (opaqueDoor) {
+      albedo *= 1.0 - 0.52 * win * resolved.x;
+      win = 0.0;
+    }
     float aa = min(resolved.x, resolved.y);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
     if (day * aa * win > 0.0) {
