@@ -80,6 +80,7 @@ try {
         const values = {
           uEye: cam.position, uSun: s.key, uSunColor: s.keyColor, uSunDisc: s.sunDir,
           uAmbient: s.ambient, uGlow: s.glow, uFogColor: s.horizon, uFogNear: s.fogNear,
+          uHaze: [1, s.rayleigh, s.marine, s.mieGlow],
           uFogFar: s.fogFar, uCloud: cloud, uNight: s.night, uRain: s.rain, uLit: 0.56,
           uZenith: s.zenith, uHorizon: s.horizon, uMoonDir: s.moonDir, uDeckOn: 1,
           uInvViewProj: cam.matrixWorld.clone().multiply(cam.projectionMatrixInverse),
@@ -96,10 +97,27 @@ try {
       }
       const sums = [frame(0, 43, 200, 4, 0, 0.1), frame(1, 7, 205, 14, 0, 0.15),
         frame(2, 45, 180, 41, 6, 0.9), frame(3, -18, 115, 19, 0, 0.05)];
-      return { sums, error: gl.getError() };
+      // Re-render the identical view with all facades set to plain houses.
+      // Comparing the same pixels catches a missing attribute or ignored style.
+      const styles = [];
+      for (const mesh of scene.children) {
+        const attr = mesh.geometry.getAttribute('aStyle');
+        if (!attr) continue;
+        styles.push([attr, attr.array.slice()]);
+        for (let i = 0; i < attr.count; i++) attr.setXY(i, 0, 0);
+        attr.needsUpdate = true;
+      }
+      const plain = frame(0, 43, 200, 4, 0, 0.1);
+      for (const [attr, data] of styles) {
+        attr.array.set(data);
+        attr.needsUpdate = true;
+      }
+      frame(0, 43, 200, 4, 0, 0.1);
+      return { sums, plain, error: gl.getError() };
     });
     assert.deepEqual(errors, []);
     assert.equal(stats.error, 0);
+    assert.notEqual(stats.sums[0], stats.plain);
     assert.ok(stats.sums.every(v => v > 0) && stats.sums[0] > stats.sums[3]);
     console.log(stats);
     await page.screenshot({ path: process.argv[2] ?? '/tmp/town.png' });
