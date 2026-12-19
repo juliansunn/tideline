@@ -464,7 +464,10 @@ vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float
     float sp = broad;
     if (foot < 4.5) sp = mix(vnoise(r / 9.0 + drift), broad, smoothstep(1.5, 4.5, foot));
     if (foot > 8.0) sp = mix(broad, vnoise(q / 220.0 + drift * 0.06), smoothstep(8.0, 22.0, foot));
-    g *= 1.0 + (sp - 0.5) * 1.9 * smoothstep(0.3, 1.5, foot) * (1.0 - smoothstep(36.0, 110.0, foot));
+    // Coarser bands average more facets. Keep large cells from showing
+    // through as bright patches in the daytime reflection.
+    float contrast = mix(1.8, 0.55, smoothstep(4.0, 22.0, foot));
+    g *= 1.0 + (sp - 0.5) * contrast * smoothstep(0.3, 1.5, foot) * (1.0 - smoothstep(36.0, 110.0, foot));
   }
   if (isnan(g) || isinf(g)) g = 0.0;
   return col + uSunColor * g * uKeyGlint * (1.0 - 0.85 * uCloud);
@@ -483,6 +486,25 @@ vec2 rippleNormal(vec2 xz, float foot, vec2 wind, out float resolved) {
   if (a.x > 0.0) g += a.x * vnoiseSlope(xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3);
   if (a.y > 0.0) g += a.y * vnoiseSlope(xz * 0.11 - drift * uTime * 0.9);
   if (a.z > 0.0) g += a.z * vnoiseSlope(xz * 0.004 + uTime * vec2(0.01, 0.006));
+
+  // Two scrolling bands between chop and swell. Each gradient takes one
+  // uNoise fetch. Fade by the short axis before its cells span < 2 pixels.
+  vec2 detail = 1.0 - smoothstep(vec2(3.5, 11.0), vec2(11.0, 35.0), vec2(foot));
+  vec2 weights = vec2(0.14, 0.05);
+  resolved += dot(weights, detail * detail);
+  if (detail.y > 0.0) {
+    float speed = length(wind);
+    vec2 dir = speed > 0.001 ? wind / speed : vec2(1.0, 0.0);
+    mat2 basis = mat2(dir, vec2(-dir.y, dir.x));
+    vec2 p = (xz * basis) * vec2(0.5, 1.0);
+    vec2 scroll = vec2(uTime * (0.6 + 0.12 * speed), 0.0);
+    vec2 amp = sqrt(weights) * detail;
+    vec2 d = amp.y * vnoiseSlope((p - 1.7 * scroll) / 72.0 + 31.7);
+    if (detail.x > 0.0) d += amp.x * vnoiseSlope((p - scroll) / 23.0);
+    // Transform the gradient back to world space. Compensate for the
+    // stretch so the two squared axis gains still sum to two.
+    g += basis * (d * vec2(0.5, 1.0) * inversesqrt(0.625));
+  }
   return g * UNIT_SLOPE;
 }
 // xz = pos.xz + uOceanOffset (m), foot = footAt(pos), wind = uWind (m/s).
