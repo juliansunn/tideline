@@ -1231,6 +1231,22 @@ uniform float uHasLand;
 uniform float uChop;
 out highp vec4 fragColor;
 
+// Mean square slope of the chop's normal tilt (vnoiseSlope * CHOP), per unit
+// amplitude: E|vnoiseSlope|^2 ~ 0.30 for uniform lattice values, times CHOP^2.
+const float CHOP_S2 = 0.114;
+// Roughness for the mesh's shading: the slopes its normals no longer carry
+// (chop faded past a pixel, chopS2) on top of the far sea's, handing over to
+// exactly the far sea's by the time the mesh's own normals are flattened
+// (foot 6-40 m below), so where aerialOcean takes over (the window edge, or
+// high up) the two agree.
+// TODO(#50): farSlope2 is aerialOcean's roughness for now (waterSlope2); swap
+// in the shared far-water function from #50 when it lands.
+float farSlope2(float foot) { return waterSlope2(foot); }
+float meshSlope2(float foot, float chopS2) {
+  float far = farSlope2(foot);
+  return max(far, mix(0.001 + chopS2, far, smoothstep(8.0, 40.0, foot)));
+}
+
 void main() {
   if (any(lessThan(vUV, vec2(0.0))) || any(greaterThan(vUV, vec2(1.0)))) discard;
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
@@ -1288,15 +1304,32 @@ void main() {
   // footprint is long in the view direction; noise finer than that aliases
   // into streaks pointing at the eye.
   float foot = dist * uPixelAngle / max(abs(V.y), 0.04);
+  // Raindrop rings (below) still go with the finest chop.
   float detailFade = 1.0 - smoothstep(0.6, 2.5, foot);
-  if (detailFade > 0.0) {
+  // Each octave of chop fades by its own wavelength (~9 m and ~3.4 m) against
+  // the footprint, rather than both at once: with one shared fade the ripples
+  // all ended a few hundred metres out, along a line (#49). What they stop
+  // drawing moves into the roughness (chopS2), so the glitter and blur carry on.
+  float chop1 = 1.0 - smoothstep(1.4, 5.5, foot);
+  float chop2 = 1.0 - smoothstep(0.5, 2.1, foot);
+  // Offshore wind leaves the breaking faces glassy; onshore wind chops them up.
+  float chopAmp = (0.08 + uChop) * (1.0 - 0.75 * clamp(s.off, 0.0, 1.0) + 1.2 * clamp(-s.off, 0.0, 1.0));
+  if (chop1 > 0.0) {
     vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
-    vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
-    vec2 g1 = vnoiseSlope(p1) * CHOP, g2 = vnoiseSlope(p2) * CHOP;
-    // Offshore wind leaves the breaking faces glassy; onshore wind chops them up.
-    float faceChop = 1.0 - 0.75 * clamp(s.off, 0.0, 1.0) + 1.2 * clamp(-s.off, 0.0, 1.0);
-    n = normalize(n + vec3(g1.x + 0.5 * g2.x, 0.0, g1.y + 0.5 * g2.y) * (0.08 + uChop) * faceChop * detailFade);
+    vec2 g = vnoiseSlope(p1) * CHOP * chop1;
+    if (chop2 > 0.0) {
+      vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
+      g += 0.5 * vnoiseSlope(p2) * CHOP * chop2;
+    }
+    n = normalize(n + vec3(g.x, 0.0, g.y) * chopAmp);
   }
+  float chopS2 = CHOP_S2 * chopAmp * chopAmp * ((1.0 - chop1 * chop1) + 0.25 * (1.0 - chop2 * chop2));
+  // Seen at a slant, a rough patch shows mostly the facets that face the eye
+  // (the rest are hidden behind crests), so it mirrors higher, darker sky than
+  // a flat one. Keep that lean where the chop is too fine to draw, or the sea
+  // turns pale beyond it; gone by the hand-over to the far sea (as meshSlope2).
+  vec2 toEye = V.xz / max(length(V.xz), 1e-4);
+  n = normalize(n + vec3(toEye.x, 0.0, toEye.y) * sqrt(chopS2) * 0.5 * (1.0 - smoothstep(8.0, 40.0, foot)));
   // From far away a pixel averages many wave facets, which flattens the
   // mean normal; without this the exaggerated swell reflects too much sky
   // and the sea reads pale next to the horizon rings.
@@ -1325,7 +1358,7 @@ void main() {
   body += vec3(0.05, 0.45, 0.38) * (uSunColor + uAmbient * 0.5) * (pow(crest, 3.0) * (0.25 + 0.75 * through) * (0.3 + s.surf) + s.lip * 0.6);
 
   float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  vec3 col = waterShade(body, n, V, waterSlope2(foot), vPos, foot, uLevel);
+  vec3 col = waterShade(body, n, V, meshSlope2(foot, chopS2), vPos, foot, uLevel);
 
   // Skip procedural foam only when every source is zero. With no surf
   // the shoreline lace reaches 15 cm and whitecaps start at steepness 0.075.
