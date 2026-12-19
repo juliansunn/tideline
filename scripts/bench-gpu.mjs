@@ -55,6 +55,9 @@ try {
       if (off.has('noshadow')) s.shadowSize = 0;
       if (off.has('norefl')) s.reflScale = 0;
       if (off.has('dpr1')) s.renderer.setPixelRatio(1);
+      // nograd: the ground's normals from four height reads again (before the slope texture).
+      const gradOn = s.uniforms.uGradOn?.value;
+      if (off.has('nograd') && s.uniforms.uGradOn) s.uniforms.uGradOn.value = 0;
       // early: buildings and trees before the ground (as the branch may already do); late: after it.
       // Ground shader experiments (window LOD levels): t-flat, t-noshadow, t-noclose, t-norock, t-nofog.
       const patches = {
@@ -63,6 +66,9 @@ try {
         'tnoclose': ['closeUp(vPos.xz, texture(uImagery, vUV).rgb)', 'texture(uImagery, vUV).rgb'],
         'tnorock': ['albedo = rockFace(vPos, n, img, length(uEye - vPos));', 'albedo = img;'],
         'tnofog': ['fragColor = vec4(applyFog(col, vPos), 1.0);', 'fragColor = vec4(col, 1.0);'],
+        'tnoinland': ['* inlandAt(vUV);', '* 0.0;'],
+        'tnonormal': ['vec3 n = normalize(vec3(-dx, 1.0, -dz));', 'vec3 n = vec3(0.0, 1.0, 0.0);'],
+        'tnoimg': ['photo = closeUp(vPos.xz, texture(uImagery, vUV).rgb);', 'photo = vec3(0.4);'],
       };
       const vpatches = {
         'tvfog': [/void main\(\) \{/, 'out vec3 vFogA; out vec3 vFogT;\nvoid main() {', /(gl_Position = projectionMatrix \* modelViewMatrix \* vec4\(pos, 1\.0\);)/,
@@ -70,13 +76,13 @@ try {
       };
       patches.tvfog = [/void main\(\) \{/, 'in vec3 vFogA; in vec3 vFogT;\nvoid main() {', 'fragColor = vec4(applyFog(col, vPos), 1.0);', 'fragColor = vec4(col * vFogT + vFogA, 1.0);'];
       const saved = [];
-      for (const [k, p] of Object.entries(vpatches)) if (off.has(k)) for (const m of (s.clipMats ?? []).flatMap(m => [m.lake, m.dry])) {
+      for (const [k, p] of Object.entries(vpatches)) if (off.has(k) && !s.clipMats?.[0]?.dry.vertexShader.includes('vFogA')) for (const m of (s.clipMats ?? []).flatMap(m => [m.lake, m.dry])) {
         saved.push([m, m.fragmentShader, m.vertexShader]);
         let next = m.vertexShader;
         for (let i = 0; i < p.length; i += 2) next = next.replace(p[i], p[i + 1]);
         m.vertexShader = next;
       }
-      for (const [k, p] of Object.entries(patches)) if (off.has(k)) for (const m of (s.clipMats ?? []).flatMap(m => [m.lake, m.dry])) {
+      for (const [k, p] of Object.entries(patches)) if (off.has(k) && !(k === 'tvfog' && s.clipMats?.[0]?.dry.fragmentShader.includes('vFogA'))) for (const m of (s.clipMats ?? []).flatMap(m => [m.lake, m.dry])) {
         saved.push([m, m.fragmentShader, m.vertexShader]);
         let next = m.fragmentShader;
         for (let i = 0; i < p.length; i += 2) next = next.replace(p[i], p[i + 1]);
@@ -84,7 +90,13 @@ try {
         m.fragmentShader = next;
         m.needsUpdate = true;
       }
-      const hdr = s.post?.hdr, resolveDepth = hdr?.resolveDepthBuffer;
+      const hdr = s.post?.hdr, resolveDepth = hdr?.resolveDepthBuffer, postEnd = s.post && Object.hasOwn(s.post, 'end') ? null : s.post?.end;
+      // inv: drop the multisampled colour and depth once resolved (three only does so on Oculus).
+      if (off.has('inv') && s.post) s.post.end = function() {
+        const fb = renderer.properties.get(hdr).__webglMultisampledFramebuffer;
+        if (fb) { renderer.state.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.DEPTH_ATTACHMENT]); }
+        return postEnd.call(this);
+      };
       if (hdr && off.has('nodr')) hdr.resolveDepthBuffer = false;
       const reorder = off.has('early') ? -1 : off.has('late') ? 0 : null, orders = [];
       if (reorder !== null) s.scene.traverse(o => { const a = o.geometry?.attributes; if (a && (a.aAnchor || a.aRank)) { orders.push([o, o.renderOrder]); o.renderOrder = reorder; } });
@@ -182,6 +194,8 @@ try {
       for (const [m, fs, vs] of saved.reverse()) { m.fragmentShader = fs; m.vertexShader = vs; m.needsUpdate = true; }
       if (saved.length) await renderer.compileAsync(s.scene, s.viewCamera);
       if (hdr) hdr.resolveDepthBuffer = resolveDepth;
+      if (s.uniforms.uGradOn) s.uniforms.uGradOn.value = gradOn;
+      if (s.post && Object.hasOwn(s.post, 'end')) delete s.post.end;
       if (rung !== 'auto') e.applyQuality({ high: 0, medium: 3, low: 6 }[rung] ?? +rung);
       times.sort((a, b) => a - b);
       const per = {};

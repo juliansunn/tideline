@@ -960,6 +960,8 @@ uniform sampler2D uLand; // the water map's code per grid cell (flood.ts MAP_*):
 uniform float uHasLand;
 uniform float uWaterEdge;
 uniform float uSeaHide; // deeper than this (m) the bed can't be seen through the water mesh; 0: it can
+uniform sampler2D uElevGrad; // ELEV_GRAD_FS, when uGradOn
+uniform float uGradOn;
 out highp vec4 fragColor;
 const bool LAKES = true; // (TERRAIN_CLIP_DRY_FS leaves them out)
 
@@ -991,12 +993,12 @@ void main() {
   float e = shoreElev(elevSmooth(vUV), vUV, uLevel);
   vec2 cell = uExtent / vec2(uSize - 1);
   vec2 g = vUV * vec2(uSize - 1);
-  float ex1 = elevSmooth((g + vec2(1.0, 0.0)) / vec2(uSize - 1));
-  float ex0 = elevSmooth((g - vec2(1.0, 0.0)) / vec2(uSize - 1));
-  float ez1 = elevSmooth((g + vec2(0.0, 1.0)) / vec2(uSize - 1));
-  float ez0 = elevSmooth((g - vec2(0.0, 1.0)) / vec2(uSize - 1));
-  float dx = (ex1 - ex0) * uExag / (2.0 * cell.x);
-  float dz = (ez1 - ez0) * uExag / (2.0 * cell.y);
+  vec2 d;
+  if (uGradOn > 0.5) d = textureLod(uElevGrad, (clamp(g, vec2(0.0), vec2(uSize - 1)) + 0.5) / vec2(uSize), 0.0).rg;
+  else d = vec2(elevSmooth((g + vec2(1.0, 0.0)) / vec2(uSize - 1)) - elevSmooth((g - vec2(1.0, 0.0)) / vec2(uSize - 1)),
+                elevSmooth((g + vec2(0.0, 1.0)) / vec2(uSize - 1)) - elevSmooth((g - vec2(0.0, 1.0)) / vec2(uSize - 1)));
+  float dx = d.x * uExag / (2.0 * cell.x);
+  float dz = d.y * uExag / (2.0 * cell.y);
   vec3 n = normalize(vec3(-dx, 1.0, -dz));
   vec2 lt = texture(uLight, vUV).rg;
   float sunVis = lt.r * sunShadow(vPos, n);
@@ -1373,6 +1375,20 @@ export const SOFT_ELEV_VS = /* glsl */ `
 precision highp float;
 in vec3 position;
 void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+/** The elevation's central differences per texel (x, z), for the ground's
+ *  normals: bilinear samples of them equal the differences of bilinear height
+ *  samples one texel either side, in one texture read instead of four (#54). */
+export const ELEV_GRAD_FS = /* glsl */ `
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uElev;
+uniform ivec2 uSize;
+out highp vec4 fragColor;
+float h(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  fragColor = vec4(h(p + ivec2(1, 0)) - h(p - ivec2(1, 0)), h(p + ivec2(0, 1)) - h(p - ivec2(0, 1)), 0.0, 1.0);
+}`;
 export const SOFT_ELEV_FS = /* glsl */ `
 precision highp float;
 precision highp sampler2D;

@@ -4,7 +4,7 @@
 
 import * as THREE from 'three';
 import {
-  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, SOFT_ELEV_FS, SOFT_ELEV_VS, TERRAIN_CLIP_DRY_FS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
+  EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, ELEV_GRAD_FS, SOFT_ELEV_FS, SOFT_ELEV_VS, TERRAIN_CLIP_DRY_FS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
   TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
@@ -182,6 +182,7 @@ export class Scene {
   private elevTex: THREE.DataTexture;
   /** Elevation low-passed for the waves (SOFT_ELEV_FS); null where float targets don't render (waves use uElev). */
   private softDirty: Rect | null = null;
+  private grad: { rt: THREE.WebGLRenderTarget; scene: THREE.Scene; ver: number } | null = null;
   private soft: { clampLevel: THREE.IUniform<number>; rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
   private maskTex: THREE.DataTexture;
   private lightTex: THREE.DataTexture;
@@ -543,6 +544,8 @@ export class Scene {
       uFloatLinear: { value: linear },
       uElev: { value: this.elevTex },
       uElevSoft: { value: this.elevTex },
+      uElevGrad: { value: this.elevTex },
+      uGradOn: { value: 0 },
       uNoise: { value: noiseTex },
       uThinD: { value: 900 },
       uMask: { value: this.maskTex },
@@ -672,6 +675,20 @@ export class Scene {
       this.soft = { clampLevel, rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
       this.uniforms.uElevSoft.value = rt.texture;
       this.disposables.push(rt, quad.geometry, quad.material as THREE.Material);
+      if (linear) {
+        // The ground's slopes, redrawn when the heights change (updateElevGrad).
+        // Half floats: differences keep their relative precision, at half the memory.
+        const grad = new THREE.WebGLRenderTarget(width, height, {
+          type: THREE.HalfFloatType, format: THREE.RGFormat, depthBuffer: false,
+          minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
+        });
+        const gQuad = new THREE.Mesh(quad.geometry, mat(SOFT_ELEV_VS, ELEV_GRAD_FS, { depthTest: false, depthWrite: false }));
+        gQuad.frustumCulled = false;
+        const gScene = new THREE.Scene();
+        gScene.add(gQuad);
+        this.grad = { rt: grad, scene: gScene, ver: -1 };
+        this.disposables.push(grad, gQuad.material as THREE.Material);
+      }
     }
     // Screen-space quads: their triangles wind clockwise in NDC, so draw both sides.
     this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: true, side: THREE.DoubleSide });
@@ -999,6 +1016,19 @@ export class Scene {
         if (b.mesh.visible) b.mesh.material = this.lakes?.any(tx0, ty0, tx1, ty1) ? this.clipMats[l].lake : this.clipMats[l].dry;
       }
     });
+  }
+
+  /** Redraw the ground's slopes (ELEV_GRAD_FS) when the heights change. */
+  private updateElevGrad() {
+    const g = this.grad, s = this.soft;
+    if (!g || !s || g.ver === this.elevVer) return;
+    g.ver = this.elevVer;
+    const prev = this.renderer.getRenderTarget();
+    this.renderer.setRenderTarget(g.rt);
+    this.renderer.render(g.scene, s.cam);
+    this.renderer.setRenderTarget(prev);
+    this.uniforms.uElevGrad.value = g.rt.texture;
+    this.uniforms.uGradOn.value = 1;
   }
 
   /** Re-smooth the waves' seabed when the heights change, or the tide moves
@@ -1635,7 +1665,10 @@ export class Scene {
         this.groundMap.update(`${terrain}|${lodSig}`, [this.far.heightGroup, this.heightWindow], terrain);
       }
     }
-    if (this.nearOn) this.updateSoftElev();
+    if (this.nearOn) {
+      this.updateSoftElev();
+      this.updateElevGrad();
+    }
     this.camStill = this.lastView.equals(this.frustumM);
     this.lastView.copy(this.frustumM);
     this.renderShadows(eye);
