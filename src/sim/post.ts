@@ -94,6 +94,8 @@ export class Post {
   constructor(private r: THREE.WebGLRenderer, samples: number) {
     const opts = { type: THREE.HalfFloatType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false, depthBuffer: false };
     this.hdr = new THREE.WebGLRenderTarget(1, 1, { ...opts, depthBuffer: true, samples });
+    // Nothing reads the frame's depth after it is drawn: resolve only the colour (#54).
+    this.hdr.resolveDepthBuffer = false;
     for (let i = 0; i < LEVELS; i++) this.chain.push(new THREE.WebGLRenderTarget(1, 1, opts));
     const mat = (fs: string, extra: Partial<THREE.ShaderMaterialParameters> = {}) => new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: fs, depthTest: false, depthWrite: false, ...extra,
