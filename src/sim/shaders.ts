@@ -472,6 +472,11 @@ vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float
   if (isnan(g) || isinf(g)) g = 0.0;
   return col + uSunColor * g * uKeyGlint * (1.0 - 0.85 * uCloud);
 }
+// Columns along and across the wind. Calm water has no preferred heading.
+mat2 windBasis(vec2 wind, float speed) {
+  vec2 dir = speed > 0.001 ? wind / speed : vec2(1.0, 0.0);
+  return mat2(dir, vec2(-dir.y, dir.x));
+}
 // One independent band of slopes. vnoiseSlope has mean squared length
 // 2 axes * E[du^2] (6/5) * Var(c1-c0) (1/6) * E[u^2+(1-u)^2] (26/35).
 // Normalize it so the squared amplitude is the resolved variance share.
@@ -494,8 +499,7 @@ vec2 rippleNormal(vec2 xz, float foot, vec2 wind, out float resolved) {
   resolved += dot(weights, detail * detail);
   if (detail.y > 0.0) {
     float speed = length(wind);
-    vec2 dir = speed > 0.001 ? wind / speed : vec2(1.0, 0.0);
-    mat2 basis = mat2(dir, vec2(-dir.y, dir.x));
+    mat2 basis = windBasis(wind, speed);
     vec2 p = (xz * basis) * vec2(0.5, 1.0);
     vec2 scroll = vec2(uTime * (0.6 + 0.12 * speed), 0.0);
     vec2 amp = sqrt(weights) * detail;
@@ -533,29 +537,21 @@ vec3 inlandWater(vec3 pos, vec3 V, float h) {
   vec4 water = farWater(xz, foot, uWind);
   return waterShade(body, water.xyz, V, water.w, pos, foot, h);
 }
-// Same optical model on both sides of the detailed window. Water colour
-// varies over kilometres, while wind streaks affect smaller scales. These
-// are visual variations only, never inputs to the depth or flood grids.
+// Same deep water in the window and horizon rings. Only the window has
+// bathymetry, so its caller fades shallows to zero at the boundary.
 vec3 aerialOcean(vec3 pos, vec3 V, float h, float shallows) {
   float foot = footAt(pos);
   vec2 xz = pos.xz + uOceanOffset;
-  vec2 p = xz * 0.00013;
-  mat2 turn = mat2(0.8, 0.6, -0.6, 0.8);
-  vec2 warp = vec2(vnoise(p), vnoise(p + 14.7)) - 0.5;
-  float basin = vnoise(turn * p * 0.21 + warp * 0.35);
-  vec2 q = turn * p + warp * 1.35;
-  float tint = vnoise(q * vec2(1.6, 3.2));
-  float flow = 0.0;
-  if (foot < 380.0) {
-    float speed = length(uWind);
-    vec2 wind = speed < 0.01 ? vec2(1.0, 0.0) : uWind / speed;
-    vec2 along = mat2(wind.x, -wind.y, wind.y, wind.x) * (p + warp * 0.55);
-    flow = (vnoise(along * vec2(3.5, 15.0) - vec2(uTime * 0.003, 0.0)) - 0.5)
-      * smoothstep(0.0, 2.0, speed) * (1.0 - smoothstep(90.0, 380.0, foot));
+  vec3 body = mix(vec3(0.01, 0.075, 0.14), vec3(0.035, 0.31, 0.34), shallows);
+  // Faint streaks in a light breeze. Keep the slope budget independent
+  // of colour, and let the slicks disperse as wind picks up.
+  float speed = length(uWind);
+  float slick = smoothstep(0.0, 1.5, speed) * (1.0 - smoothstep(2.5, 5.0, speed))
+    * (1.0 - smoothstep(50.0, 150.0, foot));
+  if (slick > 0.0) {
+    vec2 p = xz * windBasis(uWind, speed) - vec2(speed * uTime, 0.0);
+    body *= 1.0 + 0.08 * slick * (vnoise(p / vec2(3600.0, 320.0)) - 0.5);
   }
-  float scatter = clamp(0.55 * basin + 0.45 * tint + 0.2 * flow, 0.0, 1.0);
-  vec3 body = mix(vec3(0.007, 0.047, 0.112), vec3(0.016, 0.145, 0.19), scatter);
-  body = mix(body, vec3(0.035, 0.31, 0.34), shallows * (0.65 + 0.35 * tint));
   body *= uAmbient * 1.1 + uSunColor * 0.48;
   vec4 water = farWater(xz, foot, uWind);
   return waterShade(body, water.xyz, V, water.w, pos, foot, h);
