@@ -33,6 +33,7 @@ import { clearAreaBuilds } from '@/lib/clearAreas';
 import { snap as snapGrid } from '@/data/geo';
 import { diag } from '@/lib/diagnostics';
 import PerfPanel from '@/components/PerfPanel';
+import { LoadProgress, TileBar } from '@/components/LoadProgress';
 import { EOX_ATTRIBUTION, inUsgsCoverage } from '@/data/imagery';
 
 /** Weather and swell over time (Open-Meteo), tide context: fetched by the
@@ -897,6 +898,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
               {loading && <span className="loading" title="Loading map detail">{tiles}</span>}
             </span>
           </div>
+          <TileBar text={tiles} />
         </div>
       )}
       {/* World settings stay reachable while flying (folded when you take off). */}
@@ -1151,7 +1153,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       )}
 
       <div className={`overlay${(stream || (s && viewReady)) && !error ? ' done' : ''}`}>
-        <p>{error ?? progress}</p>
+        <LoadProgress text={error ?? progress} done={!!(stream || (s && viewReady)) && !error} error={!!error} />
         {error && <a className="back" href={exploreHref(DEFAULT_SPOT.lat, DEFAULT_SPOT.lon, DEFAULT_SPOT.name)}>Go to {DEFAULT_SPOT.name} instead →</a>}
       </div>
     </>
