@@ -1226,6 +1226,15 @@ export class Scene {
   private renderShadows(eye: [number, number, number]) {
     const u = this.uniforms, sk = this.sky;
     u.uShadowOn.value = 0;
+    // The first governor downgrade keeps the full near map but drops
+    // the distant pass. Release it even when the sun has already set.
+    const distant = this.shadowSize >= 2048 && this.shadowEvery === 1;
+    if (!distant && this.farShadow) {
+      this.farShadow.dispose();
+      this.farShadow = null;
+      u.uShadowFar.value = null;
+      u.uShadowFarOff.value = 0;
+    }
     if (this.shadowSize <= 0 || !this.layers.children.length) return;
     const sunNow = u.uSun.value as THREE.Vector3;
     const below = this.groundAt(eye[0], eye[2]) ?? this.level;
@@ -1236,17 +1245,11 @@ export class Scene {
     if (!this.shadow) this.shadow = new SunShadow(this.shadowSize);
     const s = this.shadow;
     s.resize(this.shadowSize);
-    if (s.size < 2048 && this.farShadow) {
-      this.farShadow.dispose();
-      this.farShadow = null;
-      u.uShadowFar.value = null;
-      u.uShadowFarOff.value = 0;
-    }
-    // Normally redraw every moving frame for even pacing. Lowest (4/6)
-    // used to drop shadows altogether. Reuse its world-space map in motion
-    // too, except on a camera jump where it no longer covers the view.
+    // The first downgrade must not increase near redraws when dropping
+    // the far map. Keep the same movement threshold on that rung.
+    const high = s.size >= 2048;
     const reuse = this.camStill || (this.shadowEvery >= 4 && this.shadowEye.distanceToSquared(this.eyePos()) < (s.radius * 0.25) ** 2);
-    if (s.size < 2048 && !s.stale && reuse && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
+    if (!high && !s.stale && reuse && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
       u.uShadowOn.value = on;
       return;
     }
@@ -1268,15 +1271,17 @@ export class Scene {
     // What else the casters' shaders read: the eye (fade rings), the ground map, exaggeration.
     const extra = Math.round(eye[0] / 4) * 73856093 ^ Math.round(eye[1] / 4) * 19349663 ^ Math.round(eye[2] / 4) * 83492791
       ^ (this.groundMap?.version ?? 0) * 2654435761 ^ Math.round(this.exag * 100);
-    const far = s.size >= 2048 ? (this.farShadow ??= new FarShadow()) : null;
+    const far = distant ? (this.farShadow ??= new FarShadow()) : null;
     if (far) {
-      far.update(this.renderer, this.layers, extra, c, sun);
+      const terrain = (this.groundMap?.terrainVersion ?? 0) * 2654435761 ^ Math.round(this.exag * 100);
+      far.update(this.renderer, this.layers, terrain, c, sun, this.eyePos());
       u.uShadowFar.value = far.texture;
       (u.uShadowFarMat.value as THREE.Matrix4).copy(far.matrix);
       u.uShadowFarOff.value = far.texel;
     }
     u.uShadowOn.value = on;
-    if (far && !far.nearDue() && !s.stale && s.radius === R &&
+    const nearDue = !high || (far ? far.nearDue() : ++this.shadowFrame % 3 === 0);
+    if (!nearDue && !s.stale && s.radius === R &&
         this.shadowEye.distanceToSquared(this.eyePos()) < (R * 0.04) ** 2 &&
         this.shadowDir.dot(sun) > 0.99996 && this.shadowCentre.distanceToSquared(c) < (R * 0.04) ** 2) return;
     this.shadowEye.fromArray(eye);
@@ -1626,7 +1631,8 @@ export class Scene {
         // The LOD surface shifts a little as the eye moves: redraw in steps.
         const c = this.clip;
         const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
-        this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
+        const terrain = `${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}`;
+        this.groundMap.update(`${terrain}|${lodSig}`, [this.far.heightGroup, this.heightWindow], terrain);
       }
     }
     if (this.nearOn) this.updateSoftElev();

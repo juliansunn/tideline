@@ -80,9 +80,9 @@ float sunShadow(vec3 pos, vec3 n) {
   float v = edge > 0.0 ? nearVisibility(p, grazing) : 1.0;
   float outer = 1.0;
   if (edge < 1.0 && uShadowFarOff > 0.0) {
-    // Hardware PCF alone spans ~4 m here. Limit the normal offset to
+    // Far texels span ~8 m here. Limit the normal offset to
     // keep low buildings and trees attached to their shadows.
-    vec3 q = (uShadowFarMat * vec4(pos + bias * (0.5 * uShadowFarOff), 1.0)).xyz;
+    vec3 q = (uShadowFarMat * vec4(pos + bias * (0.25 * uShadowFarOff), 1.0)).xyz;
     float fade = shadowEdge(q);
     if (fade > 0.0) outer = mix(1.0, texture(uShadowFar, vec3(q.xy, q.z - 0.00004)), fade);
   }

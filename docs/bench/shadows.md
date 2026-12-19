@@ -1,71 +1,66 @@
 # Detail shadows at distance (#36)
 
-The two highest quality rungs add a second 2048² map with a fixed 4 km
-radius, centred on the near map at refresh time. This costs ~32 MiB
-for depth and colour attachments. The 1024² and 512² rungs keep one map.
-Both terrain paths receive the shadows, including the horizon rings.
+High (rung 0) adds a 1024² depth map on a 4 km radius around the near
+map's centre. The extra depth and colour attachments cost about 8 MiB,
+down from 32 MiB in the 2048² prototype. The first automatic quality
+downgrade releases this map while keeping the 2048² near map. The
+512² rungs still use hardware comparison alone. The window, horizon
+rings and quadtree terrain receive shadows.
 
-The outer map uses hardware comparison filtering (3.91 m per texel).
-The inner map blends into it across the outer 8% of its width on each
-side. The inner five-tap filter widens at grazing angles, except on
-512² maps where the hardware comparison alone is used.
+At 7.81 m per distant texel, hardware comparison provides soft edges.
+The near map blends into it across the outer 8% of its width on each
+side. The near five-tap filter widens at grazing angles. The range
+depends on loaded detail and light direction. Very clear weather can
+leave the haze line beyond the last available casters.
 
-## Repeatable checks
+Slow pans check the near map every third frame and the distant one
+every twelfth on separate frames. A 96 m shift in eye or centre,
+a 0.25° change in sun direction, changes to terrain or casters can
+refresh the distant map. Small changes to the clipmap around the eye
+alone do not. Large centre jumps or rapid sun movement bypass the delay.
 
-Run `npm test -- tests/shadows.test.ts` for projection, culling and
-refresh checks. A synthetic building 3 km from the centre misses the
-1.8 km near map and lands inside full-strength far coverage. Across
-60 small camera moves, the near map is scheduled 20 times and the far
-map 5 times on separate frames. Projections move by whole texels. A 1 km jump or a large change of
-sun direction forces an immediate update. An unchanged scene draws once
-in 13 updates. These checks use a stub renderer and measure no GPU time.
+## Reproduce
 
-For frame timing, use a settled daytime Santa Cruz town view at ~1 km
-AGL. Compare stationary and moving views on the same viewport and quality
-rung. Check `scene.shadowSize === 2048` throughout the run, since adaptive
-quality can disable the second map. Inspect distant streets for shimmer.
-The map covers a finite area and cannot cast beyond loaded detail or
-follow arbitrarily long clear-weather visibility.
+Run `npm test -- tests/shadows.test.ts` for coverage at 3 km, whole-texel
+projection snapping, cache invalidation and scheduling. The tests use a
+stub renderer. For actual frame times, build each checkout separately,
+start each with `npm start -- -p PORT`, then run the following from the
+checkout containing the benchmark.
 
-## Initial prototype, Santa Cruz, December 18, 2026
+```sh
+BASELINE=1 BASE=http://localhost:3160 node scripts/bench-shadows.mjs
+BASE=http://localhost:3161 node scripts/bench-shadows.mjs
+```
 
-Chrome 159 with Metal, local Next dev server, 1200 × 750 at DPR 1.
+The second run also checks that dropping to rungs 1 and 8 releases
+the far map and returning to 0 restores it. Set SHOT to a JPEG path
+to capture the initial view.
+
+## Santa Cruz, December 19, 2026
+
+Chrome 159 with Metal, local production builds, 1200 × 750 at DPR 1.
 Fixed rung 0, 36.974° N 122.026° W, 21:30 UTC, clear sky, 1× vertical
-scale, camera distance 1500 m and pitch 0.73 rad. After 25 seconds,
-alternate 5 seconds stationary with 5 seconds yawing from 0 to 0.2 rad,
-twice. Measure requestAnimationFrame intervals. The second hold retains
-the final pan angle. Main at 27c6516 and the combined coast/shadow build
-both drew 21 near caster meshes. The far map drew 21 and refreshed 20
-times in each pan.
+scale, camera distance 1500 m and pitch 0.73 rad (about 1 km high).
+After 25 seconds, alternate 5 seconds stationary with 5 seconds yawing
+from 0 to 0.2 rad, twice. Measure requestAnimationFrame intervals.
+The second hold retains the final pan angle.
 
-| Build | View | FPS, runs 1 / 2 | p95 ms | Max ms |
-| --- | --- | --- | --- | --- |
-| Main | Still | 27.0 / 28.5 | 50.1 / 50.0 | 183.3 / 50.1 |
-| Combined | Still | 26.5 / 27.4 | 50.1 / 50.0 | 116.7 / 150.0 |
-| Main | Pan | 24.1 / 26.2 | 50.1 / 50.0 | 116.7 / 66.7 |
-| Combined | Pan | 24.0 / 24.8 | 50.1 / 50.1 | 66.7 / 83.3 |
+| Build | View | FPS, runs 1 / 2 | p95 ms | Max ms | Near draws | Far draws |
+| --- | --- | --- | --- | --- | --- | --- |
+| Main 8b5feae | Still | 30.7 / 29.7 | 50 / 50 | 100 / 66.7 | 0 / 0 | 0 / 0 |
+| Main 8b5feae | Pan | 26.2 / 25.9 | 50 / 50.1 | 66.6 / 83.4 | 131 / 129 | 0 / 0 |
+| Cached | Still | 31.1 / 29.3 | 50 / 50.1 | 50.1 / 66.7 | 0 / 1 | 0 / 0 |
+| Cached | Pan | 26.8 / 28.7 | 50.1 / 50 | 133.3 / 66.7 | 45 / 48 | 2 / 2 |
+| Cached build, shadows off | Pan | 30.7 / 31.9 | 50.1 / 50 | 66.8 / 66.7 | 0 / 0 | 0 / 0 |
 
-Both builds missed the 50 ms ceiling. Host load was high and the test
-suite overlapped the early baseline run. These samples cannot isolate
-the cost of the extra pass. Recheck frame pacing and shimmer on idle
-hardware before rollout.
+Set `CONTROL=1` for the two additional pans with shadows disabled.
+The two maps never drew together in the timed samples. Ignoring small
+tree density changes until the eye moves 96 m reduced far redraws from
+12 to 2 in each pan. The quality transitions 0 → 1 → 8 → 0 passed.
 
-## Staggered updates, production build
-
-Run `BASE=http://localhost:3146 node scripts/bench-shadows.mjs` against
-`npm start -- -p 3146` after building. Use the same camera protocol above.
-The near pass reuses its world-space map for two frames during slow pans.
-The far pass checks for changes every 12 frames, one frame after a near
-refresh. Camera jumps, resizing and fast sun changes can force updates.
-The maximum scheduled passes over 60 steady moving frames fell from
-70 to 25. The renderer can skip unchanged passes.
-
-| Build | Pan FPS, runs 1 / 2 | p95 ms | Max ms | Far draws |
-| --- | --- | --- | --- | --- |
-| Prototype | 18.9 / 19.0 | 100 / 100 | 116.7 / 133.3 | 16 / 16 |
-| Staggered | 22.8 / 22.8 | 66.7 / 66.7 | 83.3 / 83.4 | 9 / 10 |
-
-The staggered runs drew 38 and 39 near passes. Draw counts are differences
-between screenshots. Host load varied considerably, so timings cannot
-establish an isolated speedup. The 50 ms target remains unverified on idle
-hardware. Check moving shadows for shimmer before shipping.
+The 60 FPS desktop and 50 ms maximum targets remain unmet, including
+with shadows disabled. The 133 ms outlier warrants investigation.
+Runs were sequential on a shared Mac with variable background load.
+The counts establish fewer shadow draws. More samples would be needed
+to attribute the timing differences. The visual check covered desktop
+screenshots. Motion shimmer and physical phone performance remain unverified.

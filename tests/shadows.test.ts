@@ -66,6 +66,42 @@ describe('far sun shadows', () => {
     far.dispose();
   });
 
+  test('small pans keep the far texture until terrain or eye coverage changes', () => {
+    const far = new FarShadow(), root = new THREE.Group(), centre = new THREE.Vector3();
+    const eye = new THREE.Vector3();
+    expect(far.size).toBe(1024);
+    for (let i = 0; i <= 60; i++) {
+      centre.x = eye.x = i;
+      far.update(renderer, root, 1, centre, sun, eye);
+    }
+    expect(far.draws).toBe(1);
+    for (let i = 0; i < 12; i++) far.update(renderer, root, 2, centre, sun, eye);
+    expect(far.draws).toBe(2);
+    eye.z += 100;
+    for (let i = 0; i < 12; i++) far.update(renderer, root, 2, centre, sun, eye);
+    expect(far.draws).toBe(3);
+    far.dispose();
+  });
+
+  test('distant trees track changes in coverage without redrawing for each thinned instance', () => {
+    const far = new FarShadow(), root = new THREE.Group(), centre = new THREE.Vector3();
+    const geometry = new THREE.InstancedBufferGeometry();
+    geometry.userData.full = 1000;
+    const trees = new THREE.Mesh(geometry, new THREE.RawShaderMaterial());
+    trees.userData.caster = 'tile';
+    root.add(trees);
+    for (let i = 0; i <= 24; i++) {
+      geometry.instanceCount = 1000 - i;
+      far.update(renderer, root, 0, centre, sun);
+    }
+    expect(far.draws).toBe(1);
+    root.remove(trees);
+    for (let i = 0; i < 12; i++) far.update(renderer, root, 0, centre, sun);
+    expect(far.draws).toBe(2);
+    expect(far.drawn).toBe(0);
+    far.dispose();
+  });
+
   test('jumps and fast sun movement bypass throttling, unchanged frames remain cached', () => {
     const far = new FarShadow(), root = new THREE.Group(), centre = new THREE.Vector3();
     for (let i = 0; i < 13; i++) far.update(renderer, root, 0, centre, sun);
