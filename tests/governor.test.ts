@@ -137,6 +137,25 @@ describe('Governor with frame costs (GPU timer)', () => {
     expect(Math.max(...seen)).toBeLessThanOrEqual(4);
   });
 
+  it("doesn't step down for frames lost elsewhere (other apps on the GPU)", () => {
+    // Drawing costs 8 ms, but frames come every 33 ms: a level down buys nothing.
+    const g = new Governor(10, 0), c = { t: 0 };
+    let end = c.t + 30000;
+    while (c.t < end) { c.t += 16.7; g.frame(16.7, c.t, true, 8); }
+    end = c.t + 30000;
+    while (c.t < end) { c.t += 33.4; g.frame(33.4, c.t, true, 8); }
+    expect(g.level).toBe(0);
+  });
+
+  it('climbs back quickly from a cautious start', () => {
+    const g = new Governor(10, 9), c = { t: 0 };
+    runCost(g, c, (l) => 6 / 0.88 ** (9 - l), 25000);
+    expect(g.level).toBeLessThanOrEqual(4);
+    // and settles where there's still room for the level above's cost
+    runCost(g, c, (l) => 6 / 0.88 ** (9 - l), 60000);
+    expect(g.level).toBe(3);
+  });
+
   it('stays at the best level when it has frame time to spare', () => {
     const g = new Governor(10, 0), c = { t: 0 };
     expect(runCost(g, c, () => 14.5, 30000)).toBe(0);
@@ -164,8 +183,8 @@ describe('Governor with frame costs (GPU timer)', () => {
   it('aims for 30 fps with a 33 ms floor (phones)', () => {
     const g = new Governor(10, 3, 1000 / 30), c = { t: 0 };
     runCost(g, c, () => 10, 1000);
-    // 25 ms frames at level 3 hold 30 fps: no reason to lose quality.
-    expect(runCost(g, c, () => 25, 20000)).toBe(3);
+    // 27 ms frames at level 3 hold 30 fps: no reason to lose quality (nor room for level 2).
+    expect(runCost(g, c, (l) => 27 * 0.88 ** (l - 3), 20000)).toBe(3);
     // 45 ms does not.
     expect(runCost(g, c, (l) => 45 * 0.88 ** (l - 3), 20000)).toBeGreaterThan(3);
   });

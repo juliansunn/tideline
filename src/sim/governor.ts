@@ -11,7 +11,8 @@
 //   alongside the 75th percentile, which catches part of that.
 // - Steps down as far as the slowness suggests (pixel cost ~ frame time),
 //   up one level at a time after a steady spell with headroom (with costs:
-//   room for the level above, not just frames that make it).
+//   room for the level above, not just frames that make it; sooner with a
+//   lot of room, as after a cautious start).
 // - Frames over 50 ms (a few steady ones in two seconds, in frames that are
 //   slow overall) step down at once, without waiting for the window.
 // - A level that was tried and soon dropped again is off limits for a
@@ -36,9 +37,10 @@ const EASY = 1.08;
 /** Costs: slow above this share of the target (vsync leaves no slack past it). */
 const COST_SLOW = 0.92;
 /** Costs: room for the level above (1 / STEP more) with a margin: 90th percentile within this share. */
-const COST_EASY = 0.72;
-/** Costs this far over the target count as slow even if the clock says otherwise. */
-const MISSING = 1.5;
+const COST_EASY = 0.78;
+/** Costs this far under the target: try the level above sooner (FAST_UP ms), climbing back from a cautious start. */
+const ROOMY = 0.6;
+const FAST_UP = 2000;
 /** ms of easy frames before trying a level up; ms after any change before another. */
 const UP_AFTER = 5000;
 const SETTLE = 1500;
@@ -63,7 +65,7 @@ const pct = (sorted: number[], p: number) => sorted[Math.min(sorted.length - 1, 
 const mean = (a: number[]) => a.reduce((s, v) => s + v, 0) / a.length;
 
 /** One window's verdict, and what a later one compares against to see whether a step paid. */
-type Judged = { slow: boolean; easy: boolean; p75: number; mean: number; cost: boolean };
+type Judged = { slow: boolean; easy: boolean; roomy?: boolean; p75: number; mean: number; cost: boolean };
 
 export class Governor {
   /** Display refresh period estimate (ms). */
@@ -175,7 +177,7 @@ export class Governor {
     if (j.easy && this.level > 0) {
       this.easySince ||= now;
       const up = this.level - 1;
-      if (now - this.easySince >= UP_AFTER && (this.blockedUntil.get(up) ?? 0) <= now) {
+      if (now - this.easySince >= (j.roomy ? FAST_UP : UP_AFTER) && (this.blockedUntil.get(up) ?? 0) <= now) {
         this.lastUp = now;
         return this.change(up, now);
       }
@@ -189,8 +191,11 @@ export class Governor {
     if (!costs) return { slow: p75 > t * SLOW, easy: pct(iv, 0.9) <= t * EASY, p75, mean: mean(iv), cost: false };
     const c75 = pct(costs, 0.75);
     return {
-      slow: c75 > t * COST_SLOW || (p75 > t * SLOW && c75 > t * COST_SLOW * 0.85) || p75 > t * SLOW * MISSING,
-      easy: pct(costs, 0.9) <= t * COST_EASY && pct(iv, 0.9) <= t * EASY,
+      // Frames late while drawing them costs little: the time goes elsewhere
+      // (other tabs, other apps on the GPU), and a level down wouldn't buy it.
+      slow: c75 > t * COST_SLOW || (p75 > t * SLOW && c75 > t * COST_SLOW * 0.85),
+      easy: pct(costs, 0.9) <= t * COST_EASY,
+      roomy: pct(costs, 0.9) <= t * ROOMY,
       p75: c75, mean: mean(costs), cost: true,
     };
   }
