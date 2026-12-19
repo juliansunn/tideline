@@ -80,6 +80,8 @@ const LADDER: Rung[] = [
   { px: 0.5, min: 0.75, waterGrid: 240, thinD: 600, sh: 512, shN: 4, rf: 0, rfN: 1, aa: 0, bloom: false },
   { px: 0.4, min: 0.6, waterGrid: 160, thinD: 500, sh: 512, shN: 6, rf: 0, rfN: 1, aa: 0, bloom: false },
 ];
+/** Loading counts as settled after this long at most (endless streaming), for stepping down. */
+const LOAD_CAP_MS = 45000;
 const levelName = (l: number) => (l <= 1 ? 'High' : l <= 4 ? 'Medium' : l <= 7 ? 'Low' : 'Lowest');
 const deviceDpr = () => Math.min(window.devicePixelRatio || 1, 2);
 const ladderQuality = (l: number, terrainStep: number): Quality => {
@@ -268,6 +270,9 @@ export class Engine {
   /** This device's entry for the rung it settles on (device.ts), and since when the level holds. */
   private device = '';
   private levelSince = 0;
+  /** When loading settled (0: not yet), and the latest it may take before the governor steps down anyway. */
+  private settledAt = 0;
+  private loadCap = 0;
   private savedLevel = -1;
   /** Volumetric clouds wanted (the top rung, in auto): the viewer applies it to the cloud deck. */
   volumetric = false;
@@ -1061,19 +1066,24 @@ export class Engine {
     if (this.governor.level !== this.qualityLevel) { this.governor.level = this.qualityLevel; this.governor.reset(nowMs); } // back from a fixed rung
     // What the last frame cost: its GPU time (a few frames late) or CPU time, whichever is more.
     const cost = this.gpuTimer && this.frames - this.gpuFrame < 10 && this.gpuFrame >= 0 ? Math.max(this.lastGpu, this.cpuMs) : undefined;
-    if (!this.governFrom) this.governFrom = nowMs + 12000;
+    if (!this.governFrom) { this.governFrom = nowMs + 12000; this.loadCap = nowMs + LOAD_CAP_MS; }
+    // Loaded: the first view is in and nothing is streaming (or the cap has passed).
+    const loaded = (this.scene.firstViewReady && stats.settled()) || nowMs > this.loadCap;
+    if (loaded && !this.settledAt) { this.settledAt = nowMs; this.governor.reset(nowMs); } // judge loaded frames only
     if (nowMs < this.governFrom) {
-      if (!stats.settled()) return;
+      if (!loaded) return;
       this.governFrom = nowMs;
       this.governor.reset(nowMs);
     }
+    // Until then it may step up, never down.
+    this.governor.holdDown = !loaded;
     const level = this.governor.frame(dt, nowMs, steady, cost);
     if (level !== null && level !== this.qualityLevel) {
       this.applyQuality(level);
       this.emit(true);
     }
-    // Held for a while: remember it for this device's next visit.
-    if (this.savedLevel !== this.qualityLevel && nowMs - Math.max(this.levelSince, this.governFrom) > 20000) {
+    // Held for a while after loading, on time (not a busy machine's level): remember it for this device's next visit.
+    if (this.settledAt && this.savedLevel !== this.qualityLevel && nowMs - Math.max(this.levelSince, this.settledAt) > 20000 && !this.governor.contended) {
       this.savedLevel = this.qualityLevel;
       rememberRung(this.device, this.qualityLevel);
     }

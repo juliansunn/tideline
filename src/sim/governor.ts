@@ -17,6 +17,8 @@
 //   slow overall) step down at once, without waiting for the window.
 // - A level that was tried and soon dropped again is off limits for a
 //   while, doubling each time: no pumping back and forth.
+// - While the world is still loading (holdDown, set by the caller) it never
+//   steps down: those frames are slow for reasons a level can't fix.
 // - Only steady frames count: a frame that follows an upload, a tile landing
 //   or a job (the caller says which) says nothing about what drawing costs.
 //   If nothing is steady for a long spell (endless streaming), every frame
@@ -60,6 +62,8 @@ const STARVED = 20000;
 const HITCH_MS = 50;
 const HITCHES = 3;
 const HITCH_SPAN = 2000;
+/** Recent windows kept for the contended test. */
+const LATE_WINDOWS = 10;
 
 const pct = (sorted: number[], p: number) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
 const mean = (a: number[]) => a.reduce((s, v) => s + v, 0) / a.length;
@@ -85,6 +89,11 @@ export class Governor {
   private down: { origin: number; at: Judged } | null = null;
   private last: Judged | null = null;
   private lastSteady = -Infinity;
+  /** Whether each recent window's frames came late (interval 75th percentile over the target). */
+  private late: boolean[] = [];
+  /** Set while the world is still loading: no steps down (frames are slow
+   *  for reasons a level can't fix: uploads, compiles, decoding). Up is fine. */
+  holdDown = false;
 
   /** minFrameMs: the frame time aimed for when that's longer than the
    *  display's (1000 / 30 holds 30 fps at the best level that can, not 60
@@ -103,6 +112,7 @@ export class Governor {
     this.hitches = [];
     this.down = null;
     this.last = null;
+    this.late = [];
     this.lastSteady = now;
     this.easySince = 0;
     this.lastChange = now;
@@ -123,7 +133,7 @@ export class Governor {
       // Too slow to wait for the window (and slow through and through, not
       // the odd stall): down one now. Whether it paid is judged against the
       // frames so far, as for any step.
-      const sofar = this.hitches.length >= HITCHES && this.iv.length >= 8 && now - this.lastChange >= SETTLE && this.canGoDown(now)
+      const sofar = !this.holdDown && this.hitches.length >= HITCHES && this.iv.length >= 8 && now - this.lastChange >= SETTLE && this.canGoDown(now)
         ? this.judge([...this.iv].sort((a, b) => a - b), this.costs.length >= this.iv.length * 0.8 ? [...this.costs].sort((a, b) => a - b) : null)
         : null;
       if (sofar?.slow) {
@@ -138,10 +148,17 @@ export class Governor {
     // The fastest frames tell the refresh rate; drift up slowly in case the display changed.
     this.period = Math.max(6.5, Math.min(this.period * 1.002, pct(s, 0.1)));
     const j = this.judge(s, this.costs.length >= WINDOW * 0.8 ? this.costs.sort((a, b) => a - b) : null);
+    this.late.push(pct(s, 0.75) > this.target * SLOW);
+    if (this.late.length > LATE_WINDOWS) this.late.shift();
     this.iv = [];
     this.costs = [];
     this.last = j;
     if (now - this.lastChange < SETTLE) return null;
+    if (this.holdDown) {
+      // Loading: no judging of descents either (they'd compare loading frames).
+      this.down = null;
+      return this.upward(j, now);
+    }
     // Going down: has it paid since the level it last did? Once UNPAID levels
     // haven't, go back there and leave the levels below alone for a while.
     const down = this.down;
@@ -174,6 +191,17 @@ export class Governor {
       this.down = since;
       return to;
     }
+    return this.upward(j, now);
+  }
+
+  /** Frames came late in more than a few recent windows (a busy machine, or a
+   *  level that doesn't hold): not a level to remember for next time. */
+  get contended() {
+    return this.late.length < 3 || this.late.filter(Boolean).length > this.late.length * 0.2;
+  }
+
+  /** Up one level after a steady spell with headroom. */
+  private upward(j: Judged, now: number) {
     if (j.easy && this.level > 0) {
       this.easySince ||= now;
       const up = this.level - 1;

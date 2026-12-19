@@ -156,6 +156,40 @@ describe('Governor with frame costs (GPU timer)', () => {
     expect(g.level).toBe(3);
   });
 
+  it('never steps down while loading, and judges afresh after', () => {
+    const g = new Governor(10, 0), c = { t: 0 };
+    g.holdDown = true;
+    // Loading: 40 ms frames, hitches and all.
+    runCost(g, c, () => 40, 20000);
+    const end = c.t + 3000;
+    while (c.t < end) { c.t += 70; g.frame(70, c.t, true, 70); }
+    expect(g.level).toBe(0);
+    // Loaded (the engine restarts judging then), and it holds: stays.
+    g.holdDown = false;
+    g.reset(c.t);
+    expect(runCost(g, c, () => 14, 20000)).toBe(0);
+    // Loaded and really slow: down it goes.
+    expect(runCost(g, c, (l) => 22 * 0.88 ** l, 20000)).toBeGreaterThan(0);
+  });
+
+  it('may still step up while loading', () => {
+    const g = new Governor(10, 5), c = { t: 0 };
+    g.holdDown = true;
+    expect(runCost(g, c, () => 5, 20000)).toBeLessThan(5);
+  });
+
+  it('calls frames that keep coming late contended (not a level to remember)', () => {
+    const g = new Governor(10, 0), c = { t: 0 };
+    expect(g.contended).toBe(true); // too soon to say
+    runCost(g, c, () => 12, 15000);
+    expect(g.contended).toBe(false);
+    // Another app on the GPU: frames late, drawing cheap.
+    const end = c.t + 15000;
+    while (c.t < end) { c.t += 33.4; g.frame(33.4, c.t, true, 8); }
+    expect(g.level).toBe(0);
+    expect(g.contended).toBe(true);
+  });
+
   it('stays at the best level when it has frame time to spare', () => {
     const g = new Governor(10, 0), c = { t: 0 };
     expect(runCost(g, c, () => 14.5, 30000)).toBe(0);
