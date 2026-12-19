@@ -5,7 +5,6 @@
 
 import { DiagStore, type ProviderSummary, type Stat, type TapEvent } from './store';
 import { tapFetch } from './tap';
-import { GpuTimer } from './gpuTimer';
 import type { Provider } from './providers';
 
 export type RenderInfo = { api: string; gpu: string; width: number; height: number; dpr: number; quality: string; webgpu: boolean | null };
@@ -35,11 +34,12 @@ const epoch = () => performance.timeOrigin + performance.now();
 
 class Diagnostics {
   readonly store = new DiagStore();
-  /** Set by the panel while it is open: GPU timer queries run only then. */
-  gpuWanted = false;
-  private timer: GpuTimer | null = null;
-  private timerGl: WebGL2RenderingContext | null = null;
-  private gpuMissing = false;
+  /** Set by the panel while it is open (GPU times are kept only then). */
+  get gpuWanted() { return this.gpuOn; }
+  set gpuWanted(on: boolean) { if (on !== this.gpuOn) this.store.clearGpu(); this.gpuOn = on; }
+  private gpuOn = false;
+  /** The engine found no timer queries (this browser or GPU hides them). */
+  gpuMissing = false;
   /** Probes the viewer registers; read only when a summary is asked for. */
   render: (() => RenderInfo) | null = null;
   work: (() => Record<string, number>) | null = null;
@@ -74,22 +74,9 @@ class Diagnostics {
   fallback(from: Provider) { this.store.fallback(from); }
   frame(dtMs: number, cpuMs: number) { this.store.frame(dtMs, cpuMs, performance.now()); }
 
-  /** Around the frame's draw calls. Costs nothing unless the panel is open. */
-  gpuBegin(gl: WebGL2RenderingContext) {
-    if (!this.gpuWanted) { if (this.timer) this.gpuStop(); return; }
-    if (this.timerGl !== gl) { this.gpuStop(); this.timerGl = gl; this.timer = GpuTimer.create(gl); this.gpuMissing = !this.timer; }
-    const t = this.timer;
-    if (!t) return;
-    for (const ms of t.poll()) this.store.gpu(ms);
-    t.begin();
-  }
-  gpuEnd() { this.timer?.end(); }
-  private gpuStop() {
-    this.timer?.dispose();
-    this.timer = null;
-    this.timerGl = null;
-    this.store.clearGpu();
-  }
+  /** A frame's GPU time (ms) from the engine's timer queries (which the
+   *  quality governor reads too); kept only while the panel is open. */
+  gpuSample(ms: number) { if (this.gpuWanted) this.store.gpu(ms); }
 
   summary(): Summary {
     const nowE = epoch(), now = performance.now(), s = this.store;

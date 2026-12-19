@@ -17,6 +17,8 @@ import { moonPhase } from './astro';
 import { CLEAR, blendWind, litShare, moonPhaseName, moonPosition, nextSunEvent, skyState, sunPosition, toWorld, weatherAt, type Weather } from './sky';
 import type { RegionInfo, TideWindow, WavesPayload } from './types';
 import { Governor } from './governor';
+import { deviceKey, forgetRemovedSettings, guessRung, readSignals, rememberedRung, rememberRung } from './device';
+import { GpuTimer } from '../lib/diagnostics/gpuTimer';
 import { diag } from '../lib/diagnostics';
 import { Jobs } from './jobs';
 import { stats } from './stats';
@@ -43,42 +45,46 @@ export type Layers = { imagery: boolean; swash: boolean; focus: boolean };
 /** Sandbox overrides. null = use live data. */
 /** rise: sea level rise (m) on top of the tide (and surge), for what-ifs. */
 export type Sim = { tide: number | null; surge: number; rise: number; waves: Swell | null; weather: Partial<Weather> | null };
-export type QualityMode = 'auto' | 0 | 1 | 2;
+/** auto: the governor picks the rung; fixed: held where applyQuality put it (benches, ?debug&rung=N). */
+export type QualityMode = 'auto' | 'fixed';
 /** Quality levels, best first, each a little cheaper than the last (see
  *  governor.ts). What goes first is what costs most and shows least: how
- *  often the sun-shadow map and the water reflection are redrawn (every
- *  frame through every sixth frame on the lowest rungs), their
- *  sizes, then antialiasing and bloom, and the pixel ratio (a share of the
- *  device's, capped at 2) last, since soft pixels are what shows most.
- *  Also: water grid, distance trees start thinning at (m; kept high:
- *  thinned trees grow to keep the canopy's cover, so the look barely
- *  changes with frame rate; eased, see Scene.easeThin). Close-up imagery
- *  stays on at every level: it's where the sharp photo and painted roads
- *  come from, at two texture reads a pixel (dropping it at level 5 made the
- *  roads blur away mid-session).
+ *  often the sun-shadow map is redrawn, then pixels (MSAA where the device's
+ *  pixels are already fine, then the render scale between the device's
+ *  ratio and one CSS pixel), and only then what shows: shadow and reflection
+ *  sizes, the water grid, tree thinning, bloom; below one CSS pixel last of
+ *  all, since soft pixels are what shows most.
+ *  At DPR 2 MSAA costs ~2.4 ms a frame (docs/bench/renderer-54.md), so a
+ *  Retina laptop keeps it only with headroom (rungs 0-1).
+ *  Also: distance trees start thinning at (m; kept high: thinned trees grow
+ *  to keep the canopy's cover, so the look barely changes with frame rate;
+ *  eased, see Scene.easeThin). Close-up imagery stays on at every level:
+ *  it's where the sharp photo and painted roads come from (dropping it made
+ *  the roads blur away mid-session).
  *  Keep a 512px shadow map even at Lowest. Throttle depth passes instead.
+ *  px: share of the device's pixel ratio (capped at 2), not below min CSS px;
  *  sh/shN: shadow map size / refresh interval in frames; rf/rfN: reflection
- *  size (share of the drawing buffer, 0 off) / every rfN frames; aa: MSAA on. */
-type Rung = { dpr: number; waterGrid: number; thinD: number; sh: number; shN: number; rf: number; rfN: number; aa: boolean; bloom: boolean };
+ *  size (share of the drawing buffer, 0 off) / every rfN frames; aa: MSAA
+ *  (2 on, 1 only where the device ratio is under 1.75, 0 off); vol: volumetric
+ *  clouds (the top rung only: they're the first thing to go). */
+type Rung = { px: number; min: number; waterGrid: number; thinD: number; sh: number; shN: number; rf: number; rfN: number; aa: 0 | 1 | 2; bloom: boolean; vol?: boolean };
 const LADDER: Rung[] = [
-  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 1, rf: 0.75, rfN: 2, aa: true, bloom: true },
-  { dpr: 1.0, waterGrid: 420, thinD: 900, sh: 2048, shN: 2, rf: 0.75, rfN: 2, aa: true, bloom: true },
-  { dpr: 1.0, waterGrid: 400, thinD: 850, sh: 1024, shN: 2, rf: 0.5, rfN: 2, aa: true, bloom: true },
-  { dpr: 1.0, waterGrid: 380, thinD: 800, sh: 1024, shN: 3, rf: 0.5, rfN: 2, aa: true, bloom: true },
-  { dpr: 0.88, waterGrid: 340, thinD: 750, sh: 1024, shN: 3, rf: 0.4, rfN: 2, aa: true, bloom: true },
-  { dpr: 0.88, waterGrid: 300, thinD: 700, sh: 1024, shN: 3, rf: 0.35, rfN: 3, aa: false, bloom: false },
-  { dpr: 0.77, waterGrid: 260, thinD: 650, sh: 512, shN: 3, rf: 0.35, rfN: 3, aa: false, bloom: false },
-  { dpr: 0.68, waterGrid: 220, thinD: 600, sh: 512, shN: 3, rf: 0, rfN: 1, aa: false, bloom: false },
-  { dpr: 0.6, waterGrid: 200, thinD: 550, sh: 512, shN: 4, rf: 0, rfN: 1, aa: false, bloom: false },
-  { dpr: 0.5, waterGrid: 160, thinD: 500, sh: 512, shN: 6, rf: 0, rfN: 1, aa: false, bloom: false },
+  { px: 1.0, min: 1, waterGrid: 420, thinD: 900, sh: 2048, shN: 1, rf: 0.75, rfN: 2, aa: 2, bloom: true, vol: true },
+  { px: 1.0, min: 1, waterGrid: 420, thinD: 900, sh: 2048, shN: 2, rf: 0.75, rfN: 2, aa: 2, bloom: true },
+  { px: 1.0, min: 1, waterGrid: 420, thinD: 900, sh: 2048, shN: 2, rf: 0.6, rfN: 2, aa: 1, bloom: true },
+  { px: 0.85, min: 1, waterGrid: 420, thinD: 900, sh: 1024, shN: 2, rf: 0.5, rfN: 2, aa: 1, bloom: true },
+  { px: 0.75, min: 1, waterGrid: 400, thinD: 850, sh: 1024, shN: 3, rf: 0.5, rfN: 2, aa: 1, bloom: true },
+  { px: 0.7, min: 1, waterGrid: 380, thinD: 800, sh: 1024, shN: 3, rf: 0.4, rfN: 3, aa: 0, bloom: false },
+  { px: 0.62, min: 1, waterGrid: 340, thinD: 750, sh: 1024, shN: 3, rf: 0.35, rfN: 3, aa: 0, bloom: false },
+  { px: 0.55, min: 0.88, waterGrid: 300, thinD: 700, sh: 512, shN: 3, rf: 0.35, rfN: 3, aa: 0, bloom: false },
+  { px: 0.5, min: 0.75, waterGrid: 240, thinD: 600, sh: 512, shN: 4, rf: 0, rfN: 1, aa: 0, bloom: false },
+  { px: 0.4, min: 0.6, waterGrid: 160, thinD: 500, sh: 512, shN: 6, rf: 0, rfN: 1, aa: 0, bloom: false },
 ];
-/** The panel's fixed choices (High, Medium, Low) as ladder levels. */
-const MODE_LEVEL = [0, 3, 6];
 const levelName = (l: number) => (l <= 1 ? 'High' : l <= 4 ? 'Medium' : l <= 7 ? 'Low' : 'Lowest');
+const deviceDpr = () => Math.min(window.devicePixelRatio || 1, 2);
 const ladderQuality = (l: number, terrainStep: number): Quality => {
-  const q = LADDER[l];
-  const device = Math.min(window.devicePixelRatio || 1, 2);
-  return { dpr: Math.max(0.6, device * q.dpr), waterGrid: q.waterGrid, terrainStep: l >= 6 ? 2 : terrainStep };
+  const q = LADDER[l], device = deviceDpr();
+  return { dpr: Math.max(Math.min(device, q.min), device * q.px), waterGrid: q.waterGrid, terrainStep: l >= 7 ? 2 : terrainStep };
 };
 type WeatherRow = { t: number; humidityPct?: number | null; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null; airC?: number | null; code?: number | null };
 
@@ -114,7 +120,6 @@ export type Snapshot = {
   /** exaggeration set from the land (true) or by hand */
   exagAuto: boolean;
   waveExag: number;
-  hazeStrength: number;
   waveSpeed: number;
   layers: Layers;
   hasImagery: boolean;
@@ -252,6 +257,21 @@ export class Engine {
    *  are slow then for reasons quality can't fix), or after 12 s at most. */
   private governFrom = 0;
   private governor!: Governor;
+  /** Per-frame GPU time (timer queries) for the governor and the Performance panel. */
+  private gpuTimer: GpuTimer | null = null;
+  private gpuChecked = false;
+  private lastGpu = 0;
+  private gpuFrame = -1;
+  private cpuMs = 0;
+  /** Off: no timer queries of the engine's own (a bench timing passes with its own queries). */
+  gpuTimed = true;
+  /** This device's entry for the rung it settles on (device.ts), and since when the level holds. */
+  private device = '';
+  private levelSince = 0;
+  private savedLevel = -1;
+  /** Volumetric clouds wanted (the top rung, in auto): the viewer applies it to the cloud deck. */
+  volumetric = false;
+  onVolumetric: ((on: boolean) => void) | null = null;
   private fmt: ReturnType<typeof formats>;
 
   t = Date.now() / 1000;
@@ -292,7 +312,6 @@ export class Engine {
     this.lat = (region.bbox[1] + region.bbox[3]) / 2;
     this.lon = (region.bbox[0] + region.bbox[2]) / 2;
     this.qualityLevel = tier === 'high' ? 0 : 2;
-    this.governor = new Governor(LADDER.length, this.qualityLevel);
     this.waveFactor = data.explore?.waveFactor ?? (tier === 'high' ? (data.fineWaves ? 1 : 2) : data.fineWaves ? 2 : 3);
     this.waveGrid = downsample(elev, width, height, terrain.cell_m, this.waveFactor);
     const scene = new Scene(canvas, {
@@ -304,6 +323,19 @@ export class Engine {
     this.baseTerrainStep = scene.quality.terrainStep;
     this.scene = scene;
     scene.setLand(this.land);
+    // The first rung: what this device settled on last time, else a guess
+    // from its GPU, screen and memory (no visible step down after first view).
+    forgetRemovedSettings();
+    const signals = readSignals(scene.renderer.getContext() as WebGL2RenderingContext, canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight);
+    this.device = deviceKey(signals);
+    this.qualityLevel = rememberedRung(this.device) ?? guessRung(signals, LADDER.length);
+    // Phones aim for a steady 30 fps at the best rung that holds it, not 60 at a worse one.
+    this.governor = new Governor(LADDER.length, this.qualityLevel, signals.mobile ? 1000 / 30 : 0);
+    const q = new URLSearchParams(location.search), forced = q.has('debug') ? q.get('rung') : null;
+    if (forced !== null && Number.isInteger(+forced) && +forced >= 0 && +forced < LADDER.length) {
+      this.qualityMode = 'fixed'; // ?debug&rung=N: hold rung N (benches, comparisons)
+      this.qualityLevel = +forced;
+    }
     this.applyQuality(this.qualityLevel);
     scene.mhhw = region.datums.mhhw;
     const [tx, tz_] = Scene.lonLatToWorld(region.bbox, extent, ...region.camera.target);
@@ -562,10 +594,6 @@ export class Engine {
     this.requestLight();
     this.emit(true);
   }
-  setHazeStrength(x: number) {
-    this.scene.hazeStrength = Math.max(0, Math.min(2, x));
-    this.emit(true);
-  }
   setWaveExag(x: number) {
     this.scene.waveExag = x;
     this.emit(true);
@@ -628,13 +656,6 @@ export class Engine {
     this.chart.setSky(rows);
     this.emit(true);
   }
-  setQualityMode(mode: QualityMode) {
-    this.qualityMode = mode;
-    if (mode !== 'auto') this.applyQuality(MODE_LEVEL[mode]);
-    this.governor.level = this.qualityLevel;
-    this.governor.reset(performance.now());
-    this.emit(true);
-  }
   resetSim() {
     this.sim = { tide: null, surge: 0, rise: 0, waves: null, weather: null };
     this.setSim({});
@@ -662,6 +683,7 @@ export class Engine {
     cancelAnimationFrame(this.raf);
     clearTimeout(this.lightTimer);
     this.worker?.terminate();
+    this.gpuTimer?.dispose();
     for (const c of this.cleanups) c();
     this.chart.dispose();
     this.tideChart?.dispose();
@@ -1001,7 +1023,9 @@ export class Engine {
     this.scene.chop = Math.min(0.45, Math.max(sea ? sea.h * 0.25 : 0.05, wind / 30));
   }
 
+  /** Put the scene at a ladder rung. Benches hold one with qualityMode = 'fixed' first. */
   private applyQuality(level: number) {
+    if (level !== this.qualityLevel) this.levelSince = performance.now();
     this.qualityLevel = level;
     this.scene.setQuality(ladderQuality(level, this.baseTerrainStep));
     const q = LADDER[level];
@@ -1010,7 +1034,10 @@ export class Engine {
     this.scene.reflEvery = q.rfN;
     this.scene.shadowSize = q.sh; // sun shadows from buildings, bridges, trees: a depth pass
     this.scene.shadowEvery = q.shN;
-    this.scene.setPost(q.aa, q.bloom);
+    this.scene.setPost(q.aa === 2 || (q.aa === 1 && deviceDpr() < 1.75), q.bloom);
+    // Fixed rungs (benches) leave volumetric clouds off: their cost follows the day's weather.
+    const vol = !!q.vol && this.qualityMode === 'auto';
+    if (vol !== this.volumetric) { this.volumetric = vol; this.onVolumetric?.(vol); }
   }
 
   /** Frame rate for the panel, and the quality governor (governor.ts). */
@@ -1031,17 +1058,42 @@ export class Engine {
     this.govSeq = stats.seq;
     this.govMem = memN;
     if (this.qualityMode !== 'auto' || document.hidden || !dt) return;
+    if (this.governor.level !== this.qualityLevel) { this.governor.level = this.qualityLevel; this.governor.reset(nowMs); } // back from a fixed rung
+    // What the last frame cost: its GPU time (a few frames late) or CPU time, whichever is more.
+    const cost = this.gpuTimer && this.frames - this.gpuFrame < 10 && this.gpuFrame >= 0 ? Math.max(this.lastGpu, this.cpuMs) : undefined;
     if (!this.governFrom) this.governFrom = nowMs + 12000;
     if (nowMs < this.governFrom) {
       if (!stats.settled()) return;
       this.governFrom = nowMs;
       this.governor.reset(nowMs);
     }
-    const level = this.governor.frame(dt, nowMs, steady);
+    const level = this.governor.frame(dt, nowMs, steady, cost);
     if (level !== null && level !== this.qualityLevel) {
       this.applyQuality(level);
       this.emit(true);
     }
+    // Held for a while: remember it for this device's next visit.
+    if (this.savedLevel !== this.qualityLevel && nowMs - Math.max(this.levelSince, this.governFrom) > 20000) {
+      this.savedLevel = this.qualityLevel;
+      rememberRung(this.device, this.qualityLevel);
+    }
+  }
+
+  /** The frame's GPU timer, while the governor or the Performance panel wants it (null: none). */
+  private timer(gl: WebGL2RenderingContext) {
+    const want = this.gpuTimed && (this.qualityMode === 'auto' || diag.gpuWanted);
+    if (!want) {
+      this.gpuTimer?.dispose();
+      this.gpuTimer = null;
+      this.gpuChecked = false;
+      return null;
+    }
+    if (!this.gpuChecked) {
+      this.gpuChecked = true;
+      this.gpuTimer = GpuTimer.create(gl);
+      diag.gpuMissing = !this.gpuTimer;
+    }
+    return this.gpuTimer;
   }
 
   private sunEvent: ReturnType<typeof nextSunEvent> | null = null;
@@ -1261,7 +1313,6 @@ export class Engine {
       exag: Math.round(this.scene.exag * 10) / 10,
       exagAuto: this.autoExag,
       waveExag: this.scene.waveExag,
-      hazeStrength: this.scene.hazeStrength,
       waveSpeed: this.waveSpeed,
       layers: { imagery: this.scene.useImagery, swash: this.scene.showSwash, focus: this.scene.showFocus },
       hasImagery: this.scene.hasImagery,
@@ -1331,10 +1382,13 @@ export class Engine {
 
     this.updateFlood();
     this.updateFocus(nowMs);
-    const gl = scene.renderer.getContext() as WebGL2RenderingContext;
-    diag.gpuBegin(gl);
+    const timer = this.timer(scene.renderer.getContext() as WebGL2RenderingContext);
+    if (timer) {
+      for (const ms of timer.poll()) { this.lastGpu = ms; this.gpuFrame = this.frames; diag.gpuSample(ms); }
+      timer.begin();
+    }
     scene.render(this.waveClock);
-    diag.gpuEnd();
+    timer?.end();
     this.chart.t = this.t;
     this.chart.now = Date.now() / 1000;
     this.chart.runup = scene.showSwash ? this.runup : 0;
@@ -1352,7 +1406,8 @@ export class Engine {
       this.renderProbe();
     }
     this.emit();
-    diag.frame(dtMs, performance.now() - work0);
+    this.cpuMs = performance.now() - work0;
+    diag.frame(dtMs, this.cpuMs);
     this.raf = requestAnimationFrame(this.frame);
   };
 }
