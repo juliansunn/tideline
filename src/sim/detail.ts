@@ -45,6 +45,10 @@ const FADE_S = 1.0;
 /** Shown below DETAIL_MAX camera distance (settling into the ground photo over the last DETAIL_FADE m). */
 export { DETAIL_MAX };
 const DETAIL_FADE = 2000;
+/** Buildings and trees draw before the ground (renderOrder 0), so the ground's
+ *  costly shader skips the pixels they cover (#54). three sorts opaque draws by
+ *  material id before depth, which put every ground level first. */
+const OCCLUDER_ORDER = -1;
 const D = Math.PI / 180;
 
 const tileX = (lon: number) => Math.floor(((lon + 180) / 360) * 2 ** Z);
@@ -1026,6 +1030,7 @@ export class Detail {
       mats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
+      mesh.renderOrder = OCCLUDER_ORDER;
       mesh.userData.caster = 'tile'; // sun shadows (shadows.ts); bounds about the ground
       group.add(mesh);
       tile.bldg = { mesh, shape: b.shape };
@@ -1093,6 +1098,7 @@ export class Detail {
       treeMats.push(m);
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
+      mesh.renderOrder = OCCLUDER_ORDER;
       // The mirror is downsampled and blurred by several mip levels.
       // Keep nearby silhouettes, restore the main range before any other pass.
       const full = g.userData.fullIndices;
