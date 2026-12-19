@@ -5,7 +5,7 @@
 // worker (detailWorker.ts); the ground comes in as a grid sampled on the
 // main thread, since the scene's height data lives there.
 
-import { buildingStyle, FootprintTags } from './buildingStyle';
+import { buildingStyle, FootprintTags, towerSlope } from './buildingStyle';
 import { buildingPalette } from './buildingPalette';
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
@@ -805,15 +805,46 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const ovBuildings = ov?.layers.building;
   const tagged = new FootprintTags();
   type Feature = ReturnType<NonNullable<typeof ovBuildings>['feature']>;
+  const downtownSF = Math.abs(lon0 + 122.40) < 0.035 && Math.abs(lat0 - 37.79) < 0.03;
+  const parents = new Map<unknown, Feature['properties']>();
+  const parts = new Map<number, FootprintTags>();
   const extras: Feature[] = [];
   if (ovBuildings) for (let i = 0; i < ovBuildings.length; i++) {
     const f = ovBuildings.feature(i), p = f.properties;
+    if (downtownSF) {
+      // Local visual defaults only where Overture lacks a facade material.
+      if (!p.facade_material && ['181 Fremont Tower', 'Park Tower at Transbay', '50 Fremont Center',
+        'One Front Street', 'One Sansome Street', '425 Market'].includes(String(p['@name']))) p.facade_material = 'glass';
+      if (p['@name'] === 'Transamerica Pyramid' && p.roof_shape === 'pyramidal' && p.height === p.roof_height && Number(p.height) > 0 &&
+          f.loadGeometry()[0]?.length === 5 && ov?.layers.building_part?.extent === vt?.layers.building?.extent) {
+        p.pyramid = true;
+        p.facade_color = '#eee9de';
+        extras[i] = f;
+      }
+    }
+    if (p.has_parts && p.id) parents.set(p.id, p);
     if (isExtraBuilding(p)) extras[i] = f;
     else if (p['@geometry_source'] === 'OpenStreetMap' && !p.is_underground && f.type === 3 &&
       ovBuildings.extent === vt?.layers.building?.extent &&
       (p.class || p.subtype || p.roof_shape || p.roof_material || p.facade_material || p.facade_color || p.roof_color || p.num_floors)) {
       tagged.add(f.bbox(), p);
     }
+  }
+  // OpenFreeMap already supplies part polygons, often merged by height.
+  // Match each separately so stacked sections retain their own materials.
+  const layer = ov?.layers.building_part;
+  if (layer && layer.extent === vt?.layers.building?.extent) for (let i = 0; i < layer.length; i++) {
+    const f = layer.feature(i), p = f.properties;
+    if (p.is_underground || f.type !== 3 || !(Number(p.height) > 0)) continue;
+    const h = Math.round(Number(p.height));
+    let index = parts.get(h);
+    if (!index) parts.set(h, index = new FootprintTags());
+    const parent = parents.get(p.building_id);
+    index.add(f.bbox(), {
+      pyramidPart: parent?.pyramid,
+      class: parent?.class, subtype: parent?.subtype,
+      facade_material: parent?.facade_material, facade_color: parent?.facade_color, ...p,
+    });
   }
   const addLayer = (bl: VectorTile['layers'][string] | undefined, pick: (p: Record<string, unknown>) => Pick | null) => {
     if (!bl) return;
@@ -860,7 +891,11 @@ export function buildTile(inp: BuildInput): BuildOutput {
         const M = ring.map((p) => ({ x: mx(p.x, ext), z: mz(p.y, ext) }));
         const area = Math.abs(ringArea(M.map((p) => ({ x: p.x, y: p.z }))));
         if (inp.lite && !(pk.known && top >= LITE_TALL) && area < LITE_AREA) continue; // would be a pixel or two out there
-        const tags = (bl !== ovBuildings && tagged.match(x0 * ext, y0b * ext, x1 * ext, y1b * ext)) || f.properties;
+        const match = (index?: FootprintTags) => index?.match(x0 * ext, y0b * ext, x1 * ext, y1b * ext);
+        const tags = bl === ovBuildings ? f.properties : match(parts.get(Math.round(top))) ?? match(tagged) ?? f.properties;
+        // Keep the gabled elevator wings, replacing the stepped core with its parent.
+        if (tags.pyramidPart && tags.roof_shape !== 'gabled') continue;
+        const slope = towerSlope(M, tags, minH, top);
         const use = zoneAt((x0+x1)/2, (y0b+y1b)/2);
         const w = bx1-bx0, d = bz1-bz0;
         const { type, material, floor } = buildingStyle(tags, use, area, top-minH, Math.max(w,d)/Math.max(1,Math.min(w,d)));
@@ -873,7 +908,15 @@ export function buildTile(inp: BuildInput): BuildOutput {
         styles.push(pos.length/3, type, material, floor, explicit ? 1 : 0);
         const shape = tags.roof_shape;
         let pitched: { roof: number[]; gable: number[] } | null = null, eave = 0;
-        if (!inp.lite && shape !== 'flat' && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= (shape ? 1500 : 600) && (shape || !pk.known || top <= 14)) {
+        const rise = Number(tags.roof_height);
+        if (shape === 'pyramidal' && rise >= 10 && rise < top - minH && !poly.holes.length && ring.length <= 60) {
+          const r = minRect(M);
+          eave = top - rise;
+          const cap: number[] = [];
+          for (let k = 1; k < M.length; k++)
+            cap.push(M[k-1].x, eave, M[k-1].z, M[k].x, eave, M[k].z, r.cx, top, r.cz);
+          pitched = { roof: cap, gable: [] };
+        } else if (!tags.pyramid && !slope && !inp.lite && shape !== 'flat' && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= (shape ? 1500 : 600) && (shape || !pk.known || top <= 14)) {
           const r = minRect(M);
           if (area / (4 * r.a * r.b) > 0.8 && r.b > 2) {
             const tan = Math.tan((20 + 14 * hash(seed * 3.3)) * D);
@@ -884,15 +927,32 @@ export function buildTile(inp: BuildInput): BuildOutput {
         const y0 = minH ? minH : onDeck ? (base === 0 ? -10 : -0.5) : -4, y1 = pitched ? eave : Math.max(top, minH + 2);
         // A pitched roof counts up to partway from the eaves to the ridge.
         const ridge = pitched ? pitched.roof.reduce((m, v, k) => (k % 3 === 1 ? Math.max(m, v) : m), y1) : y1;
-        solids.push({ ring: M, bottom: minH ? y0 : -50, top: y1 + (ridge - y1) * 0.6, ground: base, ax: ax0, az: az0, flags: (onDeck ? ABS : 0) | (pitched ? 0 : FLAT) });
+        solids.push({ ring: M, bottom: minH ? y0 : -50, top: y1 + (ridge - y1) * 0.6, ground: base, ax: ax0, az: az0, flags: (onDeck ? ABS : 0) | (pitched || slope || tags.pyramid ? 0 : FLAT) });
         const vStart = pos.length / 3;
+        if (tags.pyramid && M.length === 5) {
+          // Windowed taper below a solid pale spire. Project the bays in metres
+          // so their width stays constant as the floor plates shrink.
+          const { cx, cz } = minRect(M);
+          const shoulder = top * 0.78;
+          const inset = (p: typeof M[number]) => ({ x: cx + (p.x-cx)*0.22, z: cz + (p.z-cz)*0.22 });
+          for (let k = 1; k < M.length; k++) {
+            const a = M[k-1], b = M[k], c = inset(b), d = inset(a);
+            const len = Math.hypot(b.x-a.x, b.z-a.z);
+            quads.push(pos.length / 3);
+            push([a.x,y0,a.z, b.x,y0,b.z, c.x,shoulder,c.z, d.x,shoulder,d.z], wall, base, ax0, az0, size);
+            fac.splice(fac.length-8, 8, 0,y0, len,y0, len*0.61,shoulder, len*0.39,shoulder);
+            push([d.x,shoulder,d.z, c.x,shoulder,c.z, cx,top,cz], wall, base, ax0, az0, size);
+          }
+          continue;
+        }
         let along = 0;
         for (let k = 0; k < ring.length - 1; k++) {
           const ax = mx(ring[k].x, ext), az = mz(ring[k].y, ext), bx = mx(ring[k + 1].x, ext), bz = mz(ring[k + 1].y, ext);
           quads.push(pos.length / 3);
-          pos.push(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y1, az);
+          const ya = slope?.height(ax, az) ?? y1, yb = slope?.height(bx, bz) ?? y1;
+          pos.push(ax, y0, az, bx, y0, bz, bx, yb, bz, ax, ya, az);
           const len = Math.hypot(bx - ax, bz - az);
-          fac.push(along, y0, along + len, y0, along + len, y1, along, y1);
+          fac.push(along, y0, along + len, y0, along + len, yb, along, ya);
           along += len;
           const shade = 0.85 + 0.15 * hash(nb * 7 + k);
           for (let v = 0; v < 4; v++) { col.push(wall[0] * shade, wall[1] * shade, wall[2] * shade); gnd.push(base); anc.push(ax0, az0); siz.push(onDeck ? -size : size); }
@@ -906,17 +966,23 @@ export function buildTile(inp: BuildInput): BuildOutput {
         const contour = ring.map((p) => new Vector2(p.x, p.y));
         const holes = poly.holes.map((h) => h.map((p) => new Vector2(p.x, p.y)));
         const all = [...contour, ...holes.flat()];
+        const glazed = slope && (material === 3 || tags.roof_material === 'glass');
+        const offset = glazed ? Math.min(...M.map(p => slope.along(p.x, p.z))) : 0;
         for (const t of ShapeUtils.triangulateShape(contour, holes))
           for (const idx of t) {
-            pos.push(mx(all[idx].x, ext), y1, mz(all[idx].y, ext));
-            col.push(roof[0], roof[1], roof[2]);
-            fac.push(-1, -1);
+            const x = mx(all[idx].x, ext), z = mz(all[idx].y, ext);
+            const y = slope?.height(x, z) ?? y1;
+            pos.push(x, y, z);
+            const c = glazed ? wall : roof;
+            col.push(c[0], c[1], c[2]);
+            if (glazed) fac.push(slope.along(x, z) - offset, y);
+            else fac.push(-1, -1);
             gnd.push(base);
             anc.push(ax0, az0);
             siz.push(onDeck ? -size : size);
           }
         // Flat roofs of any size get a parapet; big ones the clutter real ones carry (air handlers, vents).
-        if (!inp.lite && inp.roofDetail !== false && area >= 80 && ring.length <= 200) {
+        if (!slope && !inp.lite && inp.roofDetail !== false && area >= 80 && ring.length <= 200) {
           const add = (vertices: number[], c: readonly number[]) => push(vertices, c, base, ax0, az0, size);
           flatRoofDetail(M, area, y1, wall, seed, add, (vertices, c) => {
             for (let i = 0; i < vertices.length; i += 12) quads.push((pos.length + i) / 3);
