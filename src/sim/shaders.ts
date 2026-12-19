@@ -390,23 +390,29 @@ vec3 aerialPerspective(vec3 col, vec3 pos, float edge) {
   return mix(col, scatter, max(vec3(edge), 0.9 * (1.0 - trans)));
 }
 // Mean square slope of wind-roughened water (Cox & Munk), wind in m/s.
-float windSlope2() { return 0.003 + 0.00512 * min(length(uWind), 15.0); }
-// The water's slope variance a pixel doesn't resolve: little up close (the
-// normals there carry the ripples), all of it once a pixel spans metres.
-// foot: the pixel's footprint on the water (m).
-float waterSlope2(float foot) { return mix(0.001, windSlope2(), smoothstep(0.3, 6.0, foot)); }
+float windSlope2(vec2 wind) { return 0.003 + 0.00512 * min(length(wind), 15.0); }
+// Near mesh only: its own wave and chop normals carry the resolved detail.
+float waterSlope2(float foot) { return mix(0.001, windSlope2(uWind), smoothstep(0.3, 6.0, foot)); }
 // The key light's glitter on water: a Beckmann lobe over the slopes s2 the
 // normal n doesn't carry, so the far sea shows a path of light toward the
 // sun that widens with the wind. Per unit key light, unclamped: the post pass
 // rolls the highlights off and blooms them.
 float glint(vec3 n, vec3 V, vec3 L, float s2) {
-  if (dot(n, L) <= 0.0) return 0.0;
+  float nl = dot(n, L);
+  float rms = sqrt(s2);
+  if (nl <= -rms) return 0.0;
   vec3 H = normalize(L + V);
   float nh2 = max(dot(n, H), 1e-3);
   nh2 *= nh2;
   float D = exp((nh2 - 1.0) / (nh2 * s2)) / (3.14159 * s2 * nh2 * nh2);
   float F = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
-  return min(D * F / (4.0 * max(dot(n, V), 0.05)), 200.0); // (half floats top out at 65504)
+  // Approximate facet masking in both directions. At low sun the bare
+  // 1/N.V term clips the entire glitter path to solid white.
+  // Use the sun's height over the sea for shadowing. Some facets still
+  // face the sun when the mean normal slips past the terminator.
+  float k = 0.35 * rms;
+  float visible = smoothstep(-rms, rms, nl) * L.y / mix(L.y, 1.0, k);
+  return min(D * F * visible / (4.0 * mix(max(dot(n, V), 0.0), 1.0, k)), 200.0);
 }
 uniform float uKeyGlint; // how much the key light glitters: 1 the sun, the moon's real share at night (sky.ts)
 // Planar reflection (reflection.ts): the scene mirrored in one water plane a frame.
@@ -438,41 +444,56 @@ vec3 reflectionAt(vec3 pos, vec3 n, vec3 V, float s2, float h) {
 // Where the facets are finer than a pixel (foot, m), the glitter breaks into
 // twinkling points instead of a smooth smear. h: the water's height (m).
 vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float h) {
-  float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
+  // At grazing angles we see the facets tilted toward us. Include the
+  // unresolved slope variance along the view (half the isotropic total)
+  // in the RMS incidence cosine, or a flat mean normal mirrors 100% sky.
+  float nv = clamp(dot(n, V), 0.0, 1.0);
+  float incidence = sqrt(mix(nv * nv, 1.0, 0.5 * s2));
+  float fres = 0.02 + 0.98 * pow(1.0 - incidence, 5.0);
   // In a shadow the water's body loses the sun it scatters, and the sun's glitter.
   float sh = sunShadow(pos, vec3(0.0, 1.0, 0.0));
   vec3 col = mix(body * mix(0.65, 1.0, sh), reflectionAt(pos, n, V, s2, h), fres);
   float g = glint(n, V, uSun, s2) * sh;
   // Fixed world-space facets. Dividing position by the view-dependent
   // footprint stretches glints into rays and makes them swim while zooming.
-  if (g > 0.01 && foot > 0.3 && foot < 36.0) {
+  if (g > 0.01 && foot > 0.3 && foot < 110.0) {
     vec2 q = pos.xz + uOceanOffset;
     vec2 drift = vec2(0.9, -0.7) * uTime;
     vec2 r = mat2(0.8, 0.6, -0.6, 0.8) * q;
-    float fine = vnoise(r / 9.0 + drift);
     float broad = vnoise(mat2(0.6, 0.8, -0.8, 0.6) * r / 45.0 - drift * 0.28);
-    float sp = mix(fine, broad, smoothstep(1.5, 5.0, foot));
-    g *= 1.0 + (sp - 0.5) * 0.85 * smoothstep(0.3, 3.0, foot) * (1.0 - smoothstep(8.0, 36.0, foot));
+    float sp = broad;
+    if (foot < 4.5) sp = mix(vnoise(r / 9.0 + drift), broad, smoothstep(1.5, 4.5, foot));
+    if (foot > 8.0) sp = mix(broad, vnoise(q / 220.0 + drift * 0.06), smoothstep(8.0, 22.0, foot));
+    g *= 1.0 + (sp - 0.5) * 1.9 * smoothstep(0.3, 1.5, foot) * (1.0 - smoothstep(36.0, 110.0, foot));
   }
   if (isnan(g) || isinf(g)) g = 0.0;
   return col + uSunColor * g * uKeyGlint * (1.0 - 0.85 * uCloud);
 }
-// Wind ripples on open water: slow broad swells, and finer chop that fades
-// before it aliases (foot as above).
-vec3 rippleNormal(vec2 xz, float foot) {
-  float w = min(length(uWind), 15.0);
-  vec2 q = xz * 0.004 + uTime * vec2(0.01, 0.006);
-  float b = (0.02 + 0.004 * w) * (1.0 - smoothstep(6.0, 130.0, foot));
-  vec2 g = (vec2(vnoise(q), vnoise(q + 9.1)) - 0.5) * b;
-  float a = (0.02 + 0.01 * w) * (1.0 - smoothstep(0.6, 2.5, foot));
-  if (a > 0.0) {
-    vec2 drift = uWind * 0.03 + vec2(0.12, 0.08);
-    vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
-    vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
-    vec2 g1 = vnoiseSlope(p1) * CHOP, g2 = vnoiseSlope(p2) * CHOP;
-    g += (g1 + 0.5 * g2) * a;
-  }
-  return normalize(vec3(g.x, 1.0, g.y));
+// One independent band of slopes. vnoiseSlope has mean squared length
+// 2 axes * E[du^2] (6/5) * Var(c1-c0) (1/6) * E[u^2+(1-u)^2] (26/35).
+// Normalize it so the squared amplitude is the resolved variance share.
+const float UNIT_SLOPE = inversesqrt(52.0 / 175.0);
+vec2 rippleNormal(vec2 xz, float foot, vec2 wind, out float resolved) {
+  vec3 fade = 1.0 - smoothstep(vec3(0.5, 1.4, 38.0), vec3(1.6, 4.0, 120.0), vec3(foot));
+  vec3 share = vec3(0.16, 0.48, 0.006);
+  resolved = dot(share, fade * fade);
+  vec3 a = sqrt(share) * fade;
+  vec2 g = vec2(0.0);
+  vec2 drift = wind * 0.03 + vec2(0.12, 0.08);
+  if (a.x > 0.0) g += a.x * vnoiseSlope(xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3);
+  if (a.y > 0.0) g += a.y * vnoiseSlope(xz * 0.11 - drift * uTime * 0.9);
+  if (a.z > 0.0) g += a.z * vnoiseSlope(xz * 0.004 + uTime * vec2(0.01, 0.006));
+  return g * UNIT_SLOPE;
+}
+// xz = pos.xz + uOceanOffset (m), foot = footAt(pos), wind = uWind (m/s).
+// xyz: unit normal. w: remaining mean square slope for waterShade.
+// Transfer each fading band's variance to the BRDF, including the share
+// always finer than our smallest band. The sum is Cox & Munk at every LOD.
+vec4 farWater(vec2 xz, float foot, vec2 wind) {
+  float total = windSlope2(wind);
+  float resolved;
+  vec2 slope = rippleNormal(xz, foot, wind, resolved) * sqrt(total);
+  return vec4(normalize(vec3(slope.x, 1.0, slope.y)), total * (1.0 - resolved));
 }
 // A pixel's footprint (m) on level ground at pos.
 float footAt(vec3 pos) {
@@ -487,7 +508,8 @@ vec3 inlandWater(vec3 pos, vec3 V, float h) {
   float foot = footAt(pos);
   vec2 xz = pos.xz + uOceanOffset;
   vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-  return waterShade(body, rippleNormal(xz, foot), V, waterSlope2(foot), pos, foot, h);
+  vec4 water = farWater(xz, foot, uWind);
+  return waterShade(body, water.xyz, V, water.w, pos, foot, h);
 }
 // Same optical model on both sides of the detailed window. Water colour
 // varies over kilometres, while wind streaks affect smaller scales. These
@@ -513,8 +535,8 @@ vec3 aerialOcean(vec3 pos, vec3 V, float h, float shallows) {
   vec3 body = mix(vec3(0.007, 0.047, 0.112), vec3(0.016, 0.145, 0.19), scatter);
   body = mix(body, vec3(0.035, 0.31, 0.34), shallows * (0.65 + 0.35 * tint));
   body *= uAmbient * 1.1 + uSunColor * 0.48;
-  vec3 n = foot < 160.0 ? rippleNormal(xz, foot) : vec3(0.0, 1.0, 0.0);
-  return waterShade(body, n, V, waterSlope2(foot) * (1.0 + flow * 0.36), pos, foot, h);
+  vec4 water = farWater(xz, foot, uWind);
+  return waterShade(body, water.xyz, V, water.w, pos, foot, h);
 }
 vec3 applyFog(vec3 col, vec3 pos) {
   float f = 0.0;
