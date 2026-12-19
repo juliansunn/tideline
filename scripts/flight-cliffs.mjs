@@ -22,7 +22,8 @@ try {
   const report = await page.evaluate(async ({ start, finish, seconds }) => {
     const e = window.__tideline, s = e.scene, q = s.quadTerrain;
     const detail = window.__detail, gl = s.renderer.getContext();
-    e.setQualityMode(0);
+    e.qualityMode = 'fixed';
+    e.applyQuality(0);
     e.setExag(1);
     e.setWaveSpeed(0);
     e.setSim({ weather: { cloud: 0.1, rainMm: 0, windMs: 4, windFrom: 270, visKm: 40 } });

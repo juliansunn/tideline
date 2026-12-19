@@ -190,6 +190,7 @@ try {
       const start = await tick(), times = [];
       let last = start;
       timing = true;
+      e.gpuTimed = false; // the engine's own frame query would nest around these
       while (last - start < 5000) {
         const now = await tick();
         times.push(now - last);
@@ -197,6 +198,7 @@ try {
         s.camera.yaw = (now - start) * 0.00004;
       }
       timing = false;
+      e.gpuTimed = true;
       for (let i = 0; i < 20 && pending.length; i++) { await tick(); poll(); }
       renderer.render = draw;
       renderer.renderBufferDirect = drawBuf;

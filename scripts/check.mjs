@@ -115,7 +115,8 @@ for (const p of PAGES) {
         if (!e) return false;
         e.mode = 'paused';
         e.t = f.t;
-        e.setQualityMode(0);
+        e.qualityMode = 'fixed';
+        e.applyQuality(0);
         e.setSim(f.sim);
         e.setWaveSpeed(0);
         return true;

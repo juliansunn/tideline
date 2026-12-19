@@ -677,11 +677,11 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   const [drawerOpen, setDrawerOpen] = useState(false);
   /** World settings' Performance section (measures only while open). */
   const [perfOpen, setPerfOpen] = useState(false);
+  /** ?debug: the Performance section shows (rendering has no settings otherwise). */
+  const [debug, setDebug] = useState(false);
+  useEffect(() => setDebug(new URLSearchParams(location.search).has('debug')), []);
   const snapRef = useRef<Snapshot | null>(null);
   snapRef.current = snap;
-  // Quadtree terrain preview: read after mount (the URL / storage aren't there on the server).
-  const [quadTerrain, setQuadTerrain] = useState(false);
-  useEffect(() => setQuadTerrain(Scene.quadWanted()), []);
   const [tiles, setTiles] = useState<string | null>(null);
   const [touch, setTouch] = useState(false);
   // The eye button hides all of it.
@@ -708,8 +708,6 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   const headingRef = useRef<HTMLSpanElement>(null);
   const [chromeHidden, setChromeHidden] = useState(false);
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
-  const [volume, setVolume] = useState(false);
-  const volumeRef = useRef(false);
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
   const [flying, setFlying] = useState(false);
@@ -789,7 +787,9 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       diag.step('Loading the view');
       registerProbes(engine, () => snapRef.current);
       sessionRef.current = attachWorld(engine, data.world, { tiles: (t) => { diag.tiles = t; setTiles(t); }, conditions:setConditions, place: (n) => setMeta((m) => (m ? { ...m, name: n } : m)), moved }, layerOnRef.current);
-      sessionRef.current.deck.setVolumetric(volumeRef.current);
+      // Volumetric clouds: the governor's top rung (engine.ts LADDER), not a setting.
+      engine.onVolumetric = (on) => sessionRef.current?.deck.setVolumetric(on);
+      sessionRef.current.deck.setVolumetric(engine.volumetric);
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads, __tlDeck: sessionRef.current.deck });
       // Everything below is optional and arrives after first paint.
@@ -861,7 +861,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   // While flying, only the mode switch and the flight instruments show.
   const chrome = !chromeHidden && !flying;
   const loading = !!tiles;
-  /** Before the first view: World settings shows only Performance, above the loading screen. */
+  /** Before the first view: World settings shows only Performance (?debug), above the loading screen. */
   const early = !viewReady && !error;
 
   return (
@@ -902,7 +902,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         </div>
       )}
       {/* World settings stay reachable while flying (folded when you take off). */}
-      {!chromeHidden && (
+      {!chromeHidden && (debug || !early) && (
         <button type="button" className={`drawer-toggle${early ? ' early' : ''}`} aria-expanded={drawerOpen} aria-controls="world-settings"
           onClick={() => { if (early) setPerfOpen(true); setDrawerOpen((o) => !o); }}>{drawerOpen ? 'Close' : 'World settings'}</button>
       )}
@@ -1003,15 +1003,6 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
                 <label className="check" title={title}>
                   <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
                 </label>
-                {k === 'clouds' && layerOn.clouds && (
-                  <label className="check sub" title="Fly through forecast clouds. Uses more GPU time.">
-                    <input type="checkbox" checked={volume} onChange={(e) => {
-                      volumeRef.current = e.target.checked;
-                      setVolume(e.target.checked);
-                      sessionRef.current?.deck.setVolumetric(e.target.checked);
-                    }} /> Volumetric clouds (experimental)
-                  </label>
-                )}
                 {k === 'roads' && layerOn.roads && s && <p className="check-note">{roadNote(s.t, engine()?.timeZone)}</p>}
                 {k === 'traffic' && layerOn.traffic && (
                   <label className="check sub" title="Draw planes larger, each in a ring, so they're easy to spot">
@@ -1042,9 +1033,6 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         <details className="section">
           <summary>View</summary>
           <div className="section-body">
-            <label className="range" htmlFor="opt-haze">Haze strength <span>{Math.round((s?.hazeStrength ?? 1) * 100)}%</span></label>
-            <input type="range" id="opt-haze" min="0" max="2" step="0.05" value={s?.hazeStrength ?? 1}
-              onChange={(e) => engine()?.setHazeStrength(Number(e.target.value))} />
             <label className="range" htmlFor="opt-exag">Vertical exaggeration <span>{s?.exag ?? 2}×{s?.exagAuto ? ' (auto)' : ''}</span>
               {s && !s.exagAuto && <button type="button" className="link" onClick={() => engine()?.setAutoExag()}>Auto</button>}</label>
             <input type="range" id="opt-exag" min="1" max="6" step="0.5" value={s?.exag ?? 2}
@@ -1061,21 +1049,6 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
               </select>
               <button type="button" onClick={() => engine()?.trueScale()}>True scale</button>
             </div>
-            <div className="row">
-              <label className="inline" htmlFor="opt-quality">Quality</label>
-              <select id="opt-quality" value={String(s?.quality.mode ?? 'auto')}
-                onChange={(e) => engine()?.setQualityMode(e.target.value === 'auto' ? 'auto' : (Number(e.target.value) as 0 | 1 | 2))}>
-                <option value="auto">Auto{s && s.quality.mode === 'auto' ? ` (${s.quality.level})` : ''}</option>
-                <option value="0">High</option>
-                <option value="1">Medium</option>
-                <option value="2">Low</option>
-              </select>
-              <span className="fine">{s ? `${s.quality.fps} fps` : ''}</span>
-            </div>
-            <label className="check">
-              <input type="checkbox" checked={quadTerrain} onChange={(e) => { setQuadTerrain(e.target.checked); engine()?.scene.setQuadTerrain(e.target.checked); }} />
-              New terrain engine (preview)
-            </label>
             <p className="fine">{meta?.sources} Weather: Open-Meteo (CC BY 4.0). Sun and moon computed for this place and time.</p>
           </div>
         </details>
@@ -1102,10 +1075,12 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         </details>
         </>)}
 
+        {debug && (
         <details className="section" open={perfOpen || early} onToggle={(e) => { if (!early) setPerfOpen(e.currentTarget.open); }}>
           <summary>Performance</summary>
           {(perfOpen || early) && drawerOpen && !chromeHidden && <PerfPanel />}
         </details>
+        )}
       </aside>
 
       <section className={`timeline${chrome ? '' : ' hidden'}`} aria-label="Time">
