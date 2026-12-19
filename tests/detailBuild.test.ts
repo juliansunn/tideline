@@ -1,3 +1,4 @@
+import { PbfWriter } from 'pbf';
 import { describe, expect, it } from 'vitest';
 import { buildTile, GROUND_N, MAX_TREES, minRect, pitchedRoof, roofColour } from '../src/sim/detailBuild';
 import { CANOPY_PX } from '../src/sim/canopy';
@@ -15,6 +16,37 @@ describe('buildTile', () => {
     const o = buildTile({ ...base, cover: null, ground: grid(() => 10) });
     expect(o.buildings).toBeNull();
     expect(o.trees).toEqual([]);
+  });
+
+  it('shares wall corners within each face and keeps roof triangles separate', () => {
+    const tile = new PbfWriter();
+    tile.writeMessage(3, (_, layer) => {
+      layer.writeVarintField(15, 2);
+      layer.writeStringField(1, 'building');
+      layer.writeMessage(2, (_, feature) => {
+        feature.writeVarintField(3, 3); // polygon
+        // Move to (100,100), then right, down, left by 100 and close.
+        feature.writePackedVarint(4, [9, 200, 200, 26, 200, 0, 0, 200, 199, 0, 15]);
+      }, null);
+    }, null);
+    const input = { ...base, osm: tile.finish().slice().buffer, ground: grid(() => 10), cover: null };
+    const b = buildTile({ ...input, roofDetail: false }).buildings!;
+    expect(b.index.length).toBe(30);
+    expect(b.position.length / 3).toBe(22);
+    for (let wall = 0; wall < 4; wall++) {
+      const v = wall * 4;
+      expect([...b.index.slice(wall * 6, wall * 6 + 6)]).toEqual([v, v + 1, v + 2, v, v + 2, v + 3]);
+      expect(b.normal.slice(3 * v, 3 * v + 3)).toEqual(b.normal.slice(3 * v + 9, 3 * v + 12));
+    }
+    expect([...b.index.slice(24)]).toEqual([16, 17, 18, 19, 20, 21]);
+    expect([...b.facade.slice(32)].every(x => x === -1 / b.q[1])).toBe(true);
+
+    const detailed = buildTile(input).buildings!;
+    // The two sides of the parapet follow the roof triangles, then its cap
+    // uses independent triangles. A rooftop unit starts with another quad.
+    expect([...detailed.index.slice(30, 36)]).toEqual([22, 23, 24, 22, 24, 25]);
+    expect([...detailed.index.slice(78, 84)]).toEqual([54, 55, 56, 57, 58, 59]);
+    expect([...detailed.index.slice(102, 108)]).toEqual([78, 79, 80, 78, 80, 81]);
   });
 
   it('places canopy trees on land only, ranked for thinning', () => {

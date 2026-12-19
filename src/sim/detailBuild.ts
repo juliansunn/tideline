@@ -206,21 +206,33 @@ function polygons(rings: Pt[][]) {
   return out;
 }
 
-/** Flat normals for a non-indexed triangle list. Vertices at absolute heights
- *  (size < 0: bridges, decks, cables) stand at y + their own height. */
-function flatNormals(pos: Float32Array, gnd?: ArrayLike<number>, siz?: ArrayLike<number>, exag = 1) {
+/** Flat normals and triangle indices. Quads share their two diagonal corners
+ *  within each face, saving two vertex shader runs per quad in each pass.
+ *  Absolute-height vertices (size < 0) stand at y + their own height. */
+function buildingFaces(pos: Float32Array, quads: number[], gnd: number[], siz: number[], exag: number) {
   const n = new Float32Array(pos.length);
-  const y = (v: number) => pos[v * 3 + 1] + (siz && gnd && siz[v] < 0 ? gnd[v] * exag : 0);
-  for (let i = 0; i < pos.length; i += 9) {
-    const v = i / 3;
+  const count = pos.length / 3;
+  // 65535 is the fixed restart index for UNSIGNED_SHORT.
+  const index = new (count <= 65535 ? Uint16Array : Uint32Array)(count + 2 * quads.length);
+  const y = (v: number) => pos[v * 3 + 1] + (siz[v] < 0 ? gnd[v] * exag : 0);
+  for (let v = 0, face = 0, j = 0; v < count;) {
+    const i = v * 3;
+    const quad = quads[face] === v;
+    index[j++] = v; index[j++] = v + 1; index[j++] = v + 2;
+    if (quad) {
+      index[j++] = v; index[j++] = v + 2; index[j++] = v + 3;
+      face++;
+    }
     const ux = pos[i + 3] - pos[i], uy = y(v + 1) - y(v), uz = pos[i + 5] - pos[i + 2];
     const vx = pos[i + 6] - pos[i], vy = y(v + 2) - y(v), vz = pos[i + 8] - pos[i + 2];
     let cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
     const l = Math.hypot(cx, cy, cz) || 1;
     cx /= l; cy /= l; cz /= l;
-    for (let k = 0; k < 9; k += 3) { n[i + k] = cx; n[i + k + 1] = cy; n[i + k + 2] = cz; }
+    const vertices = quad ? 4 : 3;
+    for (let k = 0; k < 3 * vertices; k += 3) { n[i + k] = cx; n[i + k + 1] = cy; n[i + k + 2] = cz; }
+    v += vertices;
   }
-  return n;
+  return { normal: packSnorm8(n), index };
 }
 
 export type BuildInput = {
@@ -250,7 +262,7 @@ export type BuildInput = {
 /** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none).
  *  Packed small for the upload (a town is millions of vertices): normal as
  *  normalized bytes, color as half floats, roofUv as normalized shorts. */
-export type Buildings = { style: Uint8Array; position: Float32Array | Int16Array; normal: Int8Array; color: Uint16Array; facade: Float32Array | Int16Array; /** what position and facade are multiplied by in the shader (1: floats) */ q: [number, number]; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Int16Array; /** of everything but color and roofUv: equal → a photo rebuild changes only those two */ shape: number };
+export type Buildings = { index: Uint16Array | Uint32Array; style: Uint8Array; position: Float32Array | Int16Array; normal: Int8Array; color: Uint16Array; facade: Float32Array | Int16Array; /** what position and facade are multiplied by in the shader (1: floats) */ q: [number, number]; aGround: Float32Array; aAnchor: Float32Array; aSize: Float32Array; roofUv: Int16Array; /** of everything but color and roofUv: equal → a photo rebuild changes only those two */ shape: number };
 /** FNV-1a over some arrays' bytes (4 at a time). */
 function hashArrays(arrs: ArrayBufferView[]) {
   let h = 0x811c9dc5;
@@ -649,13 +661,13 @@ export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
   return out.length ? new Float32Array(out) : null;
 }
 
-/** A box's top and sides (triangles as x, y, z lists): centred at (cx, cz), axes (ux, uz) and its normal, half sizes hw × hd. */
+/** A box's top and sides (quads as x, y, z lists): centred at (cx, cz), axes (ux, uz) and its normal, half sizes hw × hd. */
 function box(cx: number, cz: number, ux: number, uz: number, hw: number, hd: number, y0: number, y1: number) {
   const vx = -uz, vz = ux;
   const P = (s: number, t: number, y: number) => [cx + ux * s * hw + vx * t * hd, y, cz + uz * s * hw + vz * t * hd];
   const c = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
   const out: number[] = [];
-  const quad = (a: number[], b: number[], cc: number[], d: number[]) => out.push(...a, ...b, ...cc, ...a, ...cc, ...d);
+  const quad = (a: number[], b: number[], cc: number[], d: number[]) => out.push(...a, ...b, ...cc, ...d);
   quad(P(-1, -1, y1), P(1, -1, y1), P(1, 1, y1), P(-1, 1, y1));
   for (let k = 0; k < 4; k++) { const [s0, t0] = c[k], [s1, t1] = c[(k + 1) % 4]; quad(P(s0, t0, y0), P(s1, t1, y0), P(s1, t1, y1), P(s0, t0, y1)); }
   return out;
@@ -664,7 +676,14 @@ function box(cx: number, cz: number, ux: number, uz: number, hw: number, hd: num
 /** A flat roof's parapet (outer walls carried up, an inner face, a cap) and,
  *  on big roofs, a few rooftop units. M: the outline in metres (closed). */
 export function flatRoofDetail(M: { x: number; z: number }[], area: number, top: number, wall: readonly number[], seed: number,
-  emit: (tris: number[], c: readonly number[]) => void) {
+  emit: (tris: number[], c: readonly number[]) => void,
+  emitQuads = (vertices: number[], c: readonly number[]) => {
+    // Triangle-list callers can still use the same roof generator.
+    const tris: number[] = [];
+    for (let i = 0; i < vertices.length; i += 12)
+      tris.push(...vertices.slice(i, i + 9), ...vertices.slice(i, i + 3), ...vertices.slice(i + 6, i + 12));
+    emit(tris, c);
+  }) {
   const outer = M.map((p) => ({ x: p.x, y: p.z }));
   const inner = insetRing(outer, 0.35);
   if (inner.length !== outer.length) return;
@@ -672,12 +691,13 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
   const out: number[] = [], inn: number[] = [], cap: number[] = [];
   for (let k = 0; k + 1 < outer.length; k++) {
     const a = outer[k], b = outer[k + 1], c = inner[k], d = inner[k + 1];
-    out.push(a.x, top, a.y, b.x, top, b.y, b.x, yt, b.y, a.x, top, a.y, b.x, yt, b.y, a.x, yt, a.y);
-    inn.push(c.x, top, c.y, d.x, top, d.y, d.x, yt, d.y, c.x, top, c.y, d.x, yt, d.y, c.x, yt, c.y);
+    out.push(a.x, top, a.y, b.x, top, b.y, b.x, yt, b.y, a.x, yt, a.y);
+    inn.push(c.x, top, c.y, d.x, top, d.y, d.x, yt, d.y, c.x, yt, c.y);
     cap.push(a.x, yt, a.y, b.x, yt, b.y, d.x, yt, d.y, a.x, yt, a.y, d.x, yt, d.y, c.x, yt, c.y);
   }
-  emit(out, wall);
-  emit(inn, wall.map((v) => v * 0.8));
+  emitQuads(out, wall);
+  emitQuads(inn, wall.map((v) => v * 0.8));
+  // The inset may fold across a corner. Keep separate normals for the two triangles.
   emit(cap, wall.map((v) => Math.min(1, v * 1.05)));
   if (area < 300) return;
   const r = minRect(M);
@@ -689,7 +709,7 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
     const cx = r.cx + r.ux * s - r.uz * t, cz = r.cz + r.uz * s + r.ux * t;
     if (!insideRing(cx, cz, outer)) continue;
     const hw = 0.8 + 1.4 * hash(seed + tries * 4.4), hd = 0.7 + 0.9 * hash(seed + tries * 7.7);
-    emit(box(cx, cz, r.ux, r.uz, hw, hd, top, top + 0.9 + 0.9 * hash(seed + tries)), unit);
+    emitQuads(box(cx, cz, r.ux, r.uz, hw, hd, top, top + 0.9 + 0.9 * hash(seed + tries)), unit);
     k++;
   }
 }
@@ -735,6 +755,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
   // One record per building. Expand only once, when the final vertex count is known.
   const styles: number[] = [];
+  const quads: number[] = []; // first vertex of each quad, in order
   // Bin zones to avoid scanning every land-use polygon for every house.
   type Zone = { outer: Pt[]; holes: Pt[][]; use: string };
   const zones: Zone[][] = Array.from({ length: GRID * GRID }, () => []);
@@ -868,12 +889,13 @@ export function buildTile(inp: BuildInput): BuildOutput {
         let along = 0;
         for (let k = 0; k < ring.length - 1; k++) {
           const ax = mx(ring[k].x, ext), az = mz(ring[k].y, ext), bx = mx(ring[k + 1].x, ext), bz = mz(ring[k + 1].y, ext);
-          pos.push(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y0, az, bx, y1, bz, ax, y1, az);
+          quads.push(pos.length / 3);
+          pos.push(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y1, az);
           const len = Math.hypot(bx - ax, bz - az);
-          fac.push(along, y0, along + len, y0, along + len, y1, along, y0, along + len, y1, along, y1);
+          fac.push(along, y0, along + len, y0, along + len, y1, along, y1);
           along += len;
           const shade = 0.85 + 0.15 * hash(nb * 7 + k);
-          for (let v = 0; v < 6; v++) { col.push(wall[0] * shade, wall[1] * shade, wall[2] * shade); gnd.push(base); anc.push(ax0, az0); siz.push(onDeck ? -size : size); }
+          for (let v = 0; v < 4; v++) { col.push(wall[0] * shade, wall[1] * shade, wall[2] * shade); gnd.push(base); anc.push(ax0, az0); siz.push(onDeck ? -size : size); }
         }
         if (pitched) {
           push(pitched.roof, roof, base, ax0, az0, size);
@@ -894,7 +916,13 @@ export function buildTile(inp: BuildInput): BuildOutput {
             siz.push(onDeck ? -size : size);
           }
         // Flat roofs of any size get a parapet; big ones the clutter real ones carry (air handlers, vents).
-        if (!inp.lite && inp.roofDetail !== false && area >= 80 && ring.length <= 200) flatRoofDetail(M, area, y1, wall, seed, (t, c) => push(t, c, base, ax0, az0, size));
+        if (!inp.lite && inp.roofDetail !== false && area >= 80 && ring.length <= 200) {
+          const add = (vertices: number[], c: readonly number[]) => push(vertices, c, base, ax0, az0, size);
+          flatRoofDetail(M, area, y1, wall, seed, add, (vertices, c) => {
+            for (let i = 0; i < vertices.length; i += 12) quads.push((pos.length + i) / 3);
+            add(vertices, c);
+          });
+        }
         if (aImg) atlas!.add(x0, y0b, x1, y1b, vStart, pos.length / 3, aImg);
       }
     }
@@ -907,7 +935,8 @@ export function buildTile(inp: BuildInput): BuildOutput {
     known: Number(p.height) > 0 || Number(p.num_floors) > 0,
   }));
   lap('overture');
-  styles.push(pos.length / 3); // sentinel before nonbuilding geometry
+  const structureStart = pos.length / 3; // buildings already share a single anchor per footprint
+  styles.push(structureStart); // sentinel before nonbuilding geometry
   onDeck = false;
   addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz,
     solid: (ring, g, bottom, top) => solids.push({ ring, bottom, top, ground: g, ax: ring[0].x, az: ring[0].z, flags: ABS | BRIDGE }) }, laid);
@@ -934,7 +963,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
     // Absolute-height pieces (bridges, decks, cables) are anchored per vertex, and
     // BUILDING_VS culls by the anchor: one triangle's corners must go together, or a
     // half-culled one stretches to the culled corner (dark streaks towards the eye).
-    for (let v = 0; v + 2 < siz.length; v += 3)
+    for (let v = structureStart; v + 2 < siz.length; v += 3)
       if (siz[v] < 0) for (const k of [1, 2]) { anc[(v + k) * 2] = anc[v * 2]; anc[(v + k) * 2 + 1] = anc[v * 2 + 1]; }
     const position = new Float32Array(pos);
     const roofUv = new Float32Array((pos.length / 3) * 2).fill(-1);
@@ -958,15 +987,15 @@ export function buildTile(inp: BuildInput): BuildOutput {
       }
     }
     const bl = {
-      style,
-      position: position as Float32Array | Int16Array, normal: packSnorm8(flatNormals(position, gnd, siz, inp.exag)), color: packHalf(col), facade: new Float32Array(fac) as Float32Array | Int16Array,
+      style, ...buildingFaces(position, quads, gnd, siz, inp.exag),
+      position: position as Float32Array | Int16Array, color: packHalf(col), facade: new Float32Array(fac) as Float32Array | Int16Array,
       aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv: packSnorm16(roofUv), shape: 0, q: [1, 1] as [number, number],
     };
     // Positions (m from the tile's corner) and facade metres as shorts: 10 B a vertex less to upload.
     const qp = packQ(position, POS_Q), qf = packQ(bl.facade as Float32Array, FAC_Q);
     if (qp) { bl.position = qp; bl.q[0] = 1 / POS_Q; }
     if (qf) { bl.facade = qf; bl.q[1] = 1 / FAC_Q; }
-    bl.shape = hashArrays([bl.position, bl.normal, bl.facade, bl.style, bl.aGround, bl.aAnchor, bl.aSize]);
+    bl.shape = hashArrays([bl.index, bl.position, bl.normal, bl.facade, bl.style, bl.aGround, bl.aAnchor, bl.aSize]);
     out.buildings = bl;
   }
 

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { applyHeights, changedRect, packHeights, seabedRect } from '../src/sim/textureEdits';
+import { applyHeights, changedRect, packHeights, paddedRect, seabedRect } from '../src/sim/textureEdits';
 import { Reflection } from '../src/sim/reflection';
 import type { WebGLRenderer, Vector2 } from 'three';
 
@@ -24,8 +24,10 @@ it('covers edits in byte, two-channel and float textures, including unaligned ro
   }
 });
 
-it('pads a streamed tile for every seabed tap and clips at the texture edges', () => {
+it('pads a streamed tile for slope and seabed taps and clips at the texture edges', () => {
   const r = { x0: 960, y0: 0, x1: 1920, y1: 640 };
+  expect(paddedRect(r, 2880, 1920)).toEqual({ x0: 959, y0: 0, x1: 1921, y1: 641 });
+  expect(paddedRect({ x0: 3, y0: 2, x1: 4, y1: 3 }, 4, 3)).toEqual({ x0: 2, y0: 1, x1: 4, y1: 3 });
   expect(seabedRect(r, 2880, 1920, [17274, 11514])).toEqual({ x0: 957, y0: 0, x1: 1923, y1: 643 });
   expect(seabedRect(r, 2880, 1920, [2879, 1919])).toEqual({ x0: 951, y0: 0, x1: 1929, y1: 649 });
 });

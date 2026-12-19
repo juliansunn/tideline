@@ -10,7 +10,7 @@ import {
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { DETAIL_MAX, GroundMap } from './groundMap';
 import { Post } from './post';
-import { changedRect, seabedRect, type Rect } from './textureEdits';
+import { changedRect, paddedRect, seabedRect, type Rect } from './textureEdits';
 import { LakeCells } from './lakeCells';
 import { NOISE_N, noiseLattice } from './noiseLattice';
 import { Reflection } from './reflection';
@@ -180,9 +180,10 @@ export class Scene {
   private rainCam = new THREE.Camera();
   private uniforms: Record<string, THREE.IUniform>;
   private elevTex: THREE.DataTexture;
-  /** Elevation low-passed for the waves (SOFT_ELEV_FS); null where float targets don't render (waves use uElev). */
-  private softDirty: Rect | null = null;
+  /** Edits since the last slope and smoothed seabed passes. */
+  private elevDirty: Rect | null = null;
   private grad: { rt: THREE.WebGLRenderTarget; scene: THREE.Scene; ver: number } | null = null;
+  /** Elevation low-passed for the waves (SOFT_ELEV_FS); null where float targets don't render (waves use uElev). */
   private soft: { clampLevel: THREE.IUniform<number>; rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
   private maskTex: THREE.DataTexture;
   private lightTex: THREE.DataTexture;
@@ -675,20 +676,19 @@ export class Scene {
       this.soft = { clampLevel, rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
       this.uniforms.uElevSoft.value = rt.texture;
       this.disposables.push(rt, quad.geometry, quad.material as THREE.Material);
-      if (linear) {
-        // The ground's slopes, redrawn when the heights change (updateElevGrad).
-        // Half floats: differences keep their relative precision, at half the memory.
-        const grad = new THREE.WebGLRenderTarget(width, height, {
-          type: THREE.HalfFloatType, format: THREE.RGFormat, depthBuffer: false,
-          minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
-        });
-        const gQuad = new THREE.Mesh(quad.geometry, mat(SOFT_ELEV_VS, ELEV_GRAD_FS, { depthTest: false, depthWrite: false }));
-        gQuad.frustumCulled = false;
-        const gScene = new THREE.Scene();
-        gScene.add(gQuad);
-        this.grad = { rt: grad, scene: gScene, ver: -1 };
-        this.disposables.push(grad, gQuad.material as THREE.Material);
-      }
+
+      // RG16F is linearly filterable in WebGL 2 even when R32F elevations
+      // require manual bilinear interpolation. Keep the one-read normals.
+      const grad = new THREE.WebGLRenderTarget(width, height, {
+        type: THREE.HalfFloatType, format: THREE.RGFormat, depthBuffer: false,
+        minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
+      });
+      const gQuad = new THREE.Mesh(quad.geometry, mat(SOFT_ELEV_VS, ELEV_GRAD_FS, { depthTest: false, depthWrite: false }));
+      gQuad.frustumCulled = false;
+      const gScene = new THREE.Scene();
+      gScene.add(gQuad);
+      this.grad = { rt: grad, scene: gScene, ver: -1 };
+      this.disposables.push(grad, gQuad.material as THREE.Material);
     }
     // Screen-space quads: their triangles wind clockwise in NDC, so draw both sides.
     this.skyMat = mat(SKY_VS, SKY_FS, { depthWrite: false, depthTest: true, side: THREE.DoubleSide });
@@ -1022,6 +1022,12 @@ export class Scene {
   private updateElevGrad() {
     const g = this.grad, s = this.soft;
     if (!g || !s || g.ver === this.elevVer) return;
+    const edit = this.elevDirty;
+    g.rt.scissorTest = !!edit && g.ver >= 0;
+    if (edit && g.rt.scissorTest) {
+      const { x0, y0, x1, y1 } = paddedRect(edit, g.rt.width, g.rt.height);
+      g.rt.scissor.set(x0, y0, x1 - x0, y1 - y0);
+    }
     g.ver = this.elevVer;
     const prev = this.renderer.getRenderTarget();
     this.renderer.setRenderTarget(g.rt);
@@ -1042,8 +1048,7 @@ export class Scene {
     if (!verChanged && !tideMoved) return;
     // Keep the same clamp across the whole texture until the next tide
     // refresh. Several edits can land between renders.
-    const edit = this.softDirty;
-    this.softDirty = null;
+    const edit = this.elevDirty;
     s.rt.scissorTest = !!edit && s.ver >= 0 && Math.abs(this.level - s.level) < 0.1;
     if (edit && s.rt.scissorTest) {
       const { x0, y0, x1, y1 } = seabedRect(edit, s.rt.width, s.rt.height, this.extent);
@@ -1066,8 +1071,8 @@ export class Scene {
     }
     const edit = this.sendChanged(this.elevTex, gl.RED, gl.FLOAT);
     if (!edit) return null;
-    const d = this.softDirty;
-    this.softDirty = d ? {
+    const d = this.elevDirty;
+    this.elevDirty = d ? {
       x0: Math.min(d.x0, edit.x0), x1: Math.max(d.x1, edit.x1),
       y0: Math.min(d.y0, edit.y0), y1: Math.max(d.y1, edit.y1),
     } : edit;
@@ -1668,6 +1673,7 @@ export class Scene {
     if (this.nearOn) {
       this.updateSoftElev();
       this.updateElevGrad();
+      this.elevDirty = null;
     }
     this.camStill = this.lastView.equals(this.frustumM);
     this.lastView.copy(this.frustumM);

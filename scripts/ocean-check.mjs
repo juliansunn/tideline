@@ -1,6 +1,10 @@
 // node scripts/ocean-check.mjs [--before] [--production] [--wharf-only] [--trees] [--mirror] [--diagnostics] [--passes] [--compare-water=path/to/previous/shaders.ts]
+// BASE sets the local server URL. RUNG defaults to Medium (3) for comparisons and High (0) otherwise.
 import { chromium } from 'playwright-core';
+import { compareWater } from './water-comparison.mjs';
 const port = process.argv.includes('--production') ? 3005 : 3000;
+const base = process.env.BASE ?? `http://localhost:${port}`;
+const compare = process.argv.find(a => a.startsWith('--compare-water='));
 const tag = process.argv.includes('--before') ? 'before' : 'after';
 const browser = await chromium.launch({ channel: 'chrome', args: ['--use-angle=metal'] });
 try {
@@ -29,14 +33,14 @@ try {
     }, 15000);
     status.unref();
   }
-  await page.goto(`http://127.0.0.1:${port}/explore/36.9593,-122.0190?debug`, { timeout: 120000 });
+  await page.goto(`${base}/explore/36.9593,-122.0190?debug`, { timeout: 120000 });
   await page.waitForFunction(() => window.__tideline?.scene?.farField?.underReady, null, { timeout: 180000 });
   await page.addStyleTag({ content: '.world-labels,.place-chip,.chart-wrap,.hud,header,nav,.overlay {visibility:hidden!important}' });
-  await page.evaluate(() => {
+  await page.evaluate(rung => {
     const eng = window.__tideline;
     eng.qualityMode = 'fixed';
-    eng.applyQuality(0);
-  });
+    eng.applyQuality(rung);
+  }, Number(process.env.RUNG ?? (compare ? 3 : 0)));
   for (const [name, distance, pitch, yaw] of [
     ['coast', 4500, .75, .35], ['bay', 18000, 1.22, 0],
     ['out', 11000, .36, Math.PI], ['high', 65000, 1.18, .4], ['region', 240000, .92, .4],
@@ -76,81 +80,7 @@ try {
     }));
     await page.screenshot({ path: `/tmp/ocean-${tag}-${name}.jpg`, quality: 94 });
   }
-  const compare = process.argv.find(a => a.startsWith('--compare-water='));
-  if (compare) {
-    // Compare two versions of the wave and surface code with identical
-    // streamed tiles. Leave shared include files and uniforms untouched.
-    const { readFile } = await import('node:fs/promises');
-    const versions = await Promise.all([compare.slice('--compare-water='.length), 'src/sim/shaders.ts']
-      .map(async file => {
-        const source = await readFile(file, 'utf8');
-        return ['WAVES', 'WATER_FS'].map(key => {
-          const body = source.split('const ' + key + ' = /* glsl */ `')[1].split('`')[0];
-          return body.slice(key === 'WAVES' ? 0 : body.indexOf('\n'));
-        });
-      }));
-    console.log('Water ABBA', await page.evaluate(async versions => {
-      const s = window.__tideline.scene, mesh = s.meshes.water;
-      const original = mesh.material, results = [];
-      const mats = versions.map(([waves, surface]) => {
-        const mat = original.clone();
-        mat.uniforms = original.uniforms;
-        for (const key of ['vertexShader', 'fragmentShader']) {
-          const text = original[key];
-          const start = text.indexOf('uniform float uLevel;');
-          const end = text.indexOf('uniform float uWaterEdge;', start);
-          if (start < 0 || end < 0) throw new Error('Unknown wave shader layout');
-          mat[key] = text.slice(0, start) + waves + text.slice(end);
-        }
-        const at = mat.fragmentShader.lastIndexOf('in vec2 vUV;');
-        if (at < 0) throw new Error('Unknown surface shader layout');
-        mat.fragmentShader = mat.fragmentShader.slice(0, at) + surface;
-        return mat;
-      });
-      try {
-        for (const version of [0, 1, 1, 0]) {
-          mesh.material = mats[version];
-          for (let i = 0; i < 15; i++) await new Promise(requestAnimationFrame);
-          let t = performance.now();
-          const frames = [];
-          for (let i = 0; i < 80; i++) {
-            await new Promise(requestAnimationFrame);
-            const now = performance.now();
-            frames.push(now - t);
-            t = now;
-          }
-          frames.sort((a,b) => a-b);
-          results.push({ version, median: frames[40], p95: frames[75] });
-        }
-        // Draw both versions synchronously before the clock, camera or
-        // streamed data can change. Compare the final display bytes.
-        const r = s.renderer, gl = r.getContext();
-        const width = gl.drawingBufferWidth, height = gl.drawingBufferHeight;
-        const pixels = mat => {
-          mesh.material = mat;
-          s.post?.begin();
-          r.render(s.scene, s.viewCamera);
-          s.post?.end();
-          const bytes = new Uint8Array(width * height * 4);
-          gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
-          return bytes;
-        };
-        const [a,b] = mats.map(pixels);
-        let changed = 0, max = 0, overTwo = 0;
-        for (let i = 0; i < a.length; i += 4) {
-          const delta = Math.max(Math.abs(a[i]-b[i]), Math.abs(a[i+1]-b[i+1]), Math.abs(a[i+2]-b[i+2]));
-          if (delta) changed++;
-          if (delta > 2) overTwo++;
-          max = Math.max(max, delta);
-        }
-        if (!a.some((v,i) => i % 4 !== 3 && v)) throw new Error('Empty readback');
-        return { results, pixels: width * height, changed, overTwo, max };
-      } finally {
-        mesh.material = original;
-        for (const m of mats) m.dispose();
-      }
-    }, versions));
-  }
+  if (compare) console.log('Water ABBA', await compareWater(page, compare.slice('--compare-water='.length)));
   if (process.argv.includes('--passes')) {
     // Isolate draw costs without reloading the coast. Submission time includes
     // driver backpressure, so compare wall times too, especially on Metal.

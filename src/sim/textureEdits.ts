@@ -24,13 +24,17 @@ export function changedRect(cur: Uint8Array, prev: Uint8Array, width: number, he
   return y1 ? { x0: Math.floor(left * width / n), x1: Math.ceil(right * width / n), y0, y1 } : null;
 }
 
+/** Central differences in ELEV_GRAD_FS reach one texel outside the edit. */
+export function paddedRect(edit: Rect, width: number, height: number, x = 1, y = 1): Rect {
+  return { x0: Math.max(0, edit.x0 - x), y0: Math.max(0, edit.y0 - y),
+    x1: Math.min(width, edit.x1 + x), y1: Math.min(height, edit.y1 + y) };
+}
+
 /** Include all outputs whose 7×7 tent in SOFT_ELEV_FS can read an edit.
  * Round outward even when the GPU rounds a half-cell tap up. */
 export function seabedRect(edit: Rect, width: number, height: number, extent: readonly number[]): Rect {
   const pad = (n: number, metres: number) => Math.max(3, Math.ceil(8.1 * (n - 1) / metres + 0.001));
-  const x = pad(width, extent[0]), y = pad(height, extent[1]);
-  return { x0: Math.max(0, edit.x0 - x), y0: Math.max(0, edit.y0 - y),
-    x1: Math.min(width, edit.x1 + x), y1: Math.min(height, edit.y1 + y) };
+  return paddedRect(edit, width, height, pad(width, extent[0]), pad(height, extent[1]));
 }
 
 /** Pack a transferable copy without detaching the live window. */
