@@ -2,6 +2,7 @@
 // walls of the region block. The camera is an orbit around a target (see
 // nav.ts); picking ray-marches the heightmap so it matches the shader.
 
+import { CLOSE_FADE_COUNT } from './closeup';
 import * as THREE from 'three';
 import {
   EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, ELEV_GRAD_FS, SOFT_ELEV_FS, SOFT_ELEV_VS, TERRAIN_CLIP_DRY_FS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
@@ -639,8 +640,7 @@ export class Scene {
       // Close-up imagery levels (closeup.ts); off until a CloseUp drives them.
       uClose0: { value: null },
       uClose1: { value: null },
-      uCloseFade0: { value: null },
-      uCloseFade1: { value: null },
+      uCloseFade: { value: new Float32Array(CLOSE_FADE_COUNT) },
       uCloseMap0: { value: new THREE.Vector4(0, 0, 1, 1) },
       uCloseMap1: { value: new THREE.Vector4(0, 0, 1, 1) },
       uCloseSlot0: { value: new THREE.Vector4(0, 0, 0, 1) },
