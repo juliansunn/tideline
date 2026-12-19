@@ -13,7 +13,7 @@ import { DataUtils, ShapeUtils, Vector2 } from 'three';
 import { CANOPY_PX, canopySpots } from './canopy';
 import { offsetLine, roadStyle } from './roads';
 import { roofProfile } from './roofProfiles';
-import { minRect, type Rect } from './geom';
+import { minRect, smoothWallNormals, type Rect } from './geom';
 import { ABS, BRIDGE, FLAT, PIER, TALLER, packSolids, type Solids, type SolidsInput } from './solids';
 import { maskVector, OpenMask, photoTrees, treeLike } from './treeSpots';
 import { insetRing } from './sports';
@@ -210,7 +210,7 @@ function polygons(rings: Pt[][]) {
 /** Flat normals and triangle indices. Quads share their two diagonal corners
  *  within each face, saving two vertex shader runs per quad in each pass.
  *  Absolute-height vertices (size < 0) stand at y + their own height. */
-function buildingFaces(pos: Float32Array, quads: number[], gnd: number[], siz: number[], exag: number) {
+function buildingFaces(pos: Float32Array, quads: number[], curves: number[], gnd: number[], siz: number[], exag: number) {
   const n = new Float32Array(pos.length);
   const count = pos.length / 3;
   // 65535 is the fixed restart index for UNSIGNED_SHORT.
@@ -233,6 +233,7 @@ function buildingFaces(pos: Float32Array, quads: number[], gnd: number[], siz: n
     for (let k = 0; k < 3 * vertices; k += 3) { n[i + k] = cx; n[i + k + 1] = cy; n[i + k + 2] = cz; }
     v += vertices;
   }
+  for (let i = 0; i < curves.length; i += 2) smoothWallNormals(n, curves[i], curves[i+1]);
   return { normal: packSnorm8(n), index };
 }
 
@@ -756,6 +757,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const pos: number[] = [], col: number[] = [], fac: number[] = [], gnd: number[] = [], anc: number[] = [], siz: number[] = [];
   // One record per building. Expand only once, when the final vertex count is known.
   const styles: number[] = [];
+  const curves: number[] = [];
   const quads: number[] = []; // first vertex of each quad, in order
   // Bin zones to avoid scanning every land-use polygon for every house.
   type Zone = { outer: Pt[]; holes: Pt[][]; use: string };
@@ -807,6 +809,9 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const tagged = new FootprintTags();
   type Feature = ReturnType<NonNullable<typeof ovBuildings>['feature']>;
   const downtownSF = Math.abs(lon0 + 122.40) < 0.035 && Math.abs(lat0 - 37.79) < 0.03;
+  // Tower setbacks and crowns must follow the same ground sample and LOD
+  // as their base, even when the terrain mesh changes resolution.
+  const towers = new Map<unknown, { base: number; x: number; z: number; height: number }>();
   const parents = new Map<unknown, Feature['properties']>();
   const parts = new Map<number, FootprintTags>();
   const unmeasuredRoofs = new FootprintTags();
@@ -824,7 +829,20 @@ export function buildTile(inp: BuildInput): BuildOutput {
         extras[i] = f;
       }
     }
-    if (p.has_parts && p.id) parents.set(p.id, p);
+    if (p.has_parts && p.id) {
+      parents.set(p.id, p);
+      if (Number(p.height) >= 40 && f.type === 3) {
+        const ext = ovBuildings.extent;
+        let base = Infinity;
+        for (const pt of f.loadGeometry()[0] ?? []) {
+          const h = ground(pt.x, pt.y, ext);
+          if (h != null && h >= 0.3 && h < base) {
+            base = h;
+            towers.set(p.id, { base, x: mx(pt.x, ext), z: mz(pt.y, ext), height: Number(p.height) });
+          }
+        }
+      }
+    }
     if (isExtraBuilding(p)) extras[i] = f;
     else if (p['@geometry_source'] === 'OpenStreetMap' && !p.is_underground && f.type === 3 &&
       ovBuildings.extent === vt?.layers.building?.extent &&
@@ -870,7 +888,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
         if (first.x < 0 || first.y < 0 || first.x >= ext || first.y >= ext) continue; // the neighbouring tile owns it
         let base = Infinity, low = ring[0];
         for (const p of ring) { const h = ground(p.x, p.y, ext) ?? Infinity; if (h < base) { base = h; low = p; } }
-        const ax0 = mx(low.x, ext), az0 = mz(low.y, ext);
+        let ax0 = mx(low.x, ext), az0 = mz(low.y, ext);
         let cxr = 0, cyr = 0;
         for (const p of ring) { cxr += p.x; cyr += p.y; }
         const deck = piers.length ? pierAt(piers, (cxr / ring.length) * (pierExt / ext), (cyr / ring.length) * (pierExt / ext)) : null;
@@ -890,8 +908,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
         // Size on screen is judged by the larger of the footprint's width and the height.
         let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity;
         for (const p of ring) { bx0 = Math.min(bx0, mx(p.x, ext)); bx1 = Math.max(bx1, mx(p.x, ext)); bz0 = Math.min(bz0, mz(p.y, ext)); bz1 = Math.max(bz1, mz(p.y, ext)); }
-        const size = Math.max(Math.hypot(bx1 - bx0, bz1 - bz0) * 0.7, top * inp.exag * 0.7);
-        const seed = nb + i * 0.37;
+
         // Houses: small, plain, about rectangular, height not mapped as tall →
         // a pitched roof (hipped or gabled) over walls one or two storeys high.
         const M = ring.map((p) => ({ x: mx(p.x, ext), z: mz(p.y, ext) }));
@@ -902,6 +919,14 @@ export function buildTile(inp: BuildInput): BuildOutput {
           (top > minH ? match(unmeasuredRoofs) : undefined) ?? match(tagged) ?? f.properties;
         // Keep the gabled elevator wings, replacing the stepped core with its parent.
         if (tags.pyramidPart && tags.roof_shape !== 'gabled') continue;
+        const tower = onDeck ? undefined : towers.get(tags.building_id ?? tags.id);
+        if (tower) {
+          base = tower.base;
+          ax0 = tower.x;
+          az0 = tower.z;
+        }
+        const size = Math.max(Math.hypot(bx1-bx0, bz1-bz0), Math.max(top, tower?.height ?? 0) * inp.exag) * 0.7;
+        const seed = tower ? ax0 * 0.37 + az0 : nb + i * 0.37;
         const slope = towerSlope(M, tags, minH, top);
         const use = zoneAt((x0+x1)/2, (y0b+y1b)/2);
         const w = bx1-bx0, d = bz1-bz0;
@@ -949,6 +974,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
           }
           continue;
         }
+        const curved = top >= 25 && ring.length >= 9 && !slope && !pitched;
         let along = 0;
         for (let k = 0; y1 > y0 && k < ring.length - 1; k++) {
           const ax = mx(ring[k].x, ext), az = mz(ring[k].y, ext), bx = mx(ring[k + 1].x, ext), bz = mz(ring[k + 1].y, ext);
@@ -958,9 +984,10 @@ export function buildTile(inp: BuildInput): BuildOutput {
           const len = Math.hypot(bx - ax, bz - az);
           fac.push(along, y0, along + len, y0, along + len, yb, along, ya);
           along += len;
-          const shade = 0.85 + 0.15 * hash(nb * 7 + k);
+          const shade = curved ? 0.925 : 0.85 + 0.15 * hash(nb * 7 + k);
           for (let v = 0; v < 4; v++) { col.push(wall[0] * shade, wall[1] * shade, wall[2] * shade); gnd.push(base); anc.push(ax0, az0); siz.push(onDeck ? -size : size); }
         }
+        if (curved) curves.push(vStart, pos.length / 3);
         if (pitched) {
           push(pitched.roof, roof, base, ax0, az0, size);
           push(pitched.gable, wall, base, ax0, az0, size);
@@ -1057,7 +1084,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
       }
     }
     const bl = {
-      style, ...buildingFaces(position, quads, gnd, siz, inp.exag),
+      style, ...buildingFaces(position, quads, curves, gnd, siz, inp.exag),
       position: position as Float32Array | Int16Array, color: packHalf(col), facade: new Float32Array(fac) as Float32Array | Int16Array,
       aGround: new Float32Array(gnd), aAnchor: new Float32Array(anc), aSize: new Float32Array(siz), roofUv: packSnorm16(roofUv), shape: 0, q: [1, 1] as [number, number],
     };
