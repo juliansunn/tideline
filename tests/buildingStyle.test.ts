@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { buildingStyle, FootprintTags } from '../src/sim/buildingStyle';
+import { buildingStyle, FootprintTags, towerSlope } from '../src/sim/buildingStyle';
 import { pitchedRoof } from '../src/sim/detailBuild';
 
 test('specific use beats subtype, zoning and size', () => {
@@ -29,4 +29,15 @@ test('only unambiguous exact footprint bounds inherit Overture tags', () => {
   expect(index.match(2, 3, 20, 31)).toBeUndefined();
   index.add([2, 3, 20, 30], { class: 'house' });
   expect(index.match(2, 3, 20, 30)).toBeUndefined();
+});
+
+test('tower facets slope down along the mapped compass bearing, above the podium', () => {
+  const points = [{ x: 0, z: 0 }, { x: 10, z: 0 }, { x: 0, z: 10 }];
+  const tags = { roof_shape: 'skillion', roof_direction: 90, roof_height: 362 };
+  const slope = towerSlope(points, tags, 34, 417)!;
+  expect(slope.height(0, 0)).toBeCloseTo(417);
+  expect(slope.height(5, 0)).toBeCloseTo(236);
+  expect(slope.height(10, 0)).toBeCloseTo(55);
+  expect(towerSlope(points, tags, 60, 417)).toBeUndefined();
+  expect(towerSlope(points, { ...tags, roof_direction: undefined }, 34, 417)).toBeUndefined();
 });

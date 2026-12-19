@@ -41,3 +41,22 @@ export class FootprintTags {
     return this.boxes.get(x0 + ',' + y0 + ',' + x1 + ',' + y1) ?? undefined;
   }
 }
+
+// OSM roof:direction points downhill. Tile-local z increases southward.
+export function towerSlope(points: {x: number; z: number}[], tags: Tags, bottom: number, top: number) {
+  const rise = Number(tags.roof_height), angle = Number(tags.roof_direction) * Math.PI / 180;
+  if (tags.roof_shape !== 'skillion' || !Number.isFinite(angle) || !(rise >= 15 && rise < top - bottom)) return;
+  const dx = Math.sin(angle), dz = -Math.cos(angle);
+  const project = (x: number, z: number) => x * dx + z * dz;
+  let lo = Infinity, hi = -Infinity;
+  for (const p of points) {
+    const d = project(p.x, p.z);
+    lo = Math.min(lo, d);
+    hi = Math.max(hi, d);
+  }
+  if (hi - lo < 0.1) return;
+  return {
+    height: (x: number, z: number) => top - rise * (project(x, z) - lo) / (hi - lo),
+    along: (x: number, z: number) => x * dz - z * dx,
+  };
+}

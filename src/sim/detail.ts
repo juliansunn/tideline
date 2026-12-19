@@ -275,7 +275,8 @@ void main() {
   float kind = vStyle.x;
   float surface = vStyle.y;
   float floorH = max(2.5, vStyle.z * 0.1);
-  float bay = kind == 0.0 ? 4.4 : kind == 4.0 ? 6.0 : kind == 2.0 ? 2.4 : 3.2;
+  bool curtain = surface == 3.0;
+  float bay = curtain ? 1.65 : kind == 0.0 ? 4.4 : kind == 4.0 ? 6.0 : kind == 2.0 ? 2.4 : 3.2;
   vec2 cell = vFacade / vec2(bay, floorH);
   vec2 px = footprint / vec2(bay, floorH);
   if (vFacade.x >= 0.0) {
@@ -303,7 +304,10 @@ void main() {
     vec2 pane = vec2(0.56, 0.55);
     float centre = 0.55;
     bool opaqueDoor = false;
-    if (kind == 0.0) {
+    if (curtain) {
+      pane = vec2(0.95, 0.89);
+      centre = 0.52;
+    } else if (kind == 0.0) {
       pane = vec2(0.32, 0.44);
       if (cell.y < 1.0 && floor(cell.x) == 1.0) {
         opaqueDoor = true;
@@ -319,8 +323,8 @@ void main() {
     } else if (kind == 3.0 && cell.y < 1.0) {
       pane = vec2(0.92, 0.72);
       centre = 0.42;
-    } else if (kind == 2.0 || surface == 3.0) {
-      pane = vec2(0.94, surface == 3.0 ? 0.94 : 0.64);
+    } else if (kind == 2.0) {
+      pane = vec2(0.94, 0.64);
     }
     vec2 edge = pane * 0.5 - abs(f - vec2(0.5, centre));
     // Average each axis independently. At a grazing angle the panes
@@ -338,7 +342,9 @@ void main() {
     }
     float aa = min(resolved.x, resolved.y);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
-    if (day * aa * win > 0.0) {
+    // Curtain walls keep reflecting the sky even when individual bays merge.
+    float reflection = curtain ? 1.0 : aa;
+    if (day * reflection * win > 0.0) {
       // A narrow reveal around each pane. Fade before the frame breaks into dots.
       float close = 1.0 - smoothstep(0.04, 0.14, max(px.x, px.y));
       vec2 inset = clamp((edge - 0.025) / px + 0.5, 0.0, 1.0);
@@ -360,7 +366,12 @@ void main() {
       vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
       vec3 env = mix(uAmbient * 0.4, sky, smoothstep(-0.12, 0.12, R.y));
       float glint = pow(max(dot(R, uSunDisc), 0.0), 128.0) * sh * (1.0 - uCloud);
-      float k = glass * day * aa;
+      float k = glass * day * reflection;
+      if (curtain) {
+        shade = mix(0.5, shade, aa);
+        vec3 tint = mix(vec3(0.53, 0.76, 0.90), vec3(0.83, 0.91, 0.96), vSeed);
+        env *= tint * (1.65 + 0.18 * shade);
+      }
       albedo = mix(albedo, vec3(0.06 + 0.09 * shade + 0.10 * blind * shade), k);
       spec = k * (env * (0.32 + 0.50 * fresnel) + uSunColor * glint * 0.65);
     }
