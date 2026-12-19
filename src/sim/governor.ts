@@ -221,7 +221,10 @@ export class Governor {
     return {
       // Frames late while drawing them costs little: the time goes elsewhere
       // (other tabs, other apps on the GPU), and a level down wouldn't buy it.
-      slow: c75 > t * COST_SLOW || (p75 > t * SLOW && c75 > t * COST_SLOW * 0.85),
+      // Over budget only counts once frames actually come late: the timer
+      // reads high now and then (ANGLE on Metal times whole command buffers,
+      // which overlap), and a level that holds the refresh rate holds it.
+      slow: (c75 > t * COST_SLOW && pct(iv, 0.9) > t * SLOW) || (p75 > t * SLOW && c75 > t * COST_SLOW * 0.85),
       easy: pct(costs, 0.9) <= t * COST_EASY,
       roomy: pct(costs, 0.9) <= t * ROOMY,
       p75: c75, mean: mean(costs), cost: true,

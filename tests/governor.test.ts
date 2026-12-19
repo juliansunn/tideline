@@ -127,14 +127,14 @@ describe('Governor with frame costs (GPU timer)', () => {
 
   it("keeps a step that trims a little under vsync (issue #60)", () => {
     // Rung 0 costs 18.5 ms (frames snap to 33), each rung below ~1 ms less:
-    // each rung gains; rung 3 fits under the 15.4 ms budget. Intervals alone saw no gain at rung 1.
+    // each rung gains; rung 2 (16.1 ms) makes every vsync. Intervals alone saw no gain at rung 1.
     const g = new Governor(10, 0), c = { t: 0 };
     runCost(g, c, () => 10, 2000);
     const seen = new Set<number>();
     const end = c.t + 60000;
     while (c.t < end) { runCost(g, c, (l) => 18.5 - l * 1.2, 100); seen.add(g.level); }
-    expect(g.level).toBe(3);
-    expect(Math.max(...seen)).toBeLessThanOrEqual(4);
+    expect(g.level).toBe(2);
+    expect(Math.max(...seen)).toBeLessThanOrEqual(3);
   });
 
   it("doesn't step down for frames lost elsewhere (other apps on the GPU)", () => {
@@ -188,6 +188,15 @@ describe('Governor with frame costs (GPU timer)', () => {
     while (c.t < end) { c.t += 33.4; g.frame(33.4, c.t, true, 8); }
     expect(g.level).toBe(0);
     expect(g.contended).toBe(true);
+  });
+
+  it("doesn't step down when the timer reads over budget but frames make every vsync (M5, #60)", () => {
+    // Quiet Retina M5 at rung 0: GPU time 9-18 ms (p75 ~16), yet 60 fps with no late frame.
+    const g = new Governor(10, 0), c = { t: 0 };
+    let k = 0;
+    const end = c.t + 60000;
+    while (c.t < end) { const x = [9, 16, 16.5, 12, 17.7, 15.5][k++ % 6]; c.t += 16.7; g.frame(16.7, c.t, true, x); }
+    expect(g.level).toBe(0);
   });
 
   it('stays at the best level when it has frame time to spare', () => {
