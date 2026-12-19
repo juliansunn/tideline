@@ -3,7 +3,6 @@ import { diag } from '../lib/diagnostics';
 import { attachOrbit } from './previewOrbit';
 import type { Scene } from '../sim/scene';
 import { texelM, xOfLon, yOfLat } from '../sim/terrain/tiles';
-import { buildingJob } from '../lib/areas';
 import { staticTile } from './staticTiles';
 import { surface } from './surface';
 import { focusTile } from './tiles';
@@ -39,7 +38,7 @@ export class FirstView {
     const cell = texelM(11, lat),
       width = cell * 256;
     const bitmap = async (url: string) => {
-      const r = await staticTile(url, this.abort.signal, !buildingJob());
+      const r = await staticTile(url, this.abort.signal, true);
       if (!r) throw Error('tile unavailable');
       if (url === root.height) this.marks.heightFetch = r.ms;
       if (url === root.photo) this.marks.photoFetch = r.ms;

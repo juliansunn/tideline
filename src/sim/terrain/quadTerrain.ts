@@ -35,7 +35,6 @@ import { tilesUrl } from '../labels';
 import { LAND_FLOOR_M, MASK_ZOOMS, OCEAN_SHORE_M, dryMask, isSea, mapCode, maskAt, type WaterMask } from './waterMask';
 import { LEVEE_HOLD_M } from '../flood';
 import { UploadQueue } from '../../stream/uploads';
-import { buildingJob } from '../../lib/areas';
 import { Workers } from './workers';
 import { ROAD_MIN_Z, roadsWanted } from '../roads';
 import {
@@ -454,7 +453,7 @@ export class QuadTerrain {
   private sig = '';
 
   constructor(private shared: Record<string, THREE.IUniform>, private far: FarField, private opts: QuadOpts) {
-    this.storeTiles = !!opts.stream && !buildingJob();
+    this.storeTiles = !!opts.stream;
     this.linear = !!opts.stream?.renderer.extensions.has('OES_texture_float_linear');
     this.n = opts.small ? 32 : 64;
     // ~0.7 MB a tile on the GPU (heights, imagery + mips, mask, mesh). A view
