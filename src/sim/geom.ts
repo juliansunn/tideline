@@ -25,3 +25,21 @@ export function minRect(pts: Array<{ x: number; z: number }>): Rect {
   }
   return best ?? { cx: pts[0]?.x ?? 0, cz: pts[0]?.z ?? 0, ux: 1, uz: 0, a: 0, b: 0 };
 }
+
+/** Average normals only across shallow turns in a closed run of wall quads.
+ * Each face keeps its own vertices so windows can wrap independently. */
+export function smoothWallNormals(n: Float32Array, start: number, end: number) {
+  for (let v = start; v < end; v += 4) {
+    const previous = v === start ? end - 4 : v - 4;
+    const a = (previous + 1) * 3, b = v * 3;
+    // The end of the previous wall and start of this one are still unmodified.
+    const dot = n[a]*n[b] + n[a+2]*n[b+2];
+    if (dot < 0.86 || dot > 0.99999) continue;
+    const x = n[a] + n[b], z = n[a+2] + n[b+2];
+    const length = Math.hypot(x,z);
+    for (const i of [a, a+3, b, b+9]) {
+      n[i] = x / length;
+      n[i+2] = z / length;
+    }
+  }
+}

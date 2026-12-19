@@ -152,7 +152,7 @@ uniform vec2 uFadeR;
 uniform float uFade;
 uniform vec2 uQ; // position, facade: shorts to metres (1 when floats)
 out vec3 vPos;
-flat out vec3 vN;
+out vec3 vN;
 out vec3 vCol;
 out vec2 vFacade;
 out vec2 vRoofUv;
@@ -222,7 +222,7 @@ vec3 litColor(vec3 albedo, vec3 n, float sh) {
 // the facade glows with that share's average instead of a per-pixel coin toss.
 const BUILDING_FS = /* glsl */ `${COMMON}
 in vec3 vPos;
-flat in vec3 vN;
+in vec3 vN;
 in vec3 vCol;
 in vec2 vFacade;
 flat in vec4 vStyle;
@@ -304,6 +304,8 @@ void main() {
     vec2 pane = vec2(0.56, 0.55);
     float centre = 0.55;
     bool opaqueDoor = false;
+    bool masonry = kind == 2.0 && (surface == 1.0 || surface == 6.0 || (surface == 0.0 && vSeed < 0.28));
+    bool balcony = kind == 1.0 && !curtain && cell.y >= 1.0 && vSeed > 0.48;
     if (curtain) {
       pane = vec2(0.95, 0.89);
       centre = 0.52;
@@ -323,8 +325,11 @@ void main() {
     } else if (kind == 3.0 && cell.y < 1.0) {
       pane = vec2(0.92, 0.72);
       centre = 0.42;
+    } else if (balcony) {
+      pane = vec2(0.76, 0.78);
+      centre = 0.48;
     } else if (kind == 2.0) {
-      pane = vec2(0.94, 0.64);
+      pane = masonry ? vec2(0.61, 0.72) : vec2(0.94, 0.64);
     }
     vec2 edge = pane * 0.5 - abs(f - vec2(0.5, centre));
     // Average each axis independently. At a grazing angle the panes
@@ -334,6 +339,11 @@ void main() {
     if (kind == 1.0 || (kind == 3.0 && cell.y < 1.0)) {
       float band = 1.0 - smoothstep(0.04, 0.08 + px.y, abs(f.y - 0.9));
       albedo *= 1.0 - 0.28 * band * resolved.y;
+    }
+    // Continuous piers and recessed spandrels on masonry office towers.
+    if (masonry) {
+      float pier = 1.0 - smoothstep(0.09, 0.14 + px.x, abs(f.x - 0.5) - 0.30);
+      albedo *= 1.0 + resolved.x * (0.12 - 0.32 * pier);
     }
     float win = coverage.x * coverage.y;
     if (opaqueDoor) {
@@ -387,6 +397,18 @@ void main() {
       // Keep the floor pattern through the same coverage as daytime glass.
       vec3 average = vec3(0.925, 0.82, 0.71) * 0.85 * share;
       glowC = mix(average, tint * on, aa) * win * uNight * 0.9;
+    }
+    if (balcony) {
+      // Recess shadow, slab edge and thin metal rail in front of glazing.
+      float recess = smoothstep(0.25, 0.84, f.y) * resolved.y;
+      float slab = 1.0 - smoothstep(0.026, 0.045 + px.y, abs(f.y - 0.065));
+      float rail = 1.0 - smoothstep(0.005, 0.014 + px.y, abs(f.y - 0.37));
+      float bars = 1.0 - smoothstep(0.035, 0.08 + px.x*8.0, abs(fract(f.x*8.0)-0.5));
+      float metal = max(rail, bars * (1.0 - smoothstep(0.02, 0.12, px.x)) * step(f.y, 0.37));
+      float mask = max(slab, metal) * resolved.y;
+      albedo = mix(albedo * (1.0 - 0.42 * recess), vCol * mix(0.32, 1.18, slab), mask);
+      spec *= 1.0 - mask;
+      glowC *= 1.0 - mask;
     }
   }
   vec3 col = litColor(albedo, n, sh) + spec;
