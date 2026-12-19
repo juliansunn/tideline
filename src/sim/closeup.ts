@@ -26,7 +26,7 @@ const D = Math.PI / 180;
 type Level = {
   z: number; n: number; px: number; maxRange: number; maxLoads: number;
   url: (x: number, y: number) => string;
-  atlas: THREE.DataTexture; fadeTex: THREE.DataTexture; fade: Float32Array;
+  atlas: THREE.DataTexture; fade: Float32Array;
   /** tile currently in each slot ('' = none) and whether it has arrived */
   slot: string[]; ready: boolean[];
   x0: number; y0: number; loads: number;
@@ -38,19 +38,23 @@ const tileY = (lat: number, z: number) => ((1 - Math.log(Math.tan(lat * D) + 1 /
 const lonOf = (x: number, z: number) => (x / 2 ** z) * 360 - 180;
 const latOf = (y: number, z: number) => Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / 2 ** z))) / D;
 
+// Reserve all 8x8 slots even on the 6x6 layout so the fine level always
+// starts at the same offset. Pack four fades per fragment uniform vector.
+const FINE_OFFSET = 8 * 8;
+export const CLOSE_FADE_COUNT = FINE_OFFSET + 4 * 4;
+
 /** GLSL for the terrain shader: the close-up colour at local x, z, mixed over base. */
 export const CLOSEUP_GLSL = /* glsl */ `
 uniform sampler2D uClose0;
 uniform sampler2D uClose1;
-uniform sampler2D uCloseFade0;
-uniform sampler2D uCloseFade1;
+uniform vec4 uCloseFade[${CLOSE_FADE_COUNT / 4}];
 uniform vec4 uCloseMap0;  // local x, z of the level's north-west tile corner; tiles per metre (x, z)
 uniform vec4 uCloseMap1;
 uniform vec4 uCloseSlot0; // slot of that tile (x0 mod n, y0 mod n), n, texels per tile
 uniform vec4 uCloseSlot1;
 uniform vec2 uCloseW;     // per level: fades with the eye's range, so a level doesn't switch on as a block
 // RGB and coverage, including missing (black) pixels. Atlases have no mipmaps.
-vec4 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, float lw, vec2 xz, vec2 dx, vec2 dy) {
+vec4 closeLevel(sampler2D atlas, int fadeOffset, vec4 m, vec4 sl, float lw, vec2 xz, vec2 dx, vec2 dy) {
   if (sl.z < 1.0 || lw <= 0.0) return vec4(0.0);
   vec2 t = (xz - m.xy) * m.zw;               // tiles from the level's corner
   vec2 e = min(t, vec2(sl.z) - t);
@@ -60,7 +64,8 @@ vec4 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, float lw, v
   if (edge <= 0.0 || tpp >= 3.0) return vec4(0.0);
   vec2 slot = floor(t) + sl.xy;
   slot -= step(vec2(sl.z), slot) * sl.z; // wraps at most once
-  float f = texelFetch(fadeTex, ivec2(slot), 0).r;
+  int index = fadeOffset + int(slot.y) * int(sl.z) + int(slot.x);
+  float f = uCloseFade[index / 4][index % 4];
   if (f <= 0.0) return vec4(0.0);
   float w = f * lw * (1.0 - smoothstep(1.5, 3.0, tpp));
   // Feather the level's outer tile so its edge doesn't show.
@@ -74,9 +79,9 @@ vec3 closeUp(vec2 xz, sampler2D imagery, vec2 uv) {
   // Take derivatives before adjacent pixels can pick different levels.
   vec2 dx = dFdx(xz), dy = dFdy(xz), du = dFdx(uv), dv = dFdy(uv);
   // Finest first: only fetch coarser photos where they contribute (#54).
-  vec4 fine = closeLevel(uClose1, uCloseFade1, uCloseMap1, uCloseSlot1, uCloseW.y, xz, dx, dy);
+  vec4 fine = closeLevel(uClose1, ${FINE_OFFSET}, uCloseMap1, uCloseSlot1, uCloseW.y, xz, dx, dy);
   if (fine.a >= 1.0) return fine.rgb;
-  vec4 near = closeLevel(uClose0, uCloseFade0, uCloseMap0, uCloseSlot0, uCloseW.x, xz, dx, dy);
+  vec4 near = closeLevel(uClose0, 0, uCloseMap0, uCloseSlot0, uCloseW.x, xz, dx, dy);
   vec3 base = near.rgb;
   if (near.a < 1.0) base = mix(textureGrad(imagery, uv, du, dv).rgb, near.rgb, near.a);
   return mix(base, fine.rgb, fine.a);
@@ -92,7 +97,8 @@ export class CloseUp {
   enabled = true;
 
   constructor(private scene: Scene, small: boolean) {
-    const mk = (z: number, n: number, px: number, maxRange: number, maxLoads: number, url: Level['url']): Level => {
+    const fades = scene.shared.uCloseFade.value as Float32Array;
+    const mk = (offset: number, z: number, n: number, px: number, maxRange: number, maxLoads: number, url: Level['url']): Level => {
       const size = n * px;
       const atlas = new THREE.DataTexture(new Uint8Array(size * size * 4), size, size, THREE.RGBAFormat);
       atlas.minFilter = atlas.magFilter = THREE.LinearFilter;
@@ -100,21 +106,18 @@ export class CloseUp {
       atlas.colorSpace = THREE.NoColorSpace;
       atlas.needsUpdate = true;
       gpuOnlyTex(atlas); // filled on the GPU (copyTextureToTexture) from then on
-      const fade = new Float32Array(n * n);
-      const fadeTex = new THREE.DataTexture(fade, n, n, THREE.RedFormat, THREE.FloatType);
-      fadeTex.minFilter = fadeTex.magFilter = THREE.NearestFilter;
-      fadeTex.needsUpdate = true;
-      return { z, n, px, maxRange, maxLoads, url, atlas, fadeTex, fade, slot: new Array(n * n).fill(''), ready: new Array(n * n).fill(false), x0: 0, y0: 0, loads: 0, pending: new Set(), failed: new Set() };
+      const fade = fades.subarray(offset, offset + n * n);
+      fade.fill(0);
+      return { z, n, px, maxRange, maxLoads, url, atlas, fade, slot: new Array(n * n).fill(''), ready: new Array(n * n).fill(false), x0: 0, y0: 0, loads: 0, pending: new Set(), failed: new Set() };
     };
     this.levels = [
       // Level 0 is the near ground's photo: USGS, else EOX Sentinel-2 (imagery.ts). NAIP is US-only.
-      mk(16, small ? 6 : 8, 256, 6000, 6, (x, y) => photoTileUrl(16, x, y)!),
-      mk(17, 4, 512, 1500, 2, (x, y) => (usgsTile(17, x, y) ? naipTileUrl(17, x, y) : '')),
+      mk(0, 16, small ? 6 : 8, 256, 6000, 6, (x, y) => photoTileUrl(16, x, y)!),
+      mk(FINE_OFFSET, 17, 4, 512, 1500, 2, (x, y) => (usgsTile(17, x, y) ? naipTileUrl(17, x, y) : '')),
     ];
     const u = scene.shared;
     this.levels.forEach((L, i) => {
       u[`uClose${i}`].value = L.atlas;
-      u[`uCloseFade${i}`].value = L.fadeTex;
     });
   }
 
@@ -136,18 +139,16 @@ export class CloseUp {
       const x0 = cx - Math.floor(L.n / 2), y0 = cy - Math.floor(L.n / 2);
       if (on) { L.x0 = x0; L.y0 = y0; }
       const mod = (v: number) => ((v % L.n) + L.n) % L.n;
-      let changed = false;
       const want: Array<[number, number, number]> = [];
       for (let ty = L.y0; ty < L.y0 + L.n; ty++)
         for (let tx = L.x0; tx < L.x0 + L.n; tx++) {
           const k = `${tx}/${ty}`, si = mod(ty) * L.n + mod(tx);
-          if (L.slot[si] !== k) { L.slot[si] = k; L.ready[si] = false; if (L.fade[si] !== 0) { L.fade[si] = 0; changed = true; } }
+          if (L.slot[si] !== k) { L.slot[si] = k; L.ready[si] = false; L.fade[si] = 0; }
           // Fade in once arrived; fade out when the level is off (too high up).
           if (L.ready[si]) {
             const dTiles = Math.hypot(tx + 0.5 - tileX(lon, L.z), ty + 0.5 - tileY(lat, L.z));
             const fadeIn = FADE_NEAR_S + (FADE_FAR_S - FADE_NEAR_S) * THREE.MathUtils.smoothstep(dTiles, 1, 3);
-            const f = on ? Math.min(1, L.fade[si] + dt / fadeIn) : Math.max(0, L.fade[si] - dt / FADE_S);
-            if (f !== L.fade[si]) { L.fade[si] = f; changed = true; }
+            L.fade[si] = on ? Math.min(1, L.fade[si] + dt / fadeIn) : Math.max(0, L.fade[si] - dt / FADE_S);
           }
           if (!L.ready[si] && on && !L.pending.has(k) && !L.failed.has(k)) want.push([tx, ty, Math.hypot(tx + 0.5 - tileX(lon, L.z), ty + 0.5 - tileY(lat, L.z))]);
         }
@@ -156,7 +157,6 @@ export class CloseUp {
         if (L.loads >= L.maxLoads) break;
         this.load(L, tx, ty, mod(ty) * L.n + mod(tx));
       }
-      if (changed) L.fadeTex.needsUpdate = true;
       // Local placement of the level (exact corners; linear between them over a few km).
       const [ax, az] = far.toLocal(lonOf(L.x0, L.z), latOf(L.y0, L.z));
       const [bx, bz] = far.toLocal(lonOf(L.x0 + L.n, L.z), latOf(L.y0 + L.n, L.z));
@@ -211,7 +211,7 @@ export class CloseUp {
   }
 
   dispose() {
-    for (const L of this.levels) { L.atlas.dispose(); L.fadeTex.dispose(); }
+    for (const L of this.levels) L.atlas.dispose();
     this.workers.dispose();
   }
 }

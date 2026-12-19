@@ -11,7 +11,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1024, height: 640 } });
   page.on('pageerror', e => { console.error(e.message); process.exitCode = 1; });
   page.on('console', m => {
-    if (/Shader Error|GL_INVALID|WebGL: INVALID|VALIDATE_STATUS/.test(m.text())) {
+    if (/Shader Error|GL_INVALID|WebGL: INVALID|VALIDATE_STATUS|Trying to use \d+ texture units/.test(m.text())) {
       console.error(m.text().slice(0, 1600));
       process.exitCode = 1;
     }
