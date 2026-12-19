@@ -12,6 +12,7 @@ import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { COMMON } from './shaders';
 import { overtureTile } from './overture';
+import { coarseTrees, treeFootprint } from './treeLod';
 import { fetchCanopy } from './canopy';
 import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type BuildOutput } from './detailBuild';
 import type { Scene } from './scene';
@@ -1260,10 +1261,9 @@ export class Detail {
           const dz = Math.max(pz + bounds.min.y * sz - ey.z, 0, ey.z - pz - bounds.max.y * sz);
           const distance = Math.max(1, Math.hypot(dx, dz) - 1);
           g.instanceCount = Math.ceil(g.userData.full * Math.min(share, Math.max(THIN_MIN, s.thinD / distance)));
-          // Hysteresis around 1.5 m per pixel avoids toggling in a hover.
-          const footprint = distance * s.shared.uPixelAngle.value;
+          const footprint = treeFootprint(distance, above, s.shared.uPixelAngle.value);
           g.userData.coarseMirror = footprint > (g.userData.coarseMirror ? 0.45 : 0.55);
-          const coarse = footprint > (g.drawRange.start ? 1.3 : 1.6);
+          const coarse = coarseTrees(footprint, g.drawRange.start !== 0);
           const count = g.userData.fullIndices;
           g.setDrawRange(coarse ? count : 0, coarse ? g.index!.count - count : count);
         }
