@@ -917,6 +917,24 @@ float tileFadeAt(vec2 uv) {
 }
 `;
 
+// The ground's haze per vertex (#54): applyFog(col, pos) is col * vFogT + vFogA
+// for a given pos, and varies slowly across the ground's small triangles, so
+// the fragment shader only does a multiply-add. Per pixel it cost about a
+// seventh of a Retina frame over a town.
+const FOG_VARYING_VS = /* glsl */ `
+out vec3 vFogA;
+out vec3 vFogT;
+void fogTerms(vec3 pos) {
+  float f = 0.0;
+  if (uEdgeFade > 0.0) {
+    float e = min(min(pos.x, uExtent.x - pos.x), min(pos.z, uExtent.y - pos.z));
+    f = 1.0 - smoothstep(0.0, uEdgeFade, e);
+  }
+  vFogA = aerialPerspective(vec3(0.0), pos, f);
+  vFogT = aerialPerspective(vec3(1.0), pos, f) - vFogA;
+}
+`;
+
 // clip: one level of the explore-mode LOD (see clipmap.ts) instead of the full grid.
 const terrainVS = (height: boolean, clip = false) => /* glsl */ `${COMMON}${TERRAIN_MORPH}${clip ? CLIP_GLSL : ''}
 in vec2 aUV;
@@ -926,6 +944,7 @@ uniform float uLevel;
 out vec2 vUV;
 out vec3 vPos;
 out float vH;
+${height ? '' : FOG_VARYING_VS}
 void main() {
   ${clip
     ? 'vec2 t = lodPoint(aUV); float e = lodVertexHeight(uLod, t); vec2 uvT = t / vec2(uSize - 1);'
@@ -938,7 +957,7 @@ void main() {
   vUV = uvT;
   vPos = pos;
   vH = e;
-  ${height ? 'gl_Position = mapClip(xz);' : 'gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);'}
+  ${height ? 'gl_Position = mapClip(xz);' : 'gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);\n  fogTerms(pos);'}
 }`;
 export const TERRAIN_VS = terrainVS(false);
 /** Ground-map pass for the window: its drawn height where its tile is in at all. */
@@ -968,6 +987,8 @@ export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}${CLOSEUP_GLSL}
 in vec2 vUV;
 in vec3 vPos;
 in float vH;
+in vec3 vFogA; // the haze, per vertex (FOG_VARYING_VS)
+in vec3 vFogT;
 uniform sampler2D uMask;
 uniform sampler2D uImagery;
 uniform sampler2D uLight; // r: sun visibility (soft shadow), g: ambient occlusion
@@ -979,6 +1000,8 @@ uniform sampler2D uLand; // the water map's code per grid cell (flood.ts MAP_*):
 uniform float uHasLand;
 uniform float uWaterEdge;
 uniform float uSeaHide; // deeper than this (m) the bed can't be seen through the water mesh; 0: it can
+uniform sampler2D uElevGrad; // ELEV_GRAD_FS, when uGradOn
+uniform float uGradOn;
 out highp vec4 fragColor;
 const bool LAKES = true; // (TERRAIN_CLIP_DRY_FS leaves them out)
 
@@ -1010,12 +1033,12 @@ void main() {
   float e = shoreElev(elevSmooth(vUV), vUV, uLevel);
   vec2 cell = uExtent / vec2(uSize - 1);
   vec2 g = vUV * vec2(uSize - 1);
-  float ex1 = elevSmooth((g + vec2(1.0, 0.0)) / vec2(uSize - 1));
-  float ex0 = elevSmooth((g - vec2(1.0, 0.0)) / vec2(uSize - 1));
-  float ez1 = elevSmooth((g + vec2(0.0, 1.0)) / vec2(uSize - 1));
-  float ez0 = elevSmooth((g - vec2(0.0, 1.0)) / vec2(uSize - 1));
-  float dx = (ex1 - ex0) * uExag / (2.0 * cell.x);
-  float dz = (ez1 - ez0) * uExag / (2.0 * cell.y);
+  vec2 d;
+  if (uGradOn > 0.5) d = textureLod(uElevGrad, (clamp(g, vec2(0.0), vec2(uSize - 1)) + 0.5) / vec2(uSize), 0.0).rg;
+  else d = vec2(elevSmooth((g + vec2(1.0, 0.0)) / vec2(uSize - 1)) - elevSmooth((g - vec2(1.0, 0.0)) / vec2(uSize - 1)),
+                elevSmooth((g + vec2(0.0, 1.0)) / vec2(uSize - 1)) - elevSmooth((g - vec2(0.0, 1.0)) / vec2(uSize - 1)));
+  float dx = d.x * uExag / (2.0 * cell.x);
+  float dz = d.y * uExag / (2.0 * cell.y);
   vec3 n = normalize(vec3(-dx, 1.0, -dz));
   vec2 lt = texture(uLight, vUV).rg;
   float sunVis = lt.r * sunShadow(vPos, n);
@@ -1149,7 +1172,7 @@ void main() {
     caustic = mix(caustic, 0.08, smoothstep(0.03, 0.15, length(fwidth(q))));
     col += vec3(0.55, 0.85, 0.80) * uSunColor * caustic * exp(-d / 2.0) * 0.22 * smoothstep(0.0, 0.3, d) * sunVis;
   }
-  fragColor = vec4(applyFog(col, vPos), 1.0);
+  fragColor = vec4(col * vFogT + vFogA, 1.0);
 }`;
 
 // --- water ---------------------------------------------------------------
@@ -1425,6 +1448,20 @@ export const SOFT_ELEV_VS = /* glsl */ `
 precision highp float;
 in vec3 position;
 void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+/** The elevation's central differences per texel (x, z), for the ground's
+ *  normals: bilinear samples of them equal the differences of bilinear height
+ *  samples one texel either side, in one texture read instead of four (#54). */
+export const ELEV_GRAD_FS = /* glsl */ `
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uElev;
+uniform ivec2 uSize;
+out highp vec4 fragColor;
+float h(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  fragColor = vec4(h(p + ivec2(1, 0)) - h(p - ivec2(1, 0)), h(p + ivec2(0, 1)) - h(p - ivec2(0, 1)), 0.0, 1.0);
+}`;
 export const SOFT_ELEV_FS = /* glsl */ `
 precision highp float;
 precision highp sampler2D;
