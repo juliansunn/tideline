@@ -14,7 +14,7 @@ import { changedRect, seabedRect, type Rect } from './textureEdits';
 import { LakeCells } from './lakeCells';
 import { NOISE_N, noiseLattice } from './noiseLattice';
 import { Reflection } from './reflection';
-import { SunShadow, depthMaterial } from './shadows';
+import { FarShadow, SunShadow, depthMaterial } from './shadows';
 import { MAP_INLAND, MAP_OCEAN } from './flood';
 import { loads } from './loadQueue';
 import type { LightMap } from './lighting';
@@ -195,9 +195,12 @@ export class Scene {
     if (!Scene.blank) { Scene.blank = new THREE.DataTexture(new Uint8Array(4), 1, 1); Scene.blank.needsUpdate = true; }
     return Scene.blank;
   }
+  private farShadow: FarShadow | null = null;
   private shadow: SunShadow | null = null;
   /** Sun shadow map size (texels a side); 0 turns detail shadows off (quality ladder). */
   shadowSize = 2048;
+  private shadowCentre = new THREE.Vector3();
+  private shadowDir = new THREE.Vector3();
   private shadowEye = new THREE.Vector3();
   private shadowC = new THREE.Vector3();
   private shadowSun = new THREE.Vector3();
@@ -600,6 +603,9 @@ export class Scene {
       uReflLevel: { value: 0 },
       uReflPass: { value: 0 },
       // Sun shadows from the detail layer (shadows.ts).
+      uShadowFar: { value: null },
+      uShadowFarMat: { value: new THREE.Matrix4() },
+      uShadowFarOff: { value: 0 },
       uShadowMap: { value: null },
       uShadowMat: { value: new THREE.Matrix4() },
       uShadowOn: { value: 0 },
@@ -1220,6 +1226,15 @@ export class Scene {
   private renderShadows(eye: [number, number, number]) {
     const u = this.uniforms, sk = this.sky;
     u.uShadowOn.value = 0;
+    // The first governor downgrade keeps the full near map but drops
+    // the distant pass. Release it even when the sun has already set.
+    const distant = this.shadowSize >= 2048 && this.shadowEvery === 1;
+    if (!distant && this.farShadow) {
+      this.farShadow.dispose();
+      this.farShadow = null;
+      u.uShadowFar.value = null;
+      u.uShadowFarOff.value = 0;
+    }
     if (this.shadowSize <= 0 || !this.layers.children.length) return;
     const sunNow = u.uSun.value as THREE.Vector3;
     const below = this.groundAt(eye[0], eye[2]) ?? this.level;
@@ -1230,15 +1245,15 @@ export class Scene {
     if (!this.shadow) this.shadow = new SunShadow(this.shadowSize);
     const s = this.shadow;
     s.resize(this.shadowSize);
-    // Normally redraw every moving frame for even pacing. Lowest (4/6)
-    // used to drop shadows altogether. Reuse its world-space map in motion
-    // too, except on a camera jump where it no longer covers the view.
+    // The first downgrade must not increase near redraws when dropping
+    // the far map. Keep the same movement threshold on that rung.
+    const high = s.size >= 2048;
     const reuse = this.camStill || (this.shadowEvery >= 4 && this.shadowEye.distanceToSquared(this.eyePos()) < (s.radius * 0.25) ** 2);
-    if (!s.stale && reuse && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
+    if (!high && !s.stale && reuse && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
       u.uShadowOn.value = on;
       return;
     }
-    this.shadowEye.fromArray(eye);
+
     // The sun as drawn moves on only once it's turned 0.05°: in between, the
     // map can stay as it is (render skips the pass when nothing changed).
     if (this.shadowSun.dot(sunNow) < SUN_HOLD) this.shadowSun.copy(sunNow);
@@ -1252,17 +1267,33 @@ export class Scene {
     const ahead = Math.min(d, R * 0.75);
     const cx = eye[0] + f[0] * ahead, cz = eye[2] + f[1] * ahead;
     const c = this.shadowC.set(cx, Math.max(this.groundAt(cx, cz) ?? this.level, this.level) * this.exag, cz);
-    s.place(c, sun, R);
+
     // What else the casters' shaders read: the eye (fade rings), the ground map, exaggeration.
     const extra = Math.round(eye[0] / 4) * 73856093 ^ Math.round(eye[1] / 4) * 19349663 ^ Math.round(eye[2] / 4) * 83492791
       ^ (this.groundMap?.version ?? 0) * 2654435761 ^ Math.round(this.exag * 100);
+    const far = distant ? (this.farShadow ??= new FarShadow()) : null;
+    if (far) {
+      const terrain = (this.groundMap?.terrainVersion ?? 0) * 2654435761 ^ Math.round(this.exag * 100);
+      far.update(this.renderer, this.layers, terrain, c, sun, this.eyePos());
+      u.uShadowFar.value = far.texture;
+      (u.uShadowFarMat.value as THREE.Matrix4).copy(far.matrix);
+      u.uShadowFarOff.value = far.texel;
+    }
+    u.uShadowOn.value = on;
+    const nearDue = !high || (far ? far.nearDue() : ++this.shadowFrame % 3 === 0);
+    if (!nearDue && !s.stale && s.radius === R &&
+        this.shadowEye.distanceToSquared(this.eyePos()) < (R * 0.04) ** 2 &&
+        this.shadowDir.dot(sun) > 0.99996 && this.shadowCentre.distanceToSquared(c) < (R * 0.04) ** 2) return;
+    this.shadowEye.fromArray(eye);
+    this.shadowDir.copy(sun);
+    this.shadowCentre.copy(c);
+    s.place(c, sun, R);
     if (s.render(this.renderer, this.layers, extra)) {
       u.uShadowMap.value = s.texture;
       (u.uShadowMat.value as THREE.Matrix4).copy(s.matrix);
       u.uShadowTexel.value = 1 / s.size;
       u.uShadowOff.value = s.texel;
     }
-    u.uShadowOn.value = on;
   }
 
   /** Draw the scene mirrored in the water plane in view (reflection.ts), for
@@ -1600,7 +1631,8 @@ export class Scene {
         // The LOD surface shifts a little as the eye moves: redraw in steps.
         const c = this.clip;
         const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
-        this.groundMap.update(`${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}|${lodSig}`, [this.far.heightGroup, this.heightWindow]);
+        const terrain = `${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}`;
+        this.groundMap.update(`${terrain}|${lodSig}`, [this.far.heightGroup, this.heightWindow], terrain);
       }
     }
     if (this.nearOn) this.updateSoftElev();
@@ -1703,6 +1735,7 @@ export class Scene {
     this.post?.dispose();
     this.reflection?.dispose();
     this.shadow?.dispose();
+    this.farShadow?.dispose();
     this.renderer.dispose();
   }
 }

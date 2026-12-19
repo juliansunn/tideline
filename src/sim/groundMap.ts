@@ -63,6 +63,10 @@ export class GroundMap {
   private frame = 0;
   /** Bumped on every redraw (what reads the map may need redrawing too). */
   version = 0;
+  /** Distant shadows tolerate small clipmap shifts. Only invalidate them
+   * when new terrain has actually reached the GPU. */
+  private terrainSig = '';
+  terrainVersion = 0;
   /** Shared with every material that reads (or draws) the map. */
   readonly uniforms: { uGround: THREE.IUniform; uGMap: THREE.IUniform<THREE.Vector3>; uGOn: THREE.IUniform; uGSize: THREE.IUniform };
 
@@ -99,7 +103,7 @@ export class GroundMap {
   /** Redraw from parts (moved into this map's scene for the pass) when the
    *  placement or what they draw (sig) changed; at most every other frame
    *  while it keeps changing. Returns whether it drew. */
-  update(sig: string, parts: THREE.Object3D[]) {
+  update(sig: string, parts: THREE.Object3D[], terrain = sig) {
     this.frame++;
     if (!this.on || !this.rt || !this.placed) return false;
     const key = sig + '|' + this.placed.join(',');
@@ -116,6 +120,10 @@ export class GroundMap {
     this.renderer.setRenderTarget(prev);
     this.uniforms.uGOn.value = 1;
     this.version++;
+    if (this.terrainSig !== terrain) {
+      this.terrainSig = terrain;
+      this.terrainVersion++;
+    }
     return true;
   }
 

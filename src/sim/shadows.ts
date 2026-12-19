@@ -1,5 +1,5 @@
 // Sun shadows from the 3D detail (buildings, bridges, trees) onto everything
-// near the eye: one orthographic depth map along the key light, centred ahead
+// near the eye: orthographic depth maps along the key light, centred ahead
 // of the eye and snapped to its own texels so it doesn't shimmer as the eye
 // moves. The terrain's own shadows are baked (lighting.ts); this adds what the
 // heightmap can't know about. Casters draw with their own vertex shaders (the
@@ -64,7 +64,7 @@ export class SunShadow {
   private readonly up = new THREE.Vector3();
   private readonly look = new THREE.Matrix4();
 
-  constructor(public size: number) {
+  constructor(public size: number, private readonly cacheTreeDensity = false) {
     this.rt = SunShadow.target(size);
   }
 
@@ -142,7 +142,12 @@ export class SunShadow {
       list.push(m);
       const w = m.matrixWorld.elements;
       key = mix(mix(mix(mix(mix(key, m.id), w[12] * 10), w[13] * 10), w[14] * 10), w[0] * 1e3 + w[2] * 1e4);
-      key = mix(key, (g as THREE.InstancedBufferGeometry).instanceCount ?? 0);
+      // Tree thinning varies by a few instances on every pan frame. Far
+      // shadows refresh it at the eye threshold. Still track tile replacement,
+      // visibility, fade and changes between coarse and full tree geometry.
+      if (!this.cacheTreeDensity || !g.userData.full) {
+        key = mix(key, (g as THREE.InstancedBufferGeometry).instanceCount ?? 0);
+      }
       key = mix(key, g.drawRange.start); // tree level changed
       const u = (m.material as THREE.RawShaderMaterial).uniforms;
       if (u?.uFade) key = mix(key, u.uFade.value * 100);
@@ -180,5 +185,47 @@ export class SunShadow {
 
   dispose() {
     this.rt.dispose();
+  }
+}
+
+/** High quality only. Coarse coverage to the edge of the detail layer.
+ * Keep the last projection AND texture between updates. A jump or time
+ * lapse can invalidate the projection before the next scheduled refresh. */
+export class FarShadow extends SunShadow {
+  static readonly radiusM = 4000;
+  private centre = new THREE.Vector3();
+  private light = new THREE.Vector3();
+  private age = 0;
+  private eye = new THREE.Vector3();
+
+  // The maps are world-space. During small camera moves reuse the near
+  // projection for two frames, reserving a different frame for distant work.
+  // Large moves, zoom changes and lighting changes bypass this schedule.
+  nearDue() {
+    return this.age % 3 === 0;
+  }
+
+  constructor() {
+    super(1024, true);
+  }
+
+  update(renderer: THREE.WebGLRenderer, root: THREE.Object3D, terrain: number,
+         centre: THREE.Vector3, sun: THREE.Vector3, eye = centre) {
+    const moved = this.centre.distanceToSquared(centre);
+    const light = this.light.dot(sun);
+    const jump = this.stale || moved >= 400 ** 2 || light < 0.99996;
+    if (!jump && ++this.age <= 12) return;
+    this.age = 1;
+    // Small camera moves only change the eye-dependent detail fades. Hold
+    // the projection until the view moves ~12 far texels or the sun turns
+    // 0.25 degrees. render still checks terrain and caster changes each poll.
+    if (jump || moved >= 96 ** 2 || light < 0.99999048 || this.eye.distanceToSquared(eye) >= 96 ** 2) {
+      this.centre.copy(centre);
+      this.light.copy(sun);
+      this.eye.copy(eye);
+      this.place(centre, sun, FarShadow.radiusM);
+      this.invalidate();
+    }
+    this.render(renderer, root, terrain);
   }
 }
