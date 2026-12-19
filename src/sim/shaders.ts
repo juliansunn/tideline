@@ -320,6 +320,7 @@ vec3 sunGlow(vec3 r) {
   float mu = clamp(dot(r, uSunDisc), -1.0, 1.0);
   float p = 0.0784 / (1.5184 - 1.44 * mu);
   vec3 c = sunWarm() * (p * sqrt(p) * uHaze.w);
+  if (uGlow.r == 0.0) return c; // skyState's twilight tint is zero by day
   vec2 h = uSunDisc.xz / max(length(uSunDisc.xz), 1e-4);
   float az = max(dot(r.xz / max(length(r.xz), 1e-4), h), 0.0);
   float y = max(r.y, 0.0);
@@ -377,6 +378,9 @@ float opticalDepth(vec3 pos) {
 float hazeAt(vec3 pos) { return (1.0 - exp(-opticalDepth(pos))) * 0.9; }
 vec3 hazeColor(vec3 pos) { return skyLight(normalize(pos - uEye)); }
 vec3 aerialPerspective(vec3 col, vec3 pos, float edge) {
+  // No extinction or in-scatter in front of the fog, except at world edges.
+  vec3 toPos = pos - uEye;
+  if (edge == 0.0 && dot(toPos, toPos) <= uFogNear * uFogNear) return col;
   float tau = opticalDepth(pos);
   vec3 ray = normalize(pos - uEye);
   float mu = dot(ray, uSunDisc);
@@ -391,8 +395,6 @@ vec3 aerialPerspective(vec3 col, vec3 pos, float edge) {
 }
 // Mean square slope of wind-roughened water (Cox & Munk), wind in m/s.
 float windSlope2(vec2 wind) { return 0.003 + 0.00512 * min(length(wind), 15.0); }
-// Near mesh only: its own wave and chop normals carry the resolved detail.
-float waterSlope2(float foot) { return mix(0.001, windSlope2(uWind), smoothstep(0.3, 6.0, foot)); }
 // The key light's glitter on water: a Beckmann lobe over the slopes s2 the
 // normal n doesn't carry, so the far sea shows a path of light toward the
 // sun that widens with the wind. Per unit key light, unclamped: the post pass
@@ -1050,7 +1052,7 @@ void main() {
   vec3 albedo;
   vec3 photo = vec3(0.0);
   if (uUseImagery) {
-    photo = closeUp(vPos.xz, texture(uImagery, vUV).rgb);
+    photo = closeUp(vPos.xz, uImagery, vUV);
     vec3 img = liftShadows(photo);
     // Steep faces: imagery is smeared there, so rock instead (rockFace).
     albedo = rockFace(vPos, n, img, length(uEye - vPos));
@@ -1257,19 +1259,6 @@ out highp vec4 fragColor;
 // Mean square slope of the chop's normal tilt (vnoiseSlope * CHOP), per unit
 // amplitude: E|vnoiseSlope|^2 ~ 0.30 for uniform lattice values, times CHOP^2.
 const float CHOP_S2 = 0.114;
-// Roughness for the mesh's shading: the slopes its normals no longer carry
-// (chop faded past a pixel, chopS2) on top of the far sea's, handing over to
-// exactly the far sea's by the time the mesh's own normals are flattened
-// (foot 6-40 m below), so where aerialOcean takes over (the window edge, or
-// high up) the two agree.
-// TODO(#50): farSlope2 is aerialOcean's roughness for now (waterSlope2); swap
-// in the shared far-water function from #50 when it lands.
-float farSlope2(float foot) { return waterSlope2(foot); }
-float meshSlope2(float foot, float chopS2) {
-  float far = farSlope2(foot);
-  return max(far, mix(0.001 + chopS2, far, smoothstep(8.0, 40.0, foot)));
-}
-
 void main() {
   if (any(lessThan(vUV, vec2(0.0))) || any(greaterThan(vUV, vec2(1.0)))) discard;
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
@@ -1337,26 +1326,31 @@ void main() {
   float chop2 = 1.0 - smoothstep(0.5, 2.1, foot);
   // Offshore wind leaves the breaking faces glassy; onshore wind chops them up.
   float chopAmp = (0.08 + uChop) * (1.0 - 0.75 * clamp(s.off, 0.0, 1.0) + 1.2 * clamp(-s.off, 0.0, 1.0));
+  vec2 ocean = xz + uOceanOffset;
+  vec2 chop = vec2(0.0);
   if (chop1 > 0.0) {
-    vec2 p1 = xz * 0.11 - drift * uTime * 0.9;
+    vec2 p1 = ocean * 0.11 - drift * uTime * 0.9;
     vec2 g = vnoiseSlope(p1) * CHOP * chop1;
     if (chop2 > 0.0) {
-      vec2 p2 = xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
+      vec2 p2 = ocean * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
       g += 0.5 * vnoiseSlope(p2) * CHOP * chop2;
     }
-    n = normalize(n + vec3(g.x, 0.0, g.y) * chopAmp);
+    chop = g * chopAmp;
   }
   float chopS2 = CHOP_S2 * chopAmp * chopAmp * ((1.0 - chop1 * chop1) + 0.25 * (1.0 - chop2 * chop2));
-  // Seen at a slant, a rough patch shows mostly the facets that face the eye
-  // (the rest are hidden behind crests), so it mirrors higher, darker sky than
-  // a flat one. Keep that lean where the chop is too fine to draw, or the sea
-  // turns pale beyond it; gone by the hand-over to the far sea (as meshSlope2).
-  vec2 toEye = V.xz / max(length(V.xz), 1e-4);
-  n = normalize(n + vec3(toEye.x, 0.0, toEye.y) * sqrt(chopS2) * 0.5 * (1.0 - smoothstep(8.0, 40.0, foot)));
-  // From far away a pixel averages many wave facets, which flattens the
-  // mean normal; without this the exaggerated swell reflects too much sky
-  // and the sea reads pale next to the horizon rings.
-  n = normalize(mix(n, vec3(0.0, 1.0, 0.0), smoothstep(6.0, 40.0, foot)));
+  // Hand the chop to the shared wind spectrum as its small octaves fade.
+  // Its roughness already accounts for facets facing the eye at grazing
+  // angles (waterShade). Leaning the normal toward the eye too made a dark
+  // band at sunset. The much longer swell can still ride underneath.
+  float s2 = 0.001 + chopS2;
+  if (foot > 0.5) {
+    vec4 water = farWater(ocean, foot, uWind);
+    float k = smoothstep(0.5, 5.5, foot);
+    chop = mix(chop, water.xz / water.y, k);
+    s2 = mix(s2, water.w, k);
+    n = mix(n, vec3(0.0, 1.0, 0.0), smoothstep(6.0, 40.0, foot));
+  }
+  n = normalize(n + vec3(chop.x, 0.0, chop.y));
   // Raindrop rings.
   if (uRain > 0.02 && detailFade > 0.0) {
     vec2 rc = xz / 1.6;
@@ -1374,14 +1368,17 @@ void main() {
   float ndl = max(dot(n, uSun), 0.0);
   body *= uAmbient * 1.1 + uSunColor * (0.35 + 0.55 * ndl);
   float crest = clamp(s.crest * 0.5 + 0.5, 0.0, 1.0);
-  body *= 0.6 + 0.8 * crest; // stylised: lit crests, dark troughs, so swell lines read from afar
+  // Strong crest tint helps read the surf, but paints parallel stripes
+  // across open water from above. Let slope and glitter carry distant swell.
+  float tint = 1.0 - smoothstep(80.0, 650.0, dist) * smoothstep(8.0, 20.0, depth);
+  body *= 1.0 + tint * 0.8 * (crest - 0.5);
   body += vec3(0.03, 0.08, 0.12) * uNight * (0.4 + 1.2 * crest); // keep the swell readable at night
   float through = pow(max(dot(-V, uSun) * 0.5 + 0.5, 0.0), 2.0);
   // Light through thin water: crests and the curling lip glow green-blue.
-  body += vec3(0.05, 0.45, 0.38) * (uSunColor + uAmbient * 0.5) * (pow(crest, 3.0) * (0.25 + 0.75 * through) * (0.3 + s.surf) + s.lip * 0.6);
+  body += vec3(0.05, 0.45, 0.38) * (uSunColor + uAmbient * 0.5) * (tint * pow(crest, 3.0) * (0.25 + 0.75 * through) * (0.3 + s.surf) + s.lip * 0.6);
 
   float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-  vec3 col = waterShade(body, n, V, meshSlope2(foot, chopS2), vPos, foot, uLevel);
+  vec3 col = waterShade(body, n, V, s2, vPos, foot, uLevel);
 
   // Skip procedural foam only when every source is zero. With no surf
   // the shoreline lace reaches 15 cm and whitecaps start at steepness 0.075.

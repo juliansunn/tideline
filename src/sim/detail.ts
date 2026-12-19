@@ -152,15 +152,19 @@ uniform vec2 uFadeR;
 uniform float uFade;
 uniform vec2 uQ; // position, facade: shorts to metres (1 when floats)
 out vec3 vPos;
-out vec3 vN;
+flat out vec3 vN;
 out vec3 vCol;
 out vec2 vFacade;
 out vec2 vRoofUv;
-out float vLook;
+flat out float vLook;
 flat out float vSeed;
 void main() {
   vRoofUv = aRoofUv;
   vec4 a = modelMatrix * vec4(aAnchor.x, 0.0, aAnchor.y, 1.0);
+  // Tiles straddle the fade radius. Reject whole footprints before the
+  // four ground-map reads per vertex (also in both shadow passes).
+  float r = length(a.xz - uEye.xz), rw = uFadeR.y - uFadeR.x;
+  if (r >= uFadeR.y) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   vSeed = hash(aAnchor * 0.731 + 17.3); // one per building (its anchor corner)
   float g = mapGround(a.xz, aGround);
   // No dither anywhere: a building going away settles into the ground (its
@@ -171,7 +175,6 @@ void main() {
   // newly arrived tile); each time after easing into the photo's look.
   float dist = max(1.0, length(vec3(a.x, g * uExag, a.z) - uEye));
   float px = abs(aSize) / (uPixelAngle * dist);
-  float r = length(a.xz - uEye.xz), rw = uFadeR.y - uFadeR.x;
   // First it takes on the photo's look (vLook → 0: see FAR_LOOK), then it goes.
   vLook = smoothstep(2.0, 7.0, px) * (1.0 - smoothstep(uFadeR.x - rw, uFadeR.x, r)) * smoothstep(0.5, 1.0, uFade);
   float keep = smoothstep(0.6, 1.6, px);
@@ -219,12 +222,12 @@ vec3 litColor(vec3 albedo, vec3 n, float sh) {
 // the facade glows with that share's average instead of a per-pixel coin toss.
 const BUILDING_FS = /* glsl */ `${COMMON}
 in vec3 vPos;
-in vec3 vN;
+flat in vec3 vN;
 in vec3 vCol;
 in vec2 vFacade;
 flat in vec4 vStyle;
 in vec2 vRoofUv;
-in float vLook;
+flat in float vLook;
 flat in float vSeed;
 uniform float uLit;
 uniform sampler2D uRoofTex;
@@ -237,16 +240,23 @@ void main() {
   if (!gl_FrontFacing) n = -n;
   vec3 albedo = vCol;
   vec3 far = vCol;
+  vec2 footprint = max(fwidth(vFacade), vec2(0.0001));
   // Roofs (faces looking up) show the aerial photo of themselves (roofAtlas.ts),
   // with the photo's colour cast pulled towards grey as for roof colours; red tile kept.
   if (uRoofOn > 0.5 && vRoofUv.x >= 0.0 && n.y > 0.45) {
-    vec3 ph = texture(uRoofTex, vRoofUv).rgb * 1.25;
+    far = texture(uRoofTex, vRoofUv).rgb;
+    vec3 ph = far * 1.25;
     float L = dot(ph, vec3(0.2126, 0.7152, 0.0722));
     if (!(ph.r > ph.g * 1.35 && ph.r > ph.b * 1.5)) ph = mix(vec3(L), ph, 0.7);
-    far = texture(uRoofTex, vRoofUv).rgb;
     albedo = ph;
   }
-  float sh = sunShadow(vPos, n);
+  // At the far end of the fade only the photo and night lights remain.
+  if (vLook == 0.0 && uNight <= 0.01) {
+    fragColor = vec4(aerialPerspective(farLook(far), vPos, 0.0), 1.0);
+    return;
+  }
+  // Back-lit walls can still reflect the sun through their glazing.
+  float sh = vFacade.x >= 0.0 || dot(n, uSun) > 0.0 ? sunShadow(vPos, n) : 1.0;
   vec3 glowC = vec3(0.0);
   vec3 spec = vec3(0.0);
   float day = smoothstep(-0.08, 0.04, uSunDisc.y);
@@ -267,7 +277,6 @@ void main() {
   float floorH = max(2.5, vStyle.z * 0.1);
   float bay = kind == 0.0 ? 4.4 : kind == 4.0 ? 6.0 : kind == 2.0 ? 2.4 : 3.2;
   vec2 cell = vFacade / vec2(bay, floorH);
-  vec2 footprint = max(fwidth(vFacade), vec2(0.0001));
   vec2 px = footprint / vec2(bay, floorH);
   if (vFacade.x >= 0.0) {
     // Contact shadow at the foundation, including exposed downhill walls.
@@ -369,8 +378,9 @@ void main() {
       glowC = mix(average, tint * on, aa) * win * uNight * 0.9;
     }
   }
-  vec3 col = mix(farLook(far), litColor(albedo, n, sh) + spec, vLook) + glowC;
-  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
+  vec3 col = litColor(albedo, n, sh) + spec;
+  if (vLook < 1.0) col = mix(farLook(far), col, vLook);
+  fragColor = vec4(aerialPerspective(col + glowC, vPos, 0.0), 1.0);
 }`;
 
 // Streetlights (detailBuild.ts lampsOf): aLamp = (x, ground, z, code), code
@@ -533,12 +543,19 @@ uniform float uRise;
 uniform float uFade;
 out vec3 vPos;
 out vec3 vN;
-out vec3 vCol;
-out vec3 vFar;
+flat out vec3 vCol;
+flat out vec3 vFar;
 out vec4 vCrown;
-out float vLook;
+flat out float vLook;
 void main() {
   vec4 base = modelMatrix * vec4(aInst.x, 0.0, aInst.z, 1.0);
+  // Horizontal distance is a lower bound on dist. A rank already
+  // thinned out here cannot survive after the ground-map lookup.
+  float r = length(base.xz - uEye.xz), rw = uFadeR.y - uFadeR.x;
+  if (r >= uFadeR.y || (aRank >= ${THIN_MIN.toFixed(2)} && aRank * r >= uThinD)) {
+    gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+    return;
+  }
   float g = mapGround(base.xz, aInst.y);
   // Raised sea (what-if): trees it covers are gone.
   if (uRise > 0.0 && g < uLevel) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
@@ -548,7 +565,6 @@ void main() {
   float grow = min(1.6, inversesqrt(share));
   float keep = clamp((share - aRank) / ${THIN_RAMP.toFixed(2)}, 0.0, 1.0);
   float px = aInst.w * aShape.z * 0.7 * grow / (uPixelAngle * dist);
-  float r = length(base.xz - uEye.xz), rw = uFadeR.y - uFadeR.x;
   // Keep distant trees close to the photo. Near the eye, bring shading
   // in as the crown grows so full-size trees never appear as flat cutouts.
   vLook = smoothstep(2.0, 7.0, px) * (1.0 - smoothstep(uFadeR.x - rw, uFadeR.x, r)) * smoothstep(0.10, 0.65, uFade);
@@ -580,10 +596,10 @@ void main() {
 const TREE_FS = /* glsl */ `${COMMON}
 in vec3 vPos;
 in vec3 vN;
-in vec3 vCol;
-in vec3 vFar;
+flat in vec3 vCol;
+flat in vec3 vFar;
 in vec4 vCrown;
-in float vLook;
+flat in float vLook;
 out highp vec4 fragColor;
 ${LIT}
 // Interpolate between horizontal slices so the pattern doesn't stretch
@@ -594,8 +610,13 @@ float foliage(vec3 p) {
   return mix(vnoise(q), vnoise(q + shift), smoothstep(0.0, 1.0, fract(p.y))) - 0.5;
 }
 void main() {
+  if (vLook == 0.0) {
+    fragColor = vec4(aerialPerspective(farLook(vFar) * rainDarkening(1.0), vPos, 0.0), 1.0);
+    return;
+  }
   vec3 nt = normalize(vN);
-  float sh = sunShadow(vPos, nt);
+  // Both diffuse and wet highlights multiply shadow by the cosine.
+  float sh = dot(nt, uSun) > 0.0 ? sunShadow(vPos, nt) : 1.0;
   vec3 nearCol = litColor(vCol, nt, sh);
   float px = length(uEye - vPos) * uPixelAngle;
   if (vCrown.w > 0.5 && px < 0.48 && uReflPass < 0.5) {
@@ -608,8 +629,8 @@ void main() {
     float top = smoothstep(-0.15, 0.75, nt.y) * fade;
     nearCol += uRain * top * (0.055 + 0.06 * bunch) * (uAmbient + uSunColor * sh * max(dot(nt, uSun), 0.0));
   }
-  vec3 col = mix(farLook(vFar), nearCol, vLook) * rainDarkening(1.0);
-  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
+  if (vLook < 1.0) nearCol = mix(farLook(vFar), nearCol, vLook);
+  fragColor = vec4(aerialPerspective(nearCol * rainDarkening(1.0), vPos, 0.0), 1.0);
 }`;
 
 /** Trunk (brown) + crown (white, tinted per instance) as one geometry with vertex colours. */
@@ -1001,6 +1022,7 @@ export class Detail {
     if (out.buildings) {
       const g = new THREE.BufferGeometry();
       const b = out.buildings;
+      g.setIndex(new THREE.BufferAttribute(b.index, 1));
       g.setAttribute('position', new THREE.BufferAttribute(b.position, 3));
       g.setAttribute('normal', new THREE.BufferAttribute(b.normal, 3, true));
       // (three's Float16BufferAttribute would copy the array first)

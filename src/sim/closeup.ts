@@ -49,31 +49,37 @@ uniform vec4 uCloseMap1;
 uniform vec4 uCloseSlot0; // slot of that tile (x0 mod n, y0 mod n), n, texels per tile
 uniform vec4 uCloseSlot1;
 uniform vec2 uCloseW;     // per level: fades with the eye's range, so a level doesn't switch on as a block
-vec3 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, float lw, vec2 xz, vec3 base) {
-  if (sl.z < 1.0 || lw <= 0.0) return base;
+// RGB and coverage, including missing (black) pixels. Atlases have no mipmaps.
+vec4 closeLevel(sampler2D atlas, sampler2D fadeTex, vec4 m, vec4 sl, float lw, vec2 xz, vec2 dx, vec2 dy) {
+  if (sl.z < 1.0 || lw <= 0.0) return vec4(0.0);
   vec2 t = (xz - m.xy) * m.zw;               // tiles from the level's corner
-  if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, vec2(sl.z)))) return base;
-  vec2 cell = floor(t);
-  vec2 slot = mod(cell + sl.xy, sl.z);
+  vec2 e = min(t, vec2(sl.z) - t);
+  float edge = min(e.x, e.y);
+  // Skip even the fade lookup once the level is too fine to see.
+  float tpp = max(length(dx * m.zw), length(dy * m.zw)) * sl.w;
+  if (edge <= 0.0 || tpp >= 3.0) return vec4(0.0);
+  vec2 slot = floor(t) + sl.xy;
+  slot -= step(vec2(sl.z), slot) * sl.z; // wraps at most once
   float f = texelFetch(fadeTex, ivec2(slot), 0).r;
-  if (f <= 0.0) return base;
-  // Magnified only: texels per screen pixel under ~1.5, fading out by 3.
-  vec2 tex = t * sl.w;
-  float tpp = max(length(dFdx(tex)), length(dFdy(tex)));
+  if (f <= 0.0) return vec4(0.0);
   float w = f * lw * (1.0 - smoothstep(1.5, 3.0, tpp));
   // Feather the level's outer tile so its edge doesn't show.
-  vec2 e = min(t, vec2(sl.z) - t);
-  w *= smoothstep(0.0, 0.6, min(e.x, e.y));
-  if (w <= 0.0) return base;
+  w *= smoothstep(0.0, 0.6, edge);
   vec2 f2 = clamp(fract(t), 0.5 / sl.w, 1.0 - 0.5 / sl.w); // stay inside the slot
-  vec3 c = texture(atlas, (slot + f2) / sl.z).rgb;
-  // Missing (black) pixels: keep the base.
+  vec3 c = textureLod(atlas, (slot + f2) / sl.z, 0.0).rgb;
   w *= smoothstep(0.015, 0.05, max(c.r, max(c.g, c.b)));
-  return mix(base, c, w);
+  return vec4(c, w);
 }
-vec3 closeUp(vec2 xz, vec3 base) {
-  base = closeLevel(uClose0, uCloseFade0, uCloseMap0, uCloseSlot0, uCloseW.x, xz, base);
-  return closeLevel(uClose1, uCloseFade1, uCloseMap1, uCloseSlot1, uCloseW.y, xz, base);
+vec3 closeUp(vec2 xz, sampler2D imagery, vec2 uv) {
+  // Take derivatives before adjacent pixels can pick different levels.
+  vec2 dx = dFdx(xz), dy = dFdy(xz), du = dFdx(uv), dv = dFdy(uv);
+  // Finest first: only fetch coarser photos where they contribute (#54).
+  vec4 fine = closeLevel(uClose1, uCloseFade1, uCloseMap1, uCloseSlot1, uCloseW.y, xz, dx, dy);
+  if (fine.a >= 1.0) return fine.rgb;
+  vec4 near = closeLevel(uClose0, uCloseFade0, uCloseMap0, uCloseSlot0, uCloseW.x, xz, dx, dy);
+  vec3 base = near.rgb;
+  if (near.a < 1.0) base = mix(textureGrad(imagery, uv, du, dv).rgb, near.rgb, near.a);
+  return mix(base, fine.rgb, fine.a);
 }
 `;
 

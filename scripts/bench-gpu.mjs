@@ -75,12 +75,12 @@ try {
       const patches = {
         'tflat': [/(if \(tileHidden\(vUV, gl_FragCoord\.xy\)\) discard;)/, '$1\n  fragColor = vec4(0.3, 0.4, 0.3, 1.0); return;'],
         'tnoshadow': ['lt.r * sunShadow(vPos, n)', 'lt.r'],
-        'tnoclose': ['closeUp(vPos.xz, texture(uImagery, vUV).rgb)', 'texture(uImagery, vUV).rgb'],
+        'tnoclose': ['closeUp(vPos.xz, uImagery, vUV)', 'texture(uImagery, vUV).rgb'],
         'tnorock': ['albedo = rockFace(vPos, n, img, length(uEye - vPos));', 'albedo = img;'],
         'tnofog': ['fragColor = vec4(applyFog(col, vPos), 1.0);', 'fragColor = vec4(col, 1.0);'],
         'tnoinland': ['* inlandAt(vUV);', '* 0.0;'],
         'tnonormal': ['vec3 n = normalize(vec3(-dx, 1.0, -dz));', 'vec3 n = vec3(0.0, 1.0, 0.0);'],
-        'tnoimg': ['photo = closeUp(vPos.xz, texture(uImagery, vUV).rgb);', 'photo = vec3(0.4);'],
+        'tnoimg': ['photo = closeUp(vPos.xz, uImagery, vUV);', 'photo = vec3(0.4);'],
       };
       const vpatches = {
         'tvfog': [/void main\(\) \{/, 'out vec3 vFogA; out vec3 vFogT;\nvoid main() {', /(gl_Position = projectionMatrix \* modelViewMatrix \* vec4\(pos, 1\.0\);)/,

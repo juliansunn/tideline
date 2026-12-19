@@ -103,3 +103,84 @@ Still open: about 1.5 ms of headroom at 3024 × 1890 is thin for larger
 windows or external displays. Next candidates are MSAA at DPR 2 (2.4 ms, a
 visible change), the close-up imagery reads and tree fill. Physical phone
 verification is pending.
+
+## Ground and detail shaders, 19 December 2026
+
+Compared with `51e95f5` on the same Santa Cruz pan. The four-read
+ground normal measurement predates #59. The desktop baseline already
+samples one slope texture per pixel. These changes reduce other work.
+
+- The finest available photo is sampled first. Full coverage skips the
+  coarser photo and base image. The base uses explicit UV derivatives
+  across level boundaries. Missing or black imagery still falls through.
+- A streamed elevation edit updates slopes only in the affected rectangle
+  plus one texel on each side. A 960 × 640 interior tile writes 617,604
+  slope texels instead of 5,529,600. This saves work during streaming.
+- Trees and buildings reject fully faded geometry before sampling ground
+  height. The shaders skip lighting where only the photo contributes and
+  skip shadow taps on surfaces where the result cannot affect the colour.
+- Each wall, parapet side and rooftop box face uses four vertices and six
+  indices. The main and shadow passes can reuse transformed corners.
+
+### Image and geometry checks
+
+At 1,500 m and 600 m camera distance, switching just the shader programs
+between synchronous draws of the same scene changed 37 and 51 pixels
+respectively by more than two RGB levels out of 5,715,360. I saw no change
+to streets, roofs or canopy coverage. Separately, expanding the new indices
+on four z14 OSM/Overture tiles reproduced every previous triangle attribute
+exactly, including normals and atlas UVs. The four tiles were 2638/6378,
+4932/9786, 7776/6278 and 8414/5384 with a flat 10 m test grid. Combined
+building vertices fell from 1,930,851 to 1,483,209 (−23.2%). Packed arrays
+including indices fell from 83.7 to 72.0 MB (−14.0%).
+
+### Timing
+
+Local production builds, Chrome Metal, 1512 × 945 CSS pixels, DPR 2,
+vsync disabled. Two independent browsers ran the same four five-second
+High pans concurrently to sustain GPU load. Both compete for one GPU,
+so small differences in these runs have limited predictive value.
+
+| Under load | FPS range | p50 ms | p95 ms | Worst ms | Frames over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Main | 35.9–36.4 | 27.5–28.3 | 44.7–47.0 | 63.2 | 7 |
+| Updated | 36.3–36.7 | 27.0–27.5 | 44.3–46.0 | 55.7 | 6 |
+
+```sh
+# Run both at once for contention, then individually with MODES=auto,high,high.
+BASE=http://localhost:3121 UNCAPPED=1 WHOLE=1 MODES=high,high,high,high node scripts/bench-gpu.mjs &
+BASE=http://localhost:3123 UNCAPPED=1 WHOLE=1 MODES=high,high,high,high node scripts/bench-gpu.mjs &
+wait
+```
+
+In separate solo runs, High was slower on the updated build. Auto picked
+rung 8 at 1814 × 1134 on both builds (159.7 and 157.0 FPS respectively).
+
+| Solo High | FPS | p50 ms | p95 ms | Worst ms |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 70.1–71.1 | 13.9–14.2 | 16.2 | 34.1 |
+| Updated | 67.4–67.8 | 14.7–14.8 | 16.7 | 35.7 |
+
+To control for tile loading, I also swapped the ground, water, tree and
+building shaders in one loaded scene, keeping the indexed geometry and
+shadow passes fixed. Four High pans per version gave overlapping p50s
+(14.6–14.7 ms on main, 14.5–15.0 ms updated). One updated pan had four
+frames over 50 ms, including a 249.1 ms stall. Earlier intermediate builds
+also had isolated 233 ms and 117 ms frames. The cause is unresolved.
+The geometry savings are repeatable. Overall frame-time improvement
+remains unproven and #54 stays open.
+
+### Remaining costs
+
+In a follow-up run, disabling close-up photos gave 11.2 ms p50 and
+flattening normals gave 11.8 ms, bracketed by full draws at 12.5 and
+12.9 ms. Skipping trees gave 12.2 ms and skipping buildings gave
+13.3 ms, bracketed by 12.9 and 14.2 ms. The full scene drifted to
+15.0 ms by the end of the run. That drift makes the building result
+especially uncertain. These are diagnostic omissions only.
+
+```sh
+BASE=http://localhost:3123 UNCAPPED=1 WHOLE=1 \
+  MODES=high,high:tnoclose,high:tnonormal,high,high:trees,high:buildings,high \
+  node scripts/bench-gpu.mjs
+```
