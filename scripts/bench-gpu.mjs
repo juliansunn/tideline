@@ -1,14 +1,26 @@
-// GPU / CPU breakdown of the Santa Cruz pan (#54). Run against a local
-// production build: BASE=http://localhost:3101 node scripts/bench-gpu.mjs
-// Env: W, H (CSS px, default 1512 x 945), DPR (default 2, a Retina laptop),
-// MODES (comma list of auto, high, medium, low or a ladder rung number, each
-// optionally followed by :ablations, e.g. high:noui+noblur; see below; use + between ablations),
-// UNCAPPED=1 (no vsync: FPS shows headroom past 60), SHOT=path.jpg,
-// WHOLE=1 (one timer query per frame: on ANGLE's Metal backend a query reports the
-// GPU time of the command buffers it spans, so per-pass splits overlap; whole frames don't),
-// FINISH=1 (per-pass times from gl.finish() fences instead of timer queries).
-// GPU time comes from EXT_disjoint_timer_query_webgl2, split by render pass
-// (main view, shadow maps, reflection, post, ground maps, other GL work).
+// Santa Cruz pan on a Retina-sized canvas (#54), against a local production
+// build: BASE=http://localhost:3101 node scripts/bench-gpu.mjs
+// Same view and pan as bench-renderer.mjs. Env:
+//   W, H, DPR    canvas in CSS px and pixel ratio (default 1512 x 945 at 2)
+//   MODES        comma list: auto, high, medium, low or a ladder rung, each
+//                optionally with ablations after a colon joined by +, e.g.
+//                high:trees+nobloom. Ablations (in-page, so A/B runs share
+//                one session): trees, buildings, terrain, water, other (skip
+//                those main-view draws); noaa, nobloom, noshadow, norefl,
+//                dpr1, noui, noblur; nodr (no depth resolve), inv (invalidate
+//                the multisampled frame); early / late (buildings and trees
+//                before / with the ground); nograd (ground normals from four
+//                height reads); ground shader parts: tflat, tnoshadow,
+//                tnoclose, tnorock, tnofog, tvfog, tnoinland, tnonormal, tnoimg
+//   UNCAPPED=1   no vsync: FPS and p50 show headroom past 60
+//   WHOLE=1      one timer query per frame. ANGLE's Metal backend reports the
+//                GPU time of whole command buffers, so per-pass queries (the
+//                default) overlap and only compare like with like
+//   FINISH=1     per-pass CPU time between 1-pixel readbacks instead
+//   LOAD_MS      settle time before timing (default 25000)
+//   SHOT, SHOTS  a screenshot after loading / a directory for one per mode
+// Other GPU work on the machine (other browsers, simulators) moves absolute
+// numbers by 2x: interleave A/B modes and compare neighbours.
 import { chromium } from 'playwright-core';
 
 const W = +(process.env.W ?? 1512), H = +(process.env.H ?? 945), DPR = +(process.env.DPR ?? 2);
@@ -205,7 +217,7 @@ try {
       return { mode, rung: e.qualityLevel, buffer: [gl.drawingBufferWidth, gl.drawingBufferHeight],
         fps: Math.round(times.length * 10000 / (last - start)) / 10, p50: +times[times.length >> 1].toFixed(1),
         p95: +times[Math.floor(times.length * .95)].toFixed(1), max: +times.at(-1).toFixed(1), over50: times.filter(t => t > 50).length,
-        cpuMs: +(cpu / frames).toFixed(2), gpuMs: ext ? +total.toFixed(2) : 'n/a', gpu: per, calls };
+        cpuMs: +(cpu / frames).toFixed(2), shadowTexel: s.shadow ? +s.shadow.texel.toFixed(2) : null, gpuMs: ext ? +total.toFixed(2) : 'n/a', gpu: per, calls };
     }, [mode, process.env.FINISH ?? '', process.env.WHOLE ?? '', process.env.SHOTS ?? '']);
     if (process.env.SHOTS) {
       // SHOTS=dir: a still screenshot of each mode (yaw 0, after its shaders link) before timing.
