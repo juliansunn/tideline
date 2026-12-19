@@ -63,16 +63,25 @@ class Diagnostics {
     return `${base} · NOAA tiles ${applied} applied, ${skipped} skipped, ${empty} empty, ${failed} failed`;
   }
 
-  ingest = (e: TapEvent) => this.store.ingest(e);
+  ingest = (e: TapEvent) => { this.store.ingest(e); if (e.k === 'end') this.emit('net'); };
+  /** Startup events for the loading bar (loadProgress.ts): each step's name,
+   *  'frame' for the engine's first frame, 'net' for each finished request. */
+  private listeners = new Set<(event: string, t: number) => void>();
+  private framed = false;
+  on(fn: (event: string, t: number) => void) { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
+  private emit(event: string) { if (this.listeners.size) { const t = performance.now(); for (const fn of this.listeners) fn(event, t); } }
   /** A startup step began (shown with its time since navigation). */
-  step(name: string) { this.store.step(name, performance.now()); }
+  step(name: string) { this.store.step(name, performance.now()); this.emit(name); }
   firstView() {
     if (this.store.firstView !== null) return;
     this.store.firstView = performance.now();
     this.step('First view');
   }
   fallback(from: Provider) { this.store.fallback(from); }
-  frame(dtMs: number, cpuMs: number) { this.store.frame(dtMs, cpuMs, performance.now()); }
+  frame(dtMs: number, cpuMs: number) {
+    this.store.frame(dtMs, cpuMs, performance.now());
+    if (!this.framed) { this.framed = true; this.emit('frame'); }
+  }
 
   /** Around the frame's draw calls. Costs nothing unless the panel is open. */
   gpuBegin(gl: WebGL2RenderingContext) {
