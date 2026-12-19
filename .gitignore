@@ -10,3 +10,4 @@ next-env.d.ts
 check-out/
 .env*.local
 docs/bench/stream/*.jpg
+public/vendor/
