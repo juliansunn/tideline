@@ -257,17 +257,16 @@ export class Scene {
   get quadTerrain() { return this.quadOn ? this.quad : null; }
   /** Wait for the first drawable terrain or the provider timeout. */
   get firstViewReady() { return this.quadTerrain?.firstViewReady ?? this.far?.firstViewReady ?? true; }
-  /** Whether the quadtree preview should start on: ?terrain=quad, or the last choice. */
+  /** Whether the quadtree preview is on: ?terrain=quad (development and
+   *  benches) or the streamed runtime. Not a user choice: the window terrain
+   *  ships until the quadtree matches it (docs/quadtree-terrain.md). */
   static quadWanted() {
     if (typeof window === 'undefined') return false;
-    if (new URLSearchParams(window.location.search).get('runtime') === 'stream') return true;
-    const q = new URLSearchParams(window.location.search).get('terrain');
-    if (q) return q === 'quad';
-    try { return localStorage.getItem('tl-terrain') === 'quad'; } catch { return false; }
+    const q = new URLSearchParams(window.location.search);
+    return q.get('runtime') === 'stream' || q.get('terrain') === 'quad';
   }
   readonly streaming = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('runtime') === 'stream';
   setQuadTerrain(on: boolean) {
-    if (!this.streaming) try { localStorage.setItem('tl-terrain', on ? 'quad' : 'window'); } catch { /* private mode */ }
     if (!this.far) return;
     if (on && !this.quad) {
       const small = Math.min(window.innerWidth, window.innerHeight) < 700;
