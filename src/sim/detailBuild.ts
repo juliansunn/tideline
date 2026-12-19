@@ -12,6 +12,7 @@ import { PbfReader } from 'pbf';
 import { DataUtils, ShapeUtils, Vector2 } from 'three';
 import { CANOPY_PX, canopySpots } from './canopy';
 import { offsetLine, roadStyle } from './roads';
+import { roofProfile } from './roofProfiles';
 import { minRect, type Rect } from './geom';
 import { ABS, BRIDGE, FLAT, PIER, TALLER, packSolids, type Solids, type SolidsInput } from './solids';
 import { maskVector, OpenMask, photoTrees, treeLike } from './treeSpots';
@@ -808,6 +809,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const downtownSF = Math.abs(lon0 + 122.40) < 0.035 && Math.abs(lat0 - 37.79) < 0.03;
   const parents = new Map<unknown, Feature['properties']>();
   const parts = new Map<number, FootprintTags>();
+  const unmeasuredRoofs = new FootprintTags();
   const extras: Feature[] = [];
   if (ovBuildings) for (let i = 0; i < ovBuildings.length; i++) {
     const f = ovBuildings.feature(i), p = f.properties;
@@ -835,7 +837,11 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const layer = ov?.layers.building_part;
   if (layer && layer.extent === vt?.layers.building?.extent) for (let i = 0; i < layer.length; i++) {
     const f = layer.feature(i), p = f.properties;
-    if (p.is_underground || f.type !== 3 || !(Number(p.height) > 0)) continue;
+    if (p.is_underground || f.type !== 3) continue;
+    if (!(Number(p.height) > 0)) {
+      if (p.roof_shape) unmeasuredRoofs.add(f.bbox(), p);
+      continue;
+    }
     const h = Math.round(Number(p.height));
     let index = parts.get(h);
     if (!index) parts.set(h, index = new FootprintTags());
@@ -892,7 +898,8 @@ export function buildTile(inp: BuildInput): BuildOutput {
         const area = Math.abs(ringArea(M.map((p) => ({ x: p.x, y: p.z }))));
         if (inp.lite && !(pk.known && top >= LITE_TALL) && area < LITE_AREA) continue; // would be a pixel or two out there
         const match = (index?: FootprintTags) => index?.match(x0 * ext, y0b * ext, x1 * ext, y1b * ext);
-        const tags = bl === ovBuildings ? f.properties : match(parts.get(Math.round(top))) ?? match(tagged) ?? f.properties;
+        const tags = bl === ovBuildings ? f.properties : match(parts.get(Math.round(top))) ??
+          (top > minH ? match(unmeasuredRoofs) : undefined) ?? match(tagged) ?? f.properties;
         // Keep the gabled elevator wings, replacing the stepped core with its parent.
         if (tags.pyramidPart && tags.roof_shape !== 'gabled') continue;
         const slope = towerSlope(M, tags, minH, top);
@@ -909,13 +916,10 @@ export function buildTile(inp: BuildInput): BuildOutput {
         const shape = tags.roof_shape;
         let pitched: { roof: number[]; gable: number[] } | null = null, eave = 0;
         const rise = Number(tags.roof_height);
-        if (shape === 'pyramidal' && rise >= 10 && rise < top - minH && !poly.holes.length && ring.length <= 60) {
-          const r = minRect(M);
-          eave = top - rise;
-          const cap: number[] = [];
-          for (let k = 1; k < M.length; k++)
-            cap.push(M[k-1].x, eave, M[k-1].z, M[k].x, eave, M[k].z, r.cx, top, r.cz);
-          pitched = { roof: cap, gable: [] };
+        const profile = !tags.pyramid && !poly.holes.length && roofProfile(M, shape, rise, minH, top, !!inp.lite);
+        if (profile) {
+          pitched = profile;
+          eave = profile.eave;
         } else if (!tags.pyramid && !slope && !inp.lite && shape !== 'flat' && !minH && !poly.holes.length && ring.length <= 60 && area >= 25 && area <= (shape ? 1500 : 600) && (shape || !pk.known || top <= 14)) {
           const r = minRect(M);
           if (area / (4 * r.a * r.b) > 0.8 && r.b > 2) {
@@ -946,7 +950,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
           continue;
         }
         let along = 0;
-        for (let k = 0; k < ring.length - 1; k++) {
+        for (let k = 0; y1 > y0 && k < ring.length - 1; k++) {
           const ax = mx(ring[k].x, ext), az = mz(ring[k].y, ext), bx = mx(ring[k + 1].x, ext), bz = mz(ring[k + 1].y, ext);
           quads.push(pos.length / 3);
           const ya = slope?.height(ax, az) ?? y1, yb = slope?.height(bx, bz) ?? y1;
