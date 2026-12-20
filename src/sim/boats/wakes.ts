@@ -13,6 +13,27 @@ export class Wakes {
     uWakeSize: { value: Array.from({ length: MAX_WAKES }, () => new THREE.Vector4()) },
   };
   private near: Vessel[] = [];
+  private tracks = new WeakMap<object, Map<number, { x: number; z: number; t: number; speed: number }>>();
+
+  /** Timetabled traffic can publish speed directly or just stable seeds and
+   * positions. Ignore scrubs and window shifts, which aren't vessel motion. */
+  track(boats: readonly BoatInstance[], time: number, out: Vessel[], fleet: object = this) {
+    const previous = this.tracks.get(fleet);
+    const next = new Map<number, { x: number; z: number; t: number; speed: number }>();
+    for (const b of boats) {
+      const last = previous?.get(b.seed);
+      let speed = b.speed ?? 0;
+      if (b.speed === undefined && last) {
+        const dt = time - last.t;
+        if (dt === 0) speed = last.speed;
+        else if (dt > 0 && dt < 30) speed = Math.hypot(b.x - last.x, b.z - last.z) / dt;
+      }
+      if (speed > 35) speed = 0;
+      next.set(b.seed, { x: b.x, z: b.z, t: time, speed });
+      if (speed > 0.5) out.push({ ...b, speed });
+    }
+    this.tracks.set(fleet, next);
+  }
 
   update(boats: Vessel[], eye: THREE.Vector3, detail: number) {
     const { uWakeCount, uWakeBow, uWakeSize } = this.uniforms;
@@ -47,7 +68,7 @@ float vesselFoam(vec2 xz, float foot) {
     if (aft < -beam || aft > size.z || side > beam * 2.0 + 0.36 * aft) continue;
     float speed = size.y, stern = aft - L;
     float age = max(0.0, stern) / (size.z - L);
-    float fade = (1.0 - smoothstep(0.0, 1.0, age)) * smoothstep(0.5, 1.8, speed);
+    float fade = (1.0 - age) * (1.0 - 0.5 * age) * smoothstep(0.5, 1.8, speed);
     float width = max(0.35, beam * 0.32) + foot * 0.6;
     // Bow sheet curls out to the shoulders, propeller wash widens behind the transom.
     float bow = abs(side - beam * smoothstep(-0.04, 0.24, aft / L));
@@ -56,13 +77,15 @@ float vesselFoam(vec2 xz, float foot) {
     float wash = smoothstep(-0.15, 0.03, stern / L) *
       (1.0 - smoothstep(0.0, width + beam * 0.65 + max(0.0, stern) * 0.075, side));
     // Kelvin half-angle asin(1/3), with secondary crests inside the envelope.
-    float edge = 0.353553 * aft - side;
+    float eddy = vnoise((xz + uOceanOffset) * 0.18 - uTime * 0.07) - 0.5;
+    float edge = 0.353553 * aft - side + eddy * width;
     float band = width + max(0.0, aft) * 0.045;
-    float train = 0.5 + 0.5 * cos(edge * 9.81 / max(1.0, speed * speed) * 3.0);
+    float k = min(2.5, 29.43 / max(1.0, speed * speed));
+    float train = 0.5 + 0.5 * cos(edge * k) * (1.0 - smoothstep(1.0, 3.0, foot * k));
     float arms = smoothstep(0.0, 0.35, aft / L) * (1.0 - smoothstep(0.0, band, abs(edge)))
-      * mix(0.45, 1.0, train) * smoothstep(1.0, 5.0, speed);
+      * mix(0.28, 0.73, train) * smoothstep(1.0, 5.0, speed);
     float froth = mix(vnoise((xz + uOceanOffset) * 0.58 + uTime * 0.18), 0.5, smoothstep(0.7, 3.0, foot));
-    foam = max(foam, fade * max(max(sheet, arms), wash * 0.82) * (0.52 + froth));
+    foam = max(foam, fade * max(max(sheet, arms), wash * 0.82) * (0.32 + froth + 0.28 * eddy));
   }
   return min(foam, 1.0);
 }

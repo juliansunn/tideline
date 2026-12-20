@@ -36,3 +36,13 @@ test('wakes start at the bow, prioritize nearby traffic and clear on stop', () =
   w.update([{ ...boats[0], speed: 0.5 }], eye, 1);
   expect(uWakeCount.value).toBe(0);
 });
+
+test('schedule-driven fleets can produce wakes without a live feed', () => {
+  const wakes = new Wakes(), out: Vessel[] = [];
+  const b = { x: 0, z: 0, type: 'ferry' as const, length: 50, heading: 0, seed: 3 };
+  wakes.track([b], 0, out);
+  wakes.track([{ ...b, z: -12 }], 2, out);
+  wakes.track([{ ...b, z: -4012 }], 3, out); // window moved
+  wakes.track([b], 300, out); // timeline scrub
+  expect(out.map(v => v.speed)).toEqual([6]);
+});

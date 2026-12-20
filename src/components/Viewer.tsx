@@ -280,6 +280,7 @@ function attachWorld(engine: Engine, world: World, on: {
     roads.update();
     boats.enabled = detail.enabled;
     boats.update(engine.qualityRung, traffic.vessels);
+    boats.updateWakes(engine.qualityRung, engine.t);
   };
   const stopFlight = () => rig.cancelMove();
   if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __boats: boats, __roads: roads, __plane: plane, __detail: detail });

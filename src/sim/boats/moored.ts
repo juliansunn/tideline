@@ -72,6 +72,7 @@ export class MooredBoats {
   private disposed = false;
   private heading = NaN;
   private lastTime = 0;
+  private moving: Vessel[] = [];
   private pontoons: THREE.InstancedMesh;
   private mat: THREE.RawShaderMaterial;
   /** What the instances were last written for. */
@@ -100,7 +101,21 @@ export class MooredBoats {
 
   get counts() { return { boats: this.berthed?.stats.drawn ?? 0, pontoons: this.pontoons.count }; }
 
-  update(rung: number, vessels: Vessel[]) {
+  /** Include independent simulation fleets even when there is no live feed. */
+  updateWakes(rung: number, time: number) {
+    const sc = this.scene;
+    const moving = this.moving;
+    moving.length = 0;
+    for (const layer of sc.layers.children) {
+      if (!(layer instanceof BoatFleet) || !layer.visible || layer === this.berthed) continue;
+      if (layer === this.underway) {
+        for (const b of layer.instances) if (b.speed) moving.push(b as Vessel);
+      } else sc.wakes.track(layer.instances, time, moving, layer);
+    }
+    sc.wakes.update(moving, sc.shared.uEye.value as THREE.Vector3, boatDetail(rung));
+  }
+
+  update(rung: number, vessels: Vessel[] = []) {
     const sc = this.scene, eye = sc.shared.uEye.value as THREE.Vector3;
     const far = BOAT_FAR * Math.min(1, Math.max(0.5, sc.thinD / 900));
     const on = this.enabled && eye.y - sc.level * sc.exag < far;
@@ -117,7 +132,6 @@ export class MooredBoats {
     const { berthed, underway } = this;
     if (underway) {
       underway.visible = vessels.length > 0;
-      sc.wakes.update(vessels, eye, detail);
       if (underway.visible) {
         underway.maxDistance = 160_000;
         underway.move(vessels);

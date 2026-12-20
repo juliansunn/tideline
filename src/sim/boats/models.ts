@@ -26,7 +26,7 @@ export type BoatType = (typeof BOAT_TYPES)[number];
  *  type: which model; seed: any integer, picks its colours and proportions;
  *  y: height of the waterline in metres, when not the fleet's water level
  *  (a boat at a fixed pier at low tide, one hauled out). */
-export type BoatInstance = { x: number; z: number; heading: number; length: number; type: BoatType; seed: number; swing?: boolean; y?: number };
+export type BoatInstance = { x: number; z: number; heading: number; length: number; type: BoatType; seed: number; speed?: number; swing?: boolean; y?: number };
 
 /** Typical overall lengths (m) per type: for placement and for live ships with no length. */
 export const BOAT_LENGTHS: Record<BoatType, [min: number, max: number]> = {
@@ -336,6 +336,7 @@ export class BoatFleet extends THREE.Group {
   readonly material: THREE.RawShaderMaterial;
   private meshes = new Map<BoatType, THREE.InstancedMesh[]>();
   private list: BoatInstance[] = [];
+  get instances(): readonly BoatInstance[] { return this.list; }
   /** Per boat: its matrix at the water level 0 (y added per frame), colours, last level. */
   private mats = new Float32Array(0);
   private cols = new Float32Array(0);
