@@ -18,6 +18,7 @@ import { Aircraft, type FlightState } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
 import { Cars } from '@/sim/cars';
+import { MooredBoats } from '@/sim/boats/moored';
 import { demand, localTime, zoneFormat } from '@/data/roadDemand';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
@@ -249,6 +250,7 @@ function attachWorld(engine: Engine, world: World, on: {
   const closeup = new CloseUp(scene, Math.min(window.innerWidth, window.innerHeight) < 700);
   const traffic = new Traffic(scene);
   const roads = new Cars(scene, detail, () => ({ t: engine.t, tz: engine.timeZone }));
+  const boats = new MooredBoats(scene, detail); // moored boats and floating docks (#73)
   const layers: Session['layers'] = { labels, clouds, detail, traffic, roads };
   const plane = new Aircraft(scene);
   plane.solids = detail;
@@ -276,6 +278,7 @@ function attachWorld(engine: Engine, world: World, on: {
     closeup.update();
     traffic.update();
     roads.update();
+    boats.update();
   };
   const stopFlight = () => rig.cancelMove();
   if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __roads: roads, __plane: plane, __detail: detail });
@@ -408,6 +411,7 @@ function attachWorld(engine: Engine, world: World, on: {
     closeup.dispose();
     traffic.dispose();
     roads.dispose();
+    boats.dispose();
     world.dispose();
   };
   return { layers, deck, plane, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };

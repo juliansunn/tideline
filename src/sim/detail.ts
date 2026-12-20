@@ -15,6 +15,7 @@ import { overtureTile } from './overture';
 import { coarseTrees, treeFootprint } from './treeLod';
 import { fetchCanopy } from './canopy';
 import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type BuildOutput } from './detailBuild';
+import { marinaTile } from './boats/placement';
 import type { Scene } from './scene';
 import { stats } from './stats';
 import { usgsTile } from '../data/imagery';
@@ -756,6 +757,8 @@ type Tile = {
   exag?: number;
   /** drivable roads (detailBuild.ts roadsOf), for the traffic layer */
   roads?: Float32Array | null;
+  /** moored boats and floating pontoons (boats/placement.ts), for the boats layer */
+  boats?: BuildOutput['boats'];
   /** what can be flown into (solids.ts) */
   solids?: Solids | null;
   /** metres per degree when built (the local frame can be re-centred) */
@@ -993,6 +996,7 @@ export class Detail {
     // minutes, and every tile waiting on it held every build slot): started now,
     // waited for after the map data only as long as it's likely to come.
     const coverP = withTrees ? timed('canopy', orMissing('canopy', this.request('canopy', x, y) as Promise<Uint8Array | null>)) : null;
+    const marinaP = lite ? null : marinaTile(x, y).catch(() => null); // where boats moor (static, same origin)
     const [buf, extraBuf] = await Promise.all([
       timed('osm', this.fetchTile(x, y)), // without the map's own tile there's nothing to build: a failure retries the tile
       lite ? null : timed('overture', orMissing('overture', this.request('overture', x, y) as Promise<ArrayBuffer | null>)),
@@ -1044,10 +1048,11 @@ export class Detail {
     tile.ground = ground.slice();
     tile.exag = this.scene.exag;
     // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
-    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, lite, roofDetail: hi, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null });
+    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, lite, roofDetail: hi, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null, marina: await marinaP });
     if (!this.scene.farField) return null;
     if (log) { log.buildMs = out.ms; log.stages = out.stages; }
     tile.roads = out.roads;
+    tile.boats = out.boats ?? null;
     tile.solids = out.solids;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
     const tw = (lonOf(x + 1) - lonOf(x)) * sx, th = (latOf(y) - latOf(y + 1)) * sy;
@@ -1183,6 +1188,20 @@ export class Detail {
       const [x, y] = key.split('/').map(Number);
       const [ox, oz] = far.toLocal(lonOf(x), latOf(y));
       out.push({ key, roads: t.roads, ox, oz, kx: far.scale.x / t.scale[0], kz: far.scale.y / t.scale[1], box: [lonOf(x), latOf(y), lonOf(x + 1), latOf(y + 1)], sx: t.scale[0], sy: t.scale[1] });
+    }
+    return out;
+  }
+
+  /** Every built tile's moored boats and pontoons, with its frame as roadTiles'. */
+  boatTiles() {
+    const far = this.scene.farField;
+    const out: Array<{ key: string; boats: NonNullable<BuildOutput['boats']>; ox: number; oz: number; kx: number; kz: number; fade: number }> = [];
+    if (!far || !this.enabled) return out;
+    for (const [key, t] of this.tiles) {
+      if (!t.boats) continue;
+      const [x, y] = key.split('/').map(Number);
+      const [ox, oz] = far.toLocal(lonOf(x), latOf(y));
+      out.push({ key, boats: t.boats, ox, oz, kx: far.scale.x / t.scale[0], kz: far.scale.y / t.scale[1], fade: t.fade });
     }
     return out;
   }
