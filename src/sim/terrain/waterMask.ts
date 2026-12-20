@@ -80,7 +80,8 @@ export function dryMask(m: { ocean: Uint8Array; lake: Uint8Array }, u: number, v
 
 /** Whether ground at height e (m, in the scene's datum) is drawn as the sea.
  *  ocean, lake: the mask's values at the point, or -1 with no mask. */
-export function isSea(e: number, ocean: number, lake: number, sea: number, rise: number) {
+export function isSea(e: number, ocean: number, lake: number, sea: number, rise: number, level = sea + rise) {
+  if (rise < 0) return (ocean < 0 || ocean > 0.5) && e < level;
   if (ocean < 0) return e <= sea + rise; // no mask: by height alone
   if (ocean > 0.5) return e <= OCEAN_SHORE_M + rise; // DEM shorelines are soft: low ground in the ocean polygon is sea
   if (lake > 0.5) return e <= sea + rise; // sloughs, rivers and lagoons near sea level are open to it

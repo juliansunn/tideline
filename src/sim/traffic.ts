@@ -525,6 +525,7 @@ export class Traffic {
       const speed = Math.hypot(t.vN, t.vE);
       const heading = t.heading + (air ? t.turn * Math.min(age, 15) : 0);
       if (!mesh) {
+        if (sc.rise < 0 && !sc.seaAt(x, z)) continue;
         this.vessels.push({ x, z, heading, length: size, type: boatForAis(t.kind, t.len),
           seed: t.seed ?? 0, speed: age < 600 ? speed : 0 });
         n++;

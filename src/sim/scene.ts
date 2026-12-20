@@ -560,6 +560,7 @@ export class Scene {
       uExag: { value: this.exag },
       uLevel: { value: 0 },
       uRise: { value: 0 },
+      uBedDatum: { value: 0 },
       uTime: { value: 0 },
       uEye: { value: new THREE.Vector3() },
       uSun: { value: new THREE.Vector3() },
@@ -1241,6 +1242,16 @@ export class Scene {
     }
   }
 
+  /** Floating objects follow the flood fill as bays drain. Beyond the
+   * window the rings / quadtree already clamp sea vertices to the tide. */
+  seaAt(x: number, z: number) {
+    const u = x / this.extent[0], v = z / this.extent[1];
+    if (u < 0 || v < 0 || u > 1 || v > 1) return (this.groundAt(x, z) ?? Infinity) <= this.level;
+    const i = Math.round(v * (this.height - 1)) * this.width + Math.round(u * (this.width - 1));
+    return this.elev[i] < this.level && (this.maskTex.image.data as Uint8Array)[i * 2] === 255;
+  }
+  maskVersion = 0;
+
   /** The water the camera looks at: the height (m) of the lake or sea
    *  first met going out from the view's target along the view, or null
    *  (land, or outside the window). Lakes are level (levelLakes in world.ts). */
@@ -1254,7 +1265,9 @@ export class Scene {
       const i = Math.round((z / ez) * (H - 1)) * W + Math.round((x / ex) * (W - 1));
       const code = this.landArr?.[i] ?? 0;
       if (code === MAP_INLAND && this.elev[i] > this.level + 1) return this.elev[i];
-      if (code === MAP_OCEAN || this.elev[i] <= this.level) return this.level;
+      if (this.rise < 0) {
+        if (this.seaAt(x, z)) return this.level;
+      } else if (code === MAP_OCEAN || this.elev[i] <= this.level) return this.level;
     }
     return null;
   }
@@ -1401,6 +1414,7 @@ export class Scene {
   }
 
   setMask(mask: Uint8Array) {
+    this.maskVersion++;
     (this.maskTex.image.data as Uint8Array).set(mask);
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     this.sendChanged(this.maskTex, gl.RG, gl.UNSIGNED_BYTE);
@@ -1523,6 +1537,7 @@ export class Scene {
     u.uExag.value = this.exag;
     u.uLevel.value = this.level;
     u.uRise.value = this.rise;
+    u.uBedDatum.value = this.datum;
     u.uTime.value = time;
     (u.uEye.value as THREE.Vector3).set(...eye);
     const sk = this.sky;
@@ -1647,6 +1662,7 @@ export class Scene {
       // The rings draw under window tiles that aren't in yet (see FarField).
       this.far.exag = this.exag;
       this.far.rise = this.rise;
+      this.far.level = this.level;
       if (!this.quadOn) this.far.update(tx, tz, this.viewRange, this.nearOn, (...b) => this.inView(...b));
     }
     this.updateTree(eye);

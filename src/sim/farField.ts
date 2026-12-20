@@ -8,7 +8,7 @@
 // drops distant ground below the horizon.
 
 import * as THREE from 'three';
-import { COMMON } from './shaders';
+import { BED_GLSL, COMMON } from './shaders';
 import { gridMeshHeight } from './meshHeight';
 import { stats } from './stats';
 import { GDRAW_GLSL } from './groundMap';
@@ -70,9 +70,9 @@ const tileY = (lat: number, z: number) => {
 // Fade radially so neither the transition nor its corners trace the tile box.
 // Finish before the 0.004 overlap where the outer mesh can win the depth test.
 const INNER = 0.26, OUTER = 0.49;
-const SAMPLE = /* glsl */ `
+const SAMPLE = /* glsl */ `${BED_GLSL}
 const float SEA = 1.5;
-uniform float uRise; // sea level what-if (m): ground up to SEA + uRise is sea
+float shore() { return uRise < 0.0 ? uLevel : SEA + uRise; }
 uniform sampler2D uPrevElev;
 uniform sampler2D uPrevImg;
 uniform ivec2 uPrevSize;
@@ -103,7 +103,7 @@ float texElev(sampler2D t, ivec2 size, vec2 uv) {
 float ringElev(vec2 uv) { return texElev(uRingElev, uRingSize, uv); }
 // Height as a grid mesh of that texture draws it (vertices at sea level
 // below SEA, cells split along the b–c diagonal): meshHeight.ts in GLSL.
-float vtx(sampler2D t, ivec2 size, vec2 uv) { float e = texElev(t, size, uv); return e > SEA + uRise ? e : uLevel; }
+float vtx(sampler2D t, ivec2 size, vec2 uv) { float e = texElev(t, size, uv); return e > shore() ? e : uLevel; }
 float meshElev(sampler2D t, ivec2 size, float grid, vec2 uv) {
   vec2 g = clamp(uv, 0.0, 1.0) * (grid - 1.0);
   vec2 c = min(floor(g), vec2(grid - 2.0));
@@ -158,10 +158,10 @@ ${SAMPLE}void main() {
   float e = ringElev(aUV);
   float k = morphK();
   // Newly resolved sea must meet the window immediately, even during the morph.
-  if (k < 1.0 && e > SEA + uRise) e = mix(fromElev(merc, e), e, k);
+  if (k < 1.0 && e > shore()) e = mix(fromElev(merc, e), e, k);
   float edge = edgeBlend(aUV, merc);
   if (edge > 0.0) e = mix(e, meshElev(uParElev, uParSize, uParGrid, boxUV(merc, uParMerc)), edge);
-  float y = e > SEA + uRise ? e : uLevel;
+  float y = e > shore() ? e : uLevel;
   vH = y;
   vMerc = merc;
   vec3 pos = vec3(uOrigin.z + (lon - uOrigin.x) * uScale.x, y * uExag, uOrigin.w + (uOrigin.y - lat) * uScale.y);
@@ -237,12 +237,12 @@ void main() {
   vec2 px = 1.0 / vec2(uRingSize);
   float k = morphK();
   float eOwn = re(vUV);
-  float eFrom = k < 1.0 && eOwn > SEA + uRise ? fromElev(vMerc, eOwn) : eOwn;
+  float eFrom = k < 1.0 && eOwn > shore() ? fromElev(vMerc, eOwn) : eOwn;
   float e = mix(eFrom, eOwn, k);
   float edge = edgeBlend(vUV, vMerc);
   vec2 puv = boxUV(vMerc, uParMerc);
   if (edge > 0.0) e = mix(e, texElev(uParElev, uParSize, puv), edge);
-  if (e <= SEA + uRise) {
+  if (e <= shore()) {
     col = aerialOcean(vPos, V, uLevel, 0.0);
   } else {
     float lake = uHasLake > 0.5 ? texture(uRingLake, vUV).r : 0.0;
@@ -278,7 +278,8 @@ void main() {
       vec3 parent = mix(ramp(e), img, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
       albedo = mix(albedo, parent, edge);
     }
-    albedo = rockFace(vPos, n, albedo, dist);
+    if (uRise < 0.0 && e <= 0.0 && lake < 0.3) albedo = seaBed(-e, n, e - uLevel);
+    else albedo = rockFace(vPos, n, albedo, dist);
     float lambert = max(dot(n, uSun), 0.0) * sunShadow(vPos, n);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1 * rainDarkening(step(uLevel, e));
@@ -347,10 +348,10 @@ function bilinear(e: Float32Array, size: number, u: number, v: number) {
 }
 /** Height as a grid × grid mesh of that texture draws it, at a Web Mercator
  *  point inside its box (x0, y0, x1, y1); null outside. */
-function sampleBox(e: Float32Array, size: number, grid: number, merc: readonly [number, number, number, number], mx: number, my: number, sea: number) {
+function sampleBox(e: Float32Array, size: number, grid: number, merc: readonly [number, number, number, number], mx: number, my: number, sea: number, water: number) {
   const u = (mx - merc[0]) / (merc[2] - merc[0]), v = (my - merc[1]) / (merc[3] - merc[1]);
   if (u < 0 || v < 0 || u > 1 || v > 1) return null;
-  return gridMeshHeight(u, v, grid, grid, (i, j) => { const h = bilinear(e, size, i / (grid - 1), j / (grid - 1)); return h > sea ? h : 0; });
+  return gridMeshHeight(u, v, grid, grid, (i, j) => { const h = bilinear(e, size, i / (grid - 1), j / (grid - 1)); return h > sea ? h : water; });
 }
 
 type Ring = {
@@ -408,6 +409,7 @@ export class FarField {
   exag = 2;
   /** Sea level what-if (m), set by the scene: ground up to SEA_M + rise is sea. */
   rise = 0;
+  level = 0;
   private blankElev = blank();
   private blankImg = new THREE.CanvasTexture(document.createElement('canvas'));
   private rings: Ring[] = [];
@@ -817,7 +819,8 @@ export class FarField {
   /** Ground height as the sharpest covering ring draws it (its triangles,
    *  not the finer texture under them), and that ring's zoom. */
   ground(lon: number, lat: number): { h: number; z: number } | null {
-    const mx = tileX(lon, 0), my = tileY(lat, 0), sea = SEA_M + this.rise;
+    const mx = tileX(lon, 0), my = tileY(lat, 0), sea = this.rise < 0 ? this.level : SEA_M + this.rise;
+    const water = this.rise < 0 ? this.level : 0;
     for (let ri = 0; ri < this.rings.length; ri++) {
       const r = this.rings[ri];
       if (!r.shown || !r.elev || lon < r.box[0] || lon > r.box[2] || lat < r.box[1] || lat > r.box[3]) continue;
@@ -830,7 +833,7 @@ export class FarField {
         let h = bilinear(e, size, u, v);
         if (k < 1 && h > sea) {
           const m0 = r.merc[0] + u * (r.merc[2] - r.merc[0]), m1 = r.merc[1] + v * (r.merc[3] - r.merc[1]);
-          const from = (r.prev && sampleBox(r.prev.elev, r.prev.size, r.grid, r.prev.merc, m0, m1, sea)) ?? (par?.loaded && par.elev ? sampleBox(par.elev, par.n * T, par.grid, par.merc, m0, m1, sea) : null) ?? h;
+          const from = (r.prev && sampleBox(r.prev.elev, r.prev.size, r.grid, r.prev.merc, m0, m1, sea, water)) ?? (par?.loaded && par.elev ? sampleBox(par.elev, par.n * T, par.grid, par.merc, m0, m1, sea, water) : null) ?? h;
           h = from + (h - from) * k;
         }
         if (par?.elev && par.loaded) {
@@ -838,11 +841,11 @@ export class FarField {
           if (r2 > INNER * INNER) {
             const t = Math.min(1, (Math.sqrt(r2) - INNER) / (OUTER - INNER));
             const mx = r.merc[0] + u * (r.merc[2] - r.merc[0]), my = r.merc[1] + v * (r.merc[3] - r.merc[1]);
-            const outer = sampleBox(par.elev, par.n * T, par.grid, par.merc, mx, my, sea);
+            const outer = sampleBox(par.elev, par.n * T, par.grid, par.merc, mx, my, sea, water);
             if (outer !== null) h += (outer - h) * ease(t);
           }
         }
-        return h > sea ? h : 0;
+        return h > sea ? h : water;
       };
       const u = (mx - r.merc[0]) / (r.merc[2] - r.merc[0]), v = (my - r.merc[1]) / (r.merc[3] - r.merc[1]);
       return { h: gridMeshHeight(u, v, r.grid, r.grid, vert), z: r.z };

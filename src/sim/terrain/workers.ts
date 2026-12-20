@@ -19,7 +19,7 @@ export type TileJob = {
   fallback?: string;
 };
 export type Timing = {fetchMs:number; decodeMs:number; bytes:number; hit:boolean};
-export type TileResult = { failed?: boolean; timing?: Timing; elev?: Float32Array; water?: WaterMask; img?: ImageBitmap; sources?: string[] };
+export type TileResult = { failed?: boolean; timing?: Timing; elev?: Float32Array; edge?: Uint8Array; water?: WaterMask; img?: ImageBitmap; sources?: string[] };
 export type AnyJob = TileJob | ElevationJob;
 
 async function mainThread(msg: AnyJob): Promise<TileResult> {

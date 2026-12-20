@@ -20,7 +20,7 @@
 // vertices relative to its own centre so float precision stays local.
 
 import * as THREE from 'three';
-import { COMMON } from '../shaders';
+import { BED_GLSL, COMMON } from '../shaders';
 import { GDRAW_GLSL } from '../groundMap';
 import { hostOf, loads, Cancelled } from '../loadQueue';
 import { lowMemory } from '../budget';
@@ -84,10 +84,9 @@ bool masked(vec2 uv) {
   return ((uMask >> q) & 1) == 0;
 }`;
 
-const SAMPLE = /* glsl */ `
+const SAMPLE = /* glsl */ `${BED_GLSL}
 const float SEA = ${SEA.toFixed(1)};
 uniform float uLevel;
-uniform float uRise;
 uniform float uDatum;  // added to every height: NAVD88 -> the scene's tide datum
 uniform sampler2D uElevT;
 uniform vec3 uElevR;   // this tile's uv -> its height texture's uv: offset.xy, scale
@@ -113,6 +112,7 @@ uniform float uHasWater;
 vec2 waterAt(vec2 uv) { return uHasWater > 0.5 ? texture(uWaterT, uWaterR.xy + uv * uWaterR.z).rg : vec2(-1.0); }
 // As isSea in waterMask.ts. w: ocean, lake.
 bool isSea(float e, vec2 w) {
+  if (uRise < 0.0) return (w.r < 0.0 || w.r > 0.5) && e < uLevel;
   if (w.r < 0.0) return e <= SEA + uRise;
   if (w.r > 0.5) return e <= ${OCEAN_SHORE_M.toFixed(1)} + uRise;
   if (w.g > 0.5) return e <= SEA + uRise;
@@ -311,7 +311,9 @@ void main() {
     }
     // (black imagery: outside the basemap's coverage)
     if (has > 0.5) albedo = mix(albedo, img, smoothstep(0.015, 0.05, lum(img)));
-    albedo = rockFace(vPos, n, albedo, dist);
+    if (uRise < 0.0 && e < uDatum + 1.5 && (w.r > 0.5 || (w.r < 0.0 && e < uDatum)))
+      albedo = seaBed(uDatum - e, n, e - uLevel);
+    else albedo = rockFace(vPos, n, albedo, dist);
     float lambert = max(dot(n, uSun), 0.0) * sunShadow(vPos, n);
     vec3 light = uAmbient * (0.65 + 0.45 * (0.5 + 0.5 * n.y)) * 0.8 + uSunColor * lambert * 0.95;
     col = albedo * light * 1.1 * rainDarkening(step(uLevel, e));
@@ -396,7 +398,7 @@ async function dem(w: Workers, t: Tile) {
   const r = await w.run({ kind: 'dem', z: t.z, x: t.x, y: t.y });
   stats.note(r.elev ? 'noaa-tile' : r.failed ? 'noaa-error' : 'noaa-empty', performance.now() - start);
   if (!r.elev) diag.survey(r.failed ? 'failed' : 'empty');
-  return r.elev ?? null;
+  return r.elev ? { grid: r.elev, edge: r.edge } : null;
 }
 
 function bilinear(e: Float32Array, u: number, v: number) {
@@ -1021,7 +1023,7 @@ export class QuadTerrain {
       if (noaa) {
         const parent = this.sampleParent(t);
         if (parent) {
-          this.setElev(t, blendCoast(parent, noaa, TILE_PX));
+          this.setElev(t, blendCoast(parent, noaa.grid, TILE_PX, noaa.edge));
           diag.survey('applied');
         }
       }
@@ -1049,7 +1051,7 @@ export class QuadTerrain {
           void loads.add(`qt:n:${t.key}`, 'gis.ngdc.noaa.gov', prio, () => dem(this.workers, t))
             .then(detail => {
               if (detail && !gone()) {
-                this.setElev(t, blendCoast(eb, detail, TILE_PX));
+                this.setElev(t, blendCoast(eb, detail.grid, TILE_PX, detail.edge));
                 diag.survey('applied');
                 this.epoch++;
               }
@@ -1173,7 +1175,7 @@ export class QuadTerrain {
       const h = bilinear(src.elev!, rr.x + u * rr.z, rr.y + v * rr.z) + this.datum;
       const mu = wt ? wt.r.x + u * wt.r.z : 0, mv = wt ? wt.r.y + v * wt.r.z : 0;
       const ocean = wt ? maskAt(wt.src.water!.ocean, mu, mv) : -1, lake = wt ? maskAt(wt.src.water!.lake, mu, mv) : -1;
-      return isSea(h, ocean, lake, SEA, this.rise) ? this.level : h;
+      return isSea(h, ocean, lake, SEA, this.rise, this.level) ? this.level : h;
     };
     const p = this.parentOf(t), pe = p && this.elevOf(p), pr = pe ? rectIn(t, pe) : null;
     const wOwn = waterFor(t), wPar = waterFor(p);

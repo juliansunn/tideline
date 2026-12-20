@@ -624,25 +624,25 @@ function ShowMenu({ overlays, coastal, toggle }: {
 
 const ftLabel = (m: number) => `${(m / FT).toFixed(1)} ft`;
 
-/** Sea level what-if: raise the sea by any height (the slider covers 0–200 ft;
- *  type a number for more). Raise only: offshore depths aren't known well
- *  enough everywhere to lower it. */
-const RISE_SLIDER_FT = 200;
-const RISE_MAX_FT = 10_000;
+/** Slider covers the Ice Age shoreline. Numeric entry reaches the trenches. */
+const SLIDER_MIN_FT = -400, SLIDER_MAX_FT = 200;
+const MIN_FT = -36_100, MAX_FT = 10_000;
 function SeaLevel({ rise, onChange }: { rise: number; onChange: (m: number) => void }) {
   const ftNow = Math.round(rise / FT);
   const [text, setText] = useState(String(ftNow));
   useEffect(() => setText(String(ftNow)), [ftNow]);
-  const set = (f: number) => { if (Number.isFinite(f)) onChange(Math.min(RISE_MAX_FT, Math.max(0, f)) * FT); };
+  const set = (f: number) => { if (Number.isFinite(f)) onChange(Math.min(MAX_FT, Math.max(MIN_FT, f)) * FT); };
   return (
     <>
-      <label className="range" htmlFor="sim-rise">Sea level rise <span>+{ftNow} ft ({rise.toFixed(1)} m)</span></label>
+      <label className="range" htmlFor="sim-rise">Sea level <span>{ftNow > 0 ? '+' : ''}{ftNow} ft ({rise.toFixed(1)} m)</span></label>
       <div className="rise-row">
-        <input type="range" id="sim-rise" min={0} max={RISE_SLIDER_FT} step={1} value={Math.min(RISE_SLIDER_FT, ftNow)}
-          onChange={(e) => set(Number(e.target.value))} />
-        <input type="number" aria-label="Sea level rise in feet" min={0} max={RISE_MAX_FT} step={1} value={text}
-          onChange={(e) => { setText(e.target.value); if (e.target.value !== '') set(Number(e.target.value)); }} /> ft
+        <input type="range" id="sim-rise" min={SLIDER_MIN_FT} max={SLIDER_MAX_FT} step={1}
+          value={Math.max(SLIDER_MIN_FT, Math.min(SLIDER_MAX_FT, ftNow))} onChange={(e) => set(e.target.valueAsNumber)} />
+        <input type="number" aria-label="Sea level change in feet" min={MIN_FT} max={MAX_FT} step={1} value={text}
+          onChange={(e) => { setText(e.target.value); set(e.target.valueAsNumber); }}
+          onBlur={() => setText(String(ftNow))} /> ft
       </div>
+      <small>Enter −36,100 ft to drain the ocean. Offshore depths may be approximate at ~1 km resolution.</small>
     </>
   );
 }

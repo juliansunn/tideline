@@ -4,6 +4,7 @@
 // tile worker): these services allow cross-origin reads, so the browser
 // fetches them itself and Tideline's host serves none of these bytes.
 
+import { HALO, coverage, mergeSurveys } from './bathymetry';
 import { FetchError, USER_AGENT } from './net';
 import { eoxMosaic, inUsgsCoverage } from './imagery';
 import { GRID_DLAT, M_PER_DEG, SCENE, gridDLon } from './grid';
@@ -67,7 +68,7 @@ async function demLayer(bbox: Tile['bbox'], w: number, h: number, rule: object, 
   if (buf.byteLength < w * h * 4) throw new FetchError('The elevation service returned a short image');
   // Raw float32 rows from the north edge; a validity bitmask follows, which we ignore.
   const out = new Float32Array(buf.slice(0, w * h * 4));
-  for (let i = 0; i < out.length; i++) if (!(out[i] > -9000 && out[i] < 1e5)) out[i] = NaN;
+  for (let i = 0; i < out.length; i++) if (!(out[i] >= -11000 && out[i] < 1e5)) out[i] = NaN;
   return out;
 }
 
@@ -108,14 +109,7 @@ export async function coastalGrid(bbox: Tile['bbox'], w: number, h: number, sr: 
   if (grid.some(Number.isFinite)) sources.push('NOAA NCEI CUDEM 1/9 arc-second topobathy (NAVD88)');
   if (grid.some(Number.isNaN)) {
     const backup = await layer(NAVD88_RULE);
-    if (backup) {
-      let used = false;
-      for (let i = 0; i < grid.length; i++) if (Number.isNaN(grid[i]) && Number.isFinite(backup[i])) {
-        grid[i] = backup[i];
-        used = true;
-      }
-      if (used) sources.push('NOAA NCEI coastal DEMs (NAVD88)');
-    }
+    if (backup && mergeSurveys(grid, backup, w)) sources.push('NOAA NCEI coastal DEMs (NAVD88)');
   }
   if (!sources.length && failures) throw new FetchError('NOAA elevation unavailable');
   return { grid, sources };
@@ -130,6 +124,23 @@ export async function sceneElevation(tile: Tile, w = SCENE.width, h = SCENE.heig
   return result;
 }
 
+/** Preserve cell centres and crop away the survey overlap in the worker.
+ * Distance to missing NOAA data travels with the heights for the final
+ * NOAA → global blend, including at the edge of the next tile. */
+export async function surveyGrid(box: Tile['bbox'], width: number, height: number, sr = {}) {
+  const [w, s, e, n] = box, dx = HALO * (e - w) / width, dy = HALO * (n - s) / height;
+  const stride = width + 2 * HALO;
+  const result = await coastalGrid([w - dx, s - dy, e + dx, n + dy], stride, height + 2 * HALO, sr);
+  const grid = new Float32Array(width * height), edge = new Uint8Array(grid.length);
+  const d = coverage(result.grid, stride);
+  for (let y = 0; y < height; y++) {
+    const i = (y + HALO) * stride + HALO;
+    grid.set(result.grid.subarray(i, i + width), y * width);
+    edge.set(d.subarray(i, i + width), y * width);
+  }
+  return { grid, edge, sources: grid.some(Number.isFinite) ? result.sources : [] };
+}
+
 /** Web Mercator tile size the terrain tiles use (pixels per side). */
 export const DEM_TILE_PX = 256;
 
@@ -140,11 +151,11 @@ export const DEM_TILE_PX = 256;
  * NAVD88 coastal DEM; cells neither covers are NaN (the client fills them
  * from coarser tiles). Null where NOAA has nothing here.
  */
-export async function demTile(z: number, x: number, y: number): Promise<{ grid: Float32Array; sources: string[] } | null> {
+export async function demTile(z: number, x: number, y: number) {
   const R = 6378137, o = Math.PI * R, w = (2 * o) / 2 ** z;
   const bbox: Tile['bbox'] = [-o + x * w, o - (y + 1) * w, -o + (x + 1) * w, o - y * w];
   const n = DEM_TILE_PX, sr = { bboxSR: '3857', imageSR: '3857' };
-  const result = await coastalGrid(bbox, n, n, sr);
+  const result = await surveyGrid(bbox, n, n, sr);
   return result.sources.length ? result : null;
 }
 

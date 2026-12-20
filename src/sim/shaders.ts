@@ -10,6 +10,20 @@ import { NOISE_N } from './noiseLattice';
 // World space: x east (m), y up (m, vertically exaggerated), z south (m).
 // Grid row 0 is the north edge, so z = v * extentY.
 
+export const BED_GLSL = /* glsl */ `
+uniform float uRise;
+// Exposed sediment. Use only the measured gradient and depth, including
+// on the coarse outer rings where texture detail would imply a survey.
+vec3 seaBed(float depth, vec3 n, float aboveWater) {
+  vec3 sand = vec3(0.70, 0.60, 0.43);
+  vec3 mud = mix(vec3(0.41, 0.36, 0.28), vec3(0.25, 0.27, 0.27), smoothstep(60.0, 900.0, depth));
+  vec3 sediment = mix(sand, mud, smoothstep(1.0, 35.0, depth));
+  float rock = smoothstep(0.005, 0.14, 1.0 - n.y);
+  vec3 bed = mix(sediment, vec3(0.32, 0.31, 0.30), rock);
+  return bed * mix(vec3(0.58, 0.65, 0.68), vec3(1.0), smoothstep(0.0, 3.0, aboveWater));
+}
+`;
+
 export const COMMON = /* glsl */ `
 precision highp float;
 precision highp int;
@@ -1098,6 +1112,8 @@ uniform bool uUseImagery;
 uniform bool uShowSwash;
 uniform float uRunup;
 uniform float uMhhw;
+uniform float uBedDatum;
+${BED_GLSL}
 uniform sampler2D uLand; // the water map's code per grid cell (flood.ts MAP_*): 3 inland water
 uniform float uHasLand;
 uniform float uWaterEdge;
@@ -1160,6 +1176,12 @@ void main() {
     albedo = mix(ramp(e), albedo, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
   } else {
     albedo = ramp(e);
+  }
+  if (uRise < 0.0 && e < uBedDatum + 1.5) {
+    float code = uHasLand > 0.5 ? texelFetch(uLand, ivec2(round(g)), 0).r * 255.0 : 0.0;
+    // Avoid recolouring leveed land, inland lakes and below-sea-level basins.
+    if (abs(code - 2.0) < 0.5 || (code < 0.5 && e < uBedDatum))
+      albedo = seaBed(uBedDatum - e, n, e - uLevel);
   }
   // Wet shore. Sand the swash has just run over is soaked: dark and glossy.
   // Up to the last high tide's reach (plus a little spray) it stays damp:
@@ -1355,6 +1377,7 @@ uniform sampler2D uMask;
 uniform sampler2D uLand;
 uniform float uHasLand;
 uniform float uChop;
+uniform float uRise;
 ${WAKE_GLSL}
 out highp vec4 fragColor;
 
@@ -1364,11 +1387,14 @@ const float CHOP_S2 = 0.114;
 void main() {
   if (any(lessThan(vUV, vec2(0.0))) || any(greaterThan(vUV, vec2(1.0)))) discard;
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
+  // While the asynchronous flood fill catches up, never draw its old
+  // footprint across newly exposed terrain.
+  if (uRise < 0.0 && elevSmooth(vUV) >= uLevel) discard;
   float wet = texture(uMask, vUV).r;
   if (wet < 0.6) {
     // Shifting the window clears the incoming strip of the flood mask.
     // Draw mapped, submerged ocean at the tide until the worker catches up.
-    if (uWaterEdge <= 0.0 || uHasLand < 0.5) discard;
+    if (uRise < 0.0 || uWaterEdge <= 0.0 || uHasLand < 0.5) discard;
     ivec2 cell = ivec2(round(vUV * vec2(uSize - 1)));
     float code = texelFetch(uLand, cell, 0).r * 255.0;
     if (abs(code - 2.0) > 0.5 || elevAt(cell) >= uLevel) discard;

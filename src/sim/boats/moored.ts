@@ -142,7 +142,7 @@ export class MooredBoats {
     if (!on) return;
     const list = this.detail.boatTiles();
     const cx = Math.round(eye.x / REPICK_M), cz = Math.round(eye.z / REPICK_M);
-    const sig = `${list.map(t => `${t.key}:${t.ox.toFixed(1)},${t.oz.toFixed(1)}`).join('|')}|${cx},${cz}|${Math.round(far)}`;
+    const sig = `${list.map(t => `${t.key}:${t.ox.toFixed(1)},${t.oz.toFixed(1)}`).join('|')}|${cx},${cz}|${Math.round(far)}|${sc.rise < 0 ? sc.maskVersion : -1}`;
     if (sig !== this.sig) {
       this.sig = sig;
       this.write(list, eye, far);
@@ -167,7 +167,7 @@ export class MooredBoats {
       for (let i = 0; i < pontoons.length; i += PONTOON_STRIDE) {
         if (np >= MAX_PONTOONS) break;
         const x = t.ox + pontoons[i] * t.kx, z = t.oz + pontoons[i + 1] * t.kz;
-        if ((x - eye.x) ** 2 + (z - eye.z) ** 2 > R2) continue;
+        if ((x - eye.x) ** 2 + (z - eye.z) ** 2 > R2 || (this.scene.rise < 0 && !this.scene.seaAt(x, z))) continue;
         q.setFromAxisAngle(up, -pontoons[i + 2]);
         m.compose(v.set(x, PONTOON_FREEBOARD - 0.5, z), q, s.set(pontoons[i + 4], 1, pontoons[i + 3]));
         m.toArray(this.pontoons.instanceMatrix.array, np * 16);
@@ -175,7 +175,7 @@ export class MooredBoats {
       }
       for (let i = 0; i < boats.length; i += BOAT_STRIDE) {
         const x = t.ox + boats[i] * t.kx, z = t.oz + boats[i + 1] * t.kz;
-        if ((x - eye.x) ** 2 + (z - eye.z) ** 2 > R2) continue;
+        if ((x - eye.x) ** 2 + (z - eye.z) ** 2 > R2 || (this.scene.rise < 0 && !this.scene.seaAt(x, z))) continue;
         if (instances.length >= MAX_BOATS) break;
         instances.push(placedBoat(boats, i, x, z));
       }

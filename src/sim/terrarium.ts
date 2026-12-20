@@ -43,7 +43,7 @@ export function shapeOcean(elev: Float32Array, map: Uint8Array, width: number, m
   const distance = new Float32Array(map.length);
   const diagonal = Math.SQRT2;
   for (let i = 0; i < map.length; i++) {
-    if (map[i] === MAP_NONE && elev[i] <= 0.5) elev[i] = -15;
+    if (map[i] === MAP_NONE && elev[i] >= 0 && elev[i] <= 0.5) elev[i] = -15;
     if (map[i] !== MAP_OCEAN) continue;
     const left = i % width !== 0, right = i % width !== width - 1;
     let d = left ? Math.min(HALO, distance[i - 1] + 1) : HALO;
@@ -66,7 +66,8 @@ export function shapeOcean(elev: Float32Array, map: Uint8Array, width: number, m
       if (right) d = Math.min(d, distance[i + width + 1] + diagonal);
     }
     distance[i] = d;
-    elev[i] = -Math.min(15, (d - 0.5) * slope);
+    // Only replace deck and surface returns. Never flatten the measured shelf.
+    if (elev[i] >= 0) elev[i] = -Math.min(15, (d - 0.5) * slope);
   }
 }
 

@@ -811,6 +811,8 @@ export class Engine {
   /** The sea level moved: new flood seeds and high-tide reach, then re-flood. */
   private riseChanged() {
     this.appliedRise = this.sim.rise;
+    // Ignore a mask still in flight for the previous coastline.
+    this.floodId++;
     this.scene.mhhw = this.mhhw;
     this.scene.rise = this.sim.rise;
     const { width, height } = this.info.terrain;
@@ -1282,6 +1284,7 @@ export class Engine {
     let status: Snapshot['status'];
     if (rise > 0) status = { tone: 'high', text: `Sea level raised ${ft(rise)} (${rise.toFixed(1)} m): the coast floods where the sea can reach.` };
     else if (!coastal) status = { tone: '', text: '' };
+    else if (rise < 0) status = { tone: 'low', text: `Sea level lowered ${ft(-rise)}. Tide and surge still apply.` };
     else if (this.level < 0) status = { tone: 'low', text: 'Minus tide: reefs and tidepools below the low-water line are exposed.' };
     else if (!this.openSea && !this.sim.waves) status = { tone: '', text: `Inland water: ocean swell doesn't reach here. ${trend?.rising ? 'Tide coming in.' : 'Tide going out.'}` };
     else if (!this.sim.waves && this.slots.some(Boolean) && this.scene.swells.every((s) => !s)) status = { tone: '', text: `Sheltered: land blocks the ocean swell's way in. ${trend?.rising ? 'Tide coming in.' : 'Tide going out.'}` };
@@ -1302,7 +1305,7 @@ export class Engine {
         : !coastal ? 'No tide station nearby'
         : trend
           ? `${trend.rising ? 'Rising' : 'Falling'} · ${trend.next.kind === 'H' ? 'high' : 'low'} ${ft(trend.next.h)} at ${hm.format(new Date(trend.next.t * 1000))}${this.sim.surge ? ` · surge +${ft(this.sim.surge)}` : ''}`
-          : '') + (rise ? ` · sea +${ft(rise)}` : ''),
+          : '') + (rise ? ` · sea ${rise > 0 ? '+' : ''}${ft(rise)}` : ''),
       waves: `${hs.toFixed(1)} m`,
       swells,
       buoy,
