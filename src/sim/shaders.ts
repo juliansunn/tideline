@@ -395,6 +395,7 @@ vec3 aerialPerspective(vec3 col, vec3 pos, float edge) {
 }
 // Mean square slope of wind-roughened water (Cox & Munk), wind in m/s.
 float windSlope2(vec2 wind) { return 0.003 + 0.00512 * min(length(wind), 15.0); }
+uniform float uGust; // forecast gust over mean wind (1..2, sky.ts); 0 where unset
 // The key light's glitter on water: a Beckmann lobe over the slopes s2 the
 // normal n doesn't carry, so the far sea shows a path of light toward the
 // sun that widens with the wind. Per unit key light, unclamped: the post pass
@@ -449,6 +450,9 @@ vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float
   // At grazing angles we see the facets tilted toward us. Include the
   // unresolved slope variance along the view (half the isotropic total)
   // in the RMS incidence cosine, or a flat mean normal mirrors 100% sky.
+  // Rain on the water (#71): every drop dents it, so the skin goes matt:
+  // the mirror blurs and the glitter spreads out and dims.
+  s2 += 0.03 * uRain;
   float nv = clamp(dot(n, V), 0.0, 1.0);
   float incidence = sqrt(mix(nv * nv, 1.0, 0.5 * s2));
   float fres = 0.02 + 0.98 * pow(1.0 - incidence, 5.0);
@@ -472,6 +476,7 @@ vec3 waterShade(vec3 body, vec3 n, vec3 V, float s2, vec3 pos, float foot, float
     g *= 1.0 + (sp - 0.5) * contrast * smoothstep(0.3, 1.5, foot) * (1.0 - smoothstep(36.0, 110.0, foot));
   }
   if (isnan(g) || isinf(g)) g = 0.0;
+  g *= 1.0 - 0.8 * uRain;
   return col + uSunColor * g * uKeyGlint * (1.0 - 0.85 * uCloud);
 }
 // Columns along and across the wind. Calm water has no preferred heading.
@@ -513,6 +518,90 @@ vec2 rippleNormal(vec2 xz, float foot, vec2 wind, out float resolved) {
   }
   return g * UNIT_SLOPE;
 }
+// --- storm sea state (#71) ---
+// How far into a gale (Beaufort 8+, where the sea goes streaky white).
+float galeAmount(float speed) { return smoothstep(13.0, 22.0, speed); }
+// Whitecap cover, a share of the sea (Monahan & O'Muircheartaigh 1980):
+// ~1% at 10 m/s, ~10% at 20, ~20% at 25.
+float whitecapCover(float speed) { return min(3.84e-6 * pow(max(speed, 0.0), 3.41), 0.3); }
+// Gusts: patches of stronger wind a few hundred metres across running
+// downwind at about the wind's speed, so the wind and chop at a spot pulse.
+// On lighter days they show as cat's paws: dark, roughened patches. xz in
+// ocean coordinates (pos.xz + uOceanOffset). 0..1.
+float gustAt(vec2 xz, vec2 wind) {
+  float speed = length(wind);
+  if (speed < 1.0) return 0.0;
+  vec2 p = xz * windBasis(wind, speed) - vec2(0.9 * speed * uTime, 0.0);
+  float n = 0.65 * vnoise(p / vec2(420.0, 260.0)) + 0.35 * vnoise(p / vec2(140.0, 110.0) + 7.3);
+  // Squalls come and go over a minute or two as well as passing by.
+  n += 0.12 * sin(uTime * 0.09 + 6.0 * n);
+  return smoothstep(0.52, 0.78, n);
+}
+// The wind here and now (m/s, toward) and its gust share.
+vec2 windAt(vec2 xz, vec2 wind, out float gust) {
+  float ratio = uGust > 0.0 ? uGust : 1.35;
+  gust = gustAt(xz, wind);
+  return wind * (1.0 + (ratio - 1.0) * gust);
+}
+// Gale foam streaks: bands of old foam laid down the wind. Fine streaks
+// (~2.5 m across) gather loosely in broad bands (~20 m); each fades to its
+// mean as it gets finer than a pixel (foot, m), so far off the sea just greys.
+float galeStreaks(vec2 xz, vec2 wind, float foot) {
+  float speed = length(wind);
+  float gale = galeAmount(speed);
+  if (gale <= 0.0 || foot > 150.0) return 0.0;
+  // Old foam drifts with the surface, a few percent of the wind's speed.
+  vec2 p = xz * windBasis(wind, speed) - vec2(0.04 * speed * uTime, 0.0);
+  float fFine = 1.0 - smoothstep(0.5, 1.8, foot);
+  float fBroad = 1.0 - smoothstep(2.0, 6.0, foot);
+  float fine = 0.13;
+  if (fFine > 0.0) {
+    // Thin and broken: each streak frays into filaments along its length.
+    float lines = smoothstep(0.7 - 0.08 * gale, 0.86, vnoise(p / vec2(55.0, 2.0) + 13.1));
+    float fray = smoothstep(0.25, 0.75, vnoise(p / vec2(7.0, 0.9) + 3.3));
+    fine = mix(0.13, lines * (0.35 + 0.65 * fray), fFine);
+  }
+  float broad = 0.5;
+  if (fBroad > 0.0) broad = mix(0.5, smoothstep(0.3, 0.75, vnoise(p / vec2(260.0, 22.0) + 5.7)), fBroad);
+  return 0.75 * gale * fine * (0.5 + broad) * (1.0 - smoothstep(40.0, 150.0, foot));
+}
+// Whitecaps seen from afar: short-lived white patches a few metres long,
+// strewn over the sea at Monahan's cover (wind: the mean wind), each
+// cell's cap flaring and fading over a few seconds. They fade to that cover
+// as a uniform whitening once a pixel is wider than a cap.
+float capDots(vec2 xz, vec2 wind, float foot) {
+  float speed = length(wind);
+  float cover = whitecapCover(speed);
+  if (cover < 0.002) return 0.0;
+  float far = smoothstep(1.5, 5.0, foot);
+  // Far off: their share, plus the old foam they leave (about as much again).
+  float mean = min(1.8 * cover, 0.45);
+  if (far >= 1.0) return mean;
+  const vec2 CELL = vec2(24.0, 14.0);
+  vec2 p = xz * windBasis(wind, speed) / CELL;
+  vec2 id = floor(p);
+  vec2 c = (vec2(hash(id + 1.3), hash(id + 2.7)) - 0.5) * 0.6;
+  float size = 0.4 + 1.1 * hash(id + 5.1) * hash(id + 6.2);
+  vec2 m = (fract(p) - 0.5 - c) * CELL / (vec2(4.0, 1.5) * size);
+  // Ragged, not round: a broken crest smeared downwind.
+  float r = length(m) + 0.5 * (vnoise(m * 1.1 + id * 7.3) - 0.5) * (1.0 - smoothstep(0.3, 1.5, foot));
+  float e = clamp(foot / (1.5 * size), 0.08, 1.0);
+  float life = fract(uTime / 7.0 + hash(id + 8.9));
+  float on = step(hash(id + 3.1), min(1.0, 7.0 * cover)) * (1.0 - life * life) * (0.7 + 0.3 * hash(id + 4.4));
+  float blob = (1.0 - smoothstep(1.0 - e, 1.0 + e, r)) * on;
+  return mix(blob, mean, far);
+}
+// Foam's colour under this light.
+vec3 foamLit(float ndl) { return vec3(0.95, 0.97, 0.98) * (uAmbient * 0.95 + uSunColor * (0.5 + 0.45 * ndl)); }
+// Storm dressing for water drawn without its own waves (horizon rings,
+// the far window): a gust's dark patch, the whitecaps and the streaks.
+vec3 stormFar(vec3 col, vec2 xz, vec2 wind, float gust, float foot) {
+  float speed = length(wind);
+  float paw = gust * (1.0 - smoothstep(6.0, 18.0, speed) * 0.5) * smoothstep(1.5, 4.0, speed);
+  col *= 1.0 - 0.12 * paw;
+  float white = 1.4 * galeStreaks(xz, uWind, foot) + capDots(xz, uWind, foot) * (0.8 + 0.4 * gust);
+  return mix(col, foamLit(max(uSun.y, 0.0)), clamp(white, 0.0, 0.7));
+}
 // xz = pos.xz + uOceanOffset (m), foot = footAt(pos), wind = uWind (m/s).
 // xyz: unit normal. w: remaining mean square slope for waterShade.
 // Transfer each fading band's variance to the BRDF, including the share
@@ -536,7 +625,9 @@ vec3 inlandWater(vec3 pos, vec3 V, float h) {
   float foot = footAt(pos);
   vec2 xz = pos.xz + uOceanOffset;
   vec3 body = vec3(0.01, 0.075, 0.14) * (uAmbient * 1.1 + uSunColor * 0.4);
-  vec4 water = farWater(xz, foot, uWind);
+  float gust;
+  vec2 wind = windAt(xz, uWind, gust);
+  vec4 water = farWater(xz, foot, wind);
   return waterShade(body, water.xyz, V, water.w, pos, foot, h);
 }
 // Same deep water in the window and horizon rings. Only the window has
@@ -555,8 +646,10 @@ vec3 aerialOcean(vec3 pos, vec3 V, float h, float shallows) {
     body *= 1.0 + 0.08 * slick * (vnoise(p / vec2(3600.0, 320.0)) - 0.5);
   }
   body *= uAmbient * 1.1 + uSunColor * 0.48;
-  vec4 water = farWater(xz, foot, uWind);
-  return waterShade(body, water.xyz, V, water.w, pos, foot, h);
+  float gust;
+  vec2 wind = windAt(xz, uWind, gust);
+  vec4 water = farWater(xz, foot, wind);
+  return stormFar(waterShade(body, water.xyz, V, water.w, pos, foot, h), xz, wind, gust, foot);
 }
 vec3 applyFog(vec3 col, vec3 pos) {
   float f = 0.0;
@@ -1327,6 +1420,12 @@ void main() {
   // Offshore wind leaves the breaking faces glassy; onshore wind chops them up.
   float chopAmp = (0.08 + uChop) * (1.0 - 0.75 * clamp(s.off, 0.0, 1.0) + 1.2 * clamp(-s.off, 0.0, 1.0));
   vec2 ocean = xz + uOceanOffset;
+  // Gusts pulse the wind across the water (#71): rougher chop where one runs.
+  float gust;
+  vec2 wind = windAt(ocean, uWind, gust);
+  float speed = length(wind);
+  float gale = galeAmount(speed);
+  chopAmp *= 1.0 + 0.5 * gust * smoothstep(3.0, 12.0, length(uWind));
   vec2 chop = vec2(0.0);
   if (chop1 > 0.0) {
     vec2 p1 = ocean * 0.11 - drift * uTime * 0.9;
@@ -1344,7 +1443,7 @@ void main() {
   // band at sunset. The much longer swell can still ride underneath.
   float s2 = 0.001 + chopS2;
   if (foot > 0.5) {
-    vec4 water = farWater(ocean, foot, uWind);
+    vec4 water = farWater(ocean, foot, wind);
     float k = smoothstep(0.5, 5.5, foot);
     chop = mix(chop, water.xz / water.y, k);
     s2 = mix(s2, water.w, k);
@@ -1379,13 +1478,15 @@ void main() {
 
   float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
   vec3 col = waterShade(body, n, V, s2, vPos, foot, uLevel);
+  // Cat's paws: a gust's patch reads darker than the water around it.
+  col *= 1.0 - 0.12 * gust * (1.0 - 0.5 * smoothstep(6.0, 18.0, speed)) * smoothstep(1.5, 4.0, speed);
 
   // Skip procedural foam only when every source is zero. With no surf
   // the shoreline lace reaches 15 cm and whitecaps start at steepness 0.075.
   float foam = 0.0, veil = 0.0;
-  float windCaps = smoothstep(6.0, 15.0, length(uWind));
+  float windCaps = smoothstep(6.0, 15.0, speed);
   if (s.foam > 0.0 || s.surf > 0.0 || s.spray > 0.0 || s.steep > 0.075 ||
-      depth < 0.15 || (windCaps > 0.0 && crest > 0.3)) {
+      depth < 0.15 || gale > 0.0 || (windCaps > 0.0 && crest > 0.3)) {
     float nz = fbmAA(xz * 0.045 + vec2(uTime * 0.05, -uTime * 0.03), foot * 0.045);
     float fine = fbmAA(xz * 0.17 - vec2(uTime * 0.11, uTime * 0.07), foot * 0.17);
     float nzN = smoothstep(0.3, 0.64, nz);
@@ -1405,20 +1506,33 @@ void main() {
     float scum = s.surf * web * smoothstep(0.3, 0.7, 0.6 * fine + 0.4 * nz) * 0.6;
     // Wind whitecaps: small streaks drawn out downwind on the crests (a few
     // percent of the sea in a strong breeze), not blotches; far off, a faint whitening.
-    vec2 wd = length(uWind) > 0.1 ? normalize(uWind) : vec2(1.0, 0.0);
+    vec2 wd = speed > 0.1 ? wind / speed : vec2(1.0, 0.0);
     vec2 wq = vec2(dot(xz, wd), dot(xz, vec2(-wd.y, wd.x)));
     float capN = 0.5;
     if (windCaps > 0.0 && foot < 4.0) capN = mix(0.6 * vnoise(wq * vec2(0.22, 0.65) - vec2(uTime * 0.5, 0.0)) + 0.4 * vnoise(wq * vec2(0.55, 1.5) + vec2(3.1, 7.7)), 0.5, smoothstep(1.0, 4.0, foot));
-    float windCap = windCaps * smoothstep(0.3, 0.9, crest) * (smoothstep(0.8 - 0.08 * windCaps, 0.92, capN) + 0.12 * smoothstep(1.0, 4.0, foot));
+    // In a gale they're more and bigger, breaking further down the crests.
+    float windCap = windCaps * smoothstep(0.3 - 0.2 * gale, 0.9 - 0.3 * gale, crest) * smoothstep(0.8 - 0.08 * windCaps - 0.06 * gale, 0.92 - 0.03 * gale, capN) * (1.0 - smoothstep(1.0, 4.0, foot));
+    // Further off, scattered caps at the wind's cover (they flare in gusts).
+    windCap = max(windCap, capDots(ocean, uWind, foot) * (0.8 + 0.4 * gust) * smoothstep(0.7, 2.0, foot));
+    // Gale streaks: bands of old foam laid down the wind, all over the sea.
+    float streaks = galeStreaks(ocean, uWind, foot) * (0.75 + 0.25 * web / 0.45);
     float whitecap = max(smoothstep(0.075, 0.11, s.steep) * smoothstep(0.7, 0.95, fineN), windCap) * 0.85;
     float shore = 1.0 - smoothstep(0.0, 0.15 + 0.6 * s.surf, depth);
     float lace = shore * smoothstep(0.35, 0.6, fine + 0.25 * sin(uTime * 1.3 + xz.x * 0.05));
     col = mix(col, col * 0.8 + vec3(0.06, 0.14, 0.14), s.surf * 0.5); // aerated, churned water
-    foam = clamp(max(max(whitewater, scum), max(whitecap, lace)), 0.0, 1.0);
+    foam = clamp(max(max(whitewater, scum), max(max(whitecap, streaks), lace)), 0.0, 1.0);
     vec3 foamCol = vec3(0.95, 0.97, 0.98) * (uAmbient * 0.95 + uSunColor * (0.5 + 0.45 * ndl)) + vec3(0.04, 0.06, 0.07) * crest;
     col = mix(col, foamCol, foam);
     // Offshore spray: a thin, streaky veil trailing the lips downwind.
     if (s.spray > 0.0) veil = s.spray * smoothstep(0.25, 0.75, 0.6 * fine + 0.5 * vnoise(xz * 0.6 + uWind * uTime * 0.25)) * 0.7;
+    // Spindrift: spray torn off the crests in a gale, racing downwind.
+    if (gale > 0.0 && foot < 30.0) {
+      vec2 sq = vec2(dot(ocean, wd), dot(ocean, vec2(-wd.y, wd.x))) - vec2(0.6 * speed * uTime, 0.0);
+      float drift_ = mix(vnoise(sq / vec2(9.0, 0.9)), 0.5, smoothstep(0.4, 1.5, foot));
+      float drift2 = vnoise(sq / vec2(30.0, 6.0) + 2.3);
+      float sd = gale * smoothstep(0.45 - 0.15 * gust, 0.85, crest) * smoothstep(0.35, 0.75, 0.55 * drift_ + 0.45 * drift2);
+      veil = max(veil, sd * (0.55 + 0.25 * gust) * (1.0 - smoothstep(10.0, 30.0, foot)));
+    }
     col = mix(col, foamCol * 1.05, veil);
   }
 

@@ -625,6 +625,7 @@ export class Scene {
       uDeckOn: { value: 0 },
       uRain: { value: 0 },
       uWind: { value: new THREE.Vector2() },
+      uGust: { value: 1.35 },
       uHaze: { value: new THREE.Vector4(1, 0, 0, 0.75) },
       uFogNear: { value: 5000 },
       uFogFar: { value: 32000 },
@@ -1539,6 +1540,7 @@ export class Scene {
     u.uCloud.value = sk.cloud;
     u.uRain.value = sk.rain;
     (u.uWind.value as THREE.Vector2).set(...sk.wind);
+    u.uGust.value = sk.gust;
     (u.uHaze.value as THREE.Vector4).set(this.hazeStrength, sk.rayleigh, sk.marine, sk.mieGlow);
     u.uFogNear.value = sk.fogNear;
     u.uFogFar.value = sk.fogFar;

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { moonEquatorial, moonPosition, nextSunEvent, skyState, sunEquatorial, sunPosition, toWorld, weatherAt, CLEAR } from '../src/sim/sky';
+import { gustRatio, moonEquatorial, moonPosition, nextSunEvent, skyState, sunEquatorial, sunPosition, toWorld, weatherAt, CLEAR } from '../src/sim/sky';
 
 const RAD = Math.PI / 180;
 const sep = (a: { ra: number; dec: number }, b: { ra: number; dec: number }) =>
@@ -92,5 +92,24 @@ describe('aerial perspective', () => {
     const row = { t: 0, visKm: 20, windMs: 4, windDir: 180, precipMm: 0, cloud: 0 };
     expect(weatherAt([{ ...row, humidityPct: 80 }, { ...row, t: 3600, humidityPct: 100 }], 1800)?.humidityPct).toBe(90);
     expect(weatherAt([row], 0)?.humidityPct).toBe(60);
+  });
+});
+
+describe('gusts (#71)', () => {
+  test('gust ratio from the forecast, a typical one otherwise', () => {
+    expect(gustRatio(10, 15)).toBeCloseTo(1.5, 6);
+    expect(gustRatio(10, 40)).toBe(2);
+    expect(gustRatio(20, 8)).toBe(1.35); // sandbox gale over a calm forecast's gusts
+    expect(gustRatio(0, 3)).toBe(1.35);
+    expect(gustRatio(10, null)).toBe(1.35);
+  });
+  test('weatherAt carries gusts through, and the sky hands the ratio on', () => {
+    const row = { t: 0, cloud: 50, visKm: 20, precipMm: 0, windMs: 10, windDir: 270, gustMs: 14 };
+    const w = weatherAt([row, { ...row, t: 3600, gustMs: 18 }], 1800)!;
+    expect(w.gustMs).toBeCloseTo(16, 6);
+    expect(weatherAt([{ ...row, gustMs: null }], 0)!.gustMs).toBeUndefined();
+    const sky = skyState({ alt: 30, az: 180 }, { alt: -10, az: 0 }, 0.5, w);
+    expect(sky.gust).toBeCloseTo(1.6, 6);
+    expect(skyState({ alt: 30, az: 180 }, { alt: -10, az: 0 }, 0.5, CLEAR).gust).toBe(1.35);
   });
 });
