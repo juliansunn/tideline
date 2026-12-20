@@ -10,6 +10,9 @@ import { NOISE_N } from './noiseLattice';
 // World space: x east (m), y up (m, vertically exaggerated), z south (m).
 // Grid row 0 is the north edge, so z = v * extentY.
 
+/** Last part of the simulation window where exposed bathymetry meets
+ * the lower-resolution horizon rings. */
+export const BED_EDGE_M = 600;
 export const BED_GLSL = /* glsl */ `
 uniform float uRise;
 // Exposed sediment. Use only the measured gradient and depth, including
@@ -1057,6 +1060,8 @@ in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 uniform float uLevel;
+uniform float uRise;
+uniform float uWaterEdge;
 out vec2 vUV;
 out vec3 vPos;
 out float vH;
@@ -1068,6 +1073,10 @@ void main() {
   e = shoreElev(e, clamp(uvT, 0.0, 1.0), uLevel);
   vec2 xz = uvT * uExtent;
   float k = smoothstep(0.0, 1.0, tileFadeAt(clamp(uvT, 0.0, 1.0)));
+  if (uRise < 0.0 && uWaterEdge > 0.0 && e < 1.5) {
+    vec2 edge = min(xz, uExtent - xz);
+    k *= smoothstep(0.0, ${BED_EDGE_M.toFixed(1)}, min(edge.x, edge.y));
+  }
   if (k < 1.0) e = mix(underElev(xz, e), e, k);
   vec3 pos = vec3(xz.x, e * uExag, xz.y);
   vUV = uvT;
@@ -1181,8 +1190,15 @@ void main() {
   if (uRise < 0.0 && e < uBedDatum + 1.5) {
     float code = uHasLand > 0.5 ? texelFetch(uLand, ivec2(round(g)), 0).r * 255.0 : 0.0;
     // Avoid recolouring leveed land, inland lakes and below-sea-level basins.
-    if (abs(code - 2.0) < 0.5 || (code < 0.5 && e < uBedDatum))
-      albedo = seaBed(uBedDatum - e, n, e - uLevel);
+    if (abs(code - 2.0) < 0.5 || (code < 0.5 && e < uBedDatum)) {
+      // Colour the same blended bed as the vertices, easing from the
+      // rings' ambient term to the detailed window's baked occlusion.
+      vec2 edge = min(vPos.xz, uExtent - vPos.xz);
+      float k = uWaterEdge > 0.0 ? smoothstep(0.0, ${BED_EDGE_M.toFixed(1)}, min(edge.x, edge.y)) : 1.0;
+      float h = mix(vH, e, k);
+      albedo = seaBed(uBedDatum * k - h, n, h - uLevel);
+      ao = mix(0.55556, ao, k);
+    }
   }
   // Wet shore. Sand the swash has just run over is soaked: dark and glossy.
   // Up to the last high tide's reach (plus a little spray) it stays damp:
