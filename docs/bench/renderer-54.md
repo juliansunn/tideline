@@ -259,3 +259,20 @@ drawing with long intervals do not trigger it. Constant 70 ms frames
 that never improve return to rung 0. These are synthetic tests.
 The change does not prevent isolated stalls and needs new Auto
 measurements under controlled load.
+
+### Integrated run with boats and sea-floor rendering
+
+With the revised governor, on the same Santa Cruz path after 22 seconds of
+warmup, the shared Mac recorded the following results. The one-minute
+system load average reached 74. The run verifies overload handling under
+contention. Isolated stalls still exceed the target.
+
+| Mode | Buffer | FPS | p95 ms | Worst ms | Over 50 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Auto, ended on rung 6 | 1874 × 1171 | 54.6 | 33.3 | 83.4 | 1 |
+| High | 3024 × 1890 | 36.3 | 33.4 | 100.0 | 1 |
+
+An earlier 16-second warmup run had a 2.72 s Auto stall and three High
+frames over 50 ms. With changing system load, neither run isolates the
+effect of the governor. A quiet machine and a physical phone are still
+needed for acceptance.
