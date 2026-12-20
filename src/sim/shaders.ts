@@ -1,6 +1,7 @@
 // GLSL ES 3.0 for the sky, terrain, water and the cut-away walls. Three.js
 // adds the #version line (RawShaderMaterial + GLSL3).
 
+import { WAKE_GLSL } from './boats/wakes';
 import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
 import { CLIP_GLSL } from './clipmap';
 import { CLOSEUP_GLSL } from './closeup';
@@ -731,7 +732,7 @@ void main() {
 // Gerstner loop: the plunging lip), then turn into a bore: a steep white front
 // with a long sloping back that runs up the beach as swash.
 
-const WAVES = /* glsl */ `
+export const WAVES = /* glsl */ `
 uniform float uLevel;
 uniform sampler2D uWave0;
 uniform sampler2D uWave1;
@@ -1282,7 +1283,7 @@ void main() {
 // the water plane, so detail goes where the camera looks (crests and lips up
 // close, cheap far away). Fragments outside the region are discarded.
 // Match the surrounding ocean at the edge of loaded tiles (no edge on spot pages).
-const WATER_EDGE = /* glsl */ `
+export const WATER_EDGE = /* glsl */ `
 uniform float uWaterEdge;
 uniform float uAerial;
 float windowEdgeK(vec2 xz) {
@@ -1354,6 +1355,7 @@ uniform sampler2D uMask;
 uniform sampler2D uLand;
 uniform float uHasLand;
 uniform float uChop;
+${WAKE_GLSL}
 out highp vec4 fragColor;
 
 // Mean square slope of the chop's normal tilt (vnoiseSlope * CHOP), per unit
@@ -1543,6 +1545,11 @@ void main() {
     col = mix(col, foamCol * 1.05, veil);
   }
 
+  if (uWakeCount > 0) {
+    float wake = vesselFoam(vPos.xz, foot);
+    col = mix(col, vec3(0.87, 0.96, 0.98) * (uAmbient + 0.9 * uSunColor), wake);
+    foam = max(foam, wake);
+  }
   float alpha = mix(0.45, 1.0, smoothstep(0.0, 4.0, depth));
   alpha = max(alpha, max(max(foam, veil), fres * 0.9));
   // Feather the waterline: where the surface (wave included) is only a film

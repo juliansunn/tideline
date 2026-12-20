@@ -1,10 +1,12 @@
 // Live traffic for explore mode: real aircraft (adsb.lol) and ships
-// (aisstream, via /api/traffic/sea) drawn as two instanced meshes. Fixes
+// (aisstream, via /api/traffic/sea) drawn as instanced models. Fixes
 // arrive every few seconds; between them each one is dead-reckoned along
 // its velocity, and a new fix is eased into over a second or so instead of
 // snapping. Models grow with distance so they stay visible from high up.
 
 import * as THREE from 'three';
+import { boatForAis } from './boats/models';
+import type { Vessel } from './boats/wakes';
 import { COMMON } from './shaders';
 import type { Scene } from './scene';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -172,19 +174,6 @@ function merge(parts: Part[], normals = true) {
   return out;
 }
 
-/** A ship 1 unit long: pointed bow toward -z, hull painted per instance, white superstructure aft. */
-function shipGeometry() {
-  const s = new THREE.Shape();
-  s.moveTo(0, -0.5); s.lineTo(0.08, -0.32); s.lineTo(0.08, 0.46); s.lineTo(0.06, 0.5); s.lineTo(-0.06, 0.5); s.lineTo(-0.08, 0.46); s.lineTo(-0.08, -0.32); s.closePath();
-  const hull = new THREE.ExtrudeGeometry(s, { depth: 0.07, bevelEnabled: false }).rotateX(Math.PI / 2).translate(0, 0.05, 0);
-  const white = new THREE.Color(0.9, 0.9, 0.88);
-  return merge([
-    { g: hull, ch: 1 },
-    { g: new THREE.BoxGeometry(0.13, 0.08, 0.14).translate(0, 0.09, 0.32), col: white },
-    { g: new THREE.BoxGeometry(0.1, 0.05, 0.08).translate(0, 0.15, 0.34), col: white },
-  ]);
-}
-
 /** Part colours of the Blender models by material name; a number is a paint channel (1 tail, 2 body, 3 belly). */
 const PART: Record<string, [number, number, number] | number> = {
   body: 2, belly: 3, paint: 1, dark: [0.1, 0.1, 0.12], glass: [0.05, 0.07, 0.11], metal: [0.55, 0.56, 0.58],
@@ -226,24 +215,12 @@ async function loadModel(loader: GLTFLoader, family: Family) {
   return { geo, spots: lightSpots(geo) };
 }
 
-/** Hull colour by AIS ship type. */
-function shipColour(kind: number, c: THREE.Color) {
-  if (kind >= 60 && kind < 70) return c.setRGB(0.92, 0.92, 0.95); // passenger
-  if (kind >= 70 && kind < 80) return c.setRGB(0.55, 0.12, 0.1); // cargo
-  if (kind >= 80 && kind < 90) return c.setRGB(0.12, 0.12, 0.14); // tanker
-  if (kind === 30) return c.setRGB(0.85, 0.45, 0.1); // fishing
-  if (kind === 36 || kind === 37) return c.setRGB(0.95, 0.95, 0.95); // sailing, pleasure
-  if (kind >= 50 && kind < 60) return c.setRGB(0.95, 0.75, 0.15); // tugs, pilots, SAR
-  if (kind === 35) return c.setRGB(0.4, 0.45, 0.5); // military
-  return c.setRGB(0.25, 0.32, 0.45);
-}
-
 /** One mover: the last fix, its velocity and the correction still easing out. */
 type Track = {
   lat: number; lon: number; t: number;
   vN: number; vE: number; vy: number;
   alt: number | null; heading: number; pitch: number;
-  len: number; kind: number;
+  len: number; kind: number; seed?: number;
   /** Planes: model family, turn rate (rad/s, + right) and the bank drawn. */
   family: Family; turn: number; bank: number; colour: string; body: string; belly: string;
   /** Planes: what the card shows. */
@@ -278,7 +255,7 @@ export class Traffic {
   private lightN = 0;
   private l = new THREE.Vector3();
   private c2 = new THREE.Color();
-  private shipMesh: THREE.InstancedMesh;
+  readonly vessels: Vessel[] = [];
   private card: PlaneCard;
   private mat: THREE.RawShaderMaterial;
   private lastAir = -Infinity;
@@ -291,7 +268,6 @@ export class Traffic {
   private e = new THREE.Euler(0, 0, 0, 'YXZ');
   private v = new THREE.Vector3();
   private s = new THREE.Vector3();
-  private c = new THREE.Color();
   enabled = true;
   /** Draw planes larger, each in a ring ("Highlight planes" in the settings). */
   highlight = false;
@@ -301,7 +277,6 @@ export class Traffic {
   constructor(private scene: Scene) {
     const clock = { value: 0 };
     this.mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS, side: THREE.DoubleSide, uniforms: { ...scene.shared, uClock: clock } });
-    this.shipMesh = this.mesh(shipGeometry(), MAX_SHIPS);
     const loader = new GLTFLoader();
     for (const f of FAMILIES)
       loadModel(loader, f).then(({ geo, spots }) => {
@@ -431,7 +406,9 @@ export class Traffic {
       if (old && old.t === s.t) { old.seen = Date.now() / 1000; continue; } // nothing new
       // Under a knot: moored or drifting, hold still (AIS courses are noise then).
       const moving = s.sogMs > 0.5, cog = (s.cog * Math.PI) / 180;
-      this.take(this.ships, s.id, {
+      let seed = 0;
+      for (const ch of s.id) seed = Math.imul(seed, 31) + ch.charCodeAt(0);
+      this.take(this.ships, s.id, { seed,
         lat: s.lat, lon: s.lon, t: s.t, alt: null,
         vN: moving ? s.sogMs * Math.cos(cog) : 0, vE: moving ? s.sogMs * Math.sin(cog) : 0, vy: 0,
         heading: (s.heading * Math.PI) / 180, pitch: 0,
@@ -447,7 +424,8 @@ export class Traffic {
     const dt = this.prev ? Math.min(0.1, (nowMs - this.prev) / 1000) : 0;
     this.prev = nowMs;
     const show = this.enabled && !!this.scene.farField;
-    this.shipMesh.visible = this.lights.visible = show;
+    this.vessels.length = 0;
+    this.lights.visible = show;
     for (const m of this.planeMeshes.values()) m.visible = show;
     if (!show) { this.card.hide(); return; }
     (this.mat.uniforms.uClock.value as number) = nowMs / 1000;
@@ -457,7 +435,7 @@ export class Traffic {
     const now = Date.now() / 1000;
     for (const [id, p] of this.planes) if (now - p.seen > PLANE_TTL) this.planes.delete(id);
     this.placePlanes(dt, now);
-    this.shipMesh.count = this.place(this.ships.values(), this.shipMesh, MAX_SHIPS, dt, now, MIN_SHIP, false);
+    if (this.ships.size) this.place(this.ships.values(), null, MAX_SHIPS, dt, now, MIN_SHIP);
     const lg = this.lights.geometry;
     lg.setDrawRange(0, this.lightN);
     for (const k of ['position', 'color', 'kind']) {
@@ -479,7 +457,7 @@ export class Traffic {
       if (!list) by.set(t.family, (list = []));
       list.push(t);
     }
-    for (const [f, mesh] of this.planeMeshes) mesh.count = this.place(by.get(f) ?? [], mesh, MAX_PER_FAMILY[f], dt, now, this.highlight ? MIN_PLANE_HI : MIN_PLANE, true);
+    for (const [f, mesh] of this.planeMeshes) mesh.count = this.place(by.get(f) ?? [], mesh, MAX_PER_FAMILY[f], dt, now, this.highlight ? MIN_PLANE_HI : MIN_PLANE);
   }
   /** placePlanes' per-family lists, reused. */
   private byFamily = new Map<Family, Track[]>();
@@ -511,7 +489,8 @@ export class Traffic {
     return this.planes.get(id);
   }
 
-  private place(tracks: Iterable<Track>, mesh: THREE.InstancedMesh, max: number, dt: number, now: number, minSize: number, air: boolean) {
+  private place(tracks: Iterable<Track>, mesh: THREE.InstancedMesh | null, max: number, dt: number, now: number, minSize: number) {
+    const air = !!mesh;
     const sc = this.scene, far = sc.farField!, exag = sc.exag, eye = sc.shared.uEye.value as THREE.Vector3;
     const fade = Math.exp(-dt / EASE);
     const ms = performance.now();
@@ -545,22 +524,29 @@ export class Traffic {
       // coordinated turn would (tan bank = v·ω / g), eased.
       const speed = Math.hypot(t.vN, t.vE);
       const heading = t.heading + (air ? t.turn * Math.min(age, 15) : 0);
-      const wantBank = air && t.alt !== null ? Math.max(-0.5, Math.min(0.5, Math.atan((speed * t.turn) / 9.81))) : 0;
+      if (!mesh) {
+        this.vessels.push({ x, z, heading, length: size, type: boatForAis(t.kind, t.len),
+          seed: t.seed ?? 0, speed: age < 600 ? speed : 0 });
+        n++;
+        continue;
+      }
+      const wantBank = t.alt !== null ? Math.max(-0.5, Math.min(0.5, Math.atan((speed * t.turn) / 9.81))) : 0;
       t.bank += (wantBank - t.bank) * (1 - fade);
-      this.e.set(air ? t.pitch : 0, -heading, air ? -t.bank : 0);
+      this.e.set(t.pitch, -heading, -t.bank);
       this.q.setFromEuler(this.e);
       this.s.setScalar(size);
       mesh.setMatrixAt(n, this.m.compose(this.v, this.q, this.s));
-      mesh.setColorAt(n, air ? colourOf(t.colour) : shipColour(t.kind, this.c));
+      mesh.setColorAt(n, colourOf(t.colour));
       const body = mesh.geometry.attributes.iBody as THREE.InstancedBufferAttribute, belly = mesh.geometry.attributes.iBelly as THREE.InstancedBufferAttribute;
       const b = t.body ? colourOf(t.body) : BODY;
       body.setXYZ(n, b.r, b.g, b.b);
-      const moving = air && (t.alt !== null || speed > 1);
+      const moving = t.alt !== null || speed > 1;
       const e = t.belly ? colourOf(t.belly) : BELLY;
       belly.setXYZW(n, e.r, e.g, e.b, moving ? 1 : 0);
-      if (air) this.addLights(t, this.m, moving, t.alt !== null);
+      this.addLights(t, this.m, moving, t.alt !== null);
       n++;
     }
+    if (!mesh) return n;
     // Upload only the instances drawn.
     for (const a of [mesh.instanceMatrix, mesh.instanceColor!, mesh.geometry.attributes.iBody as THREE.BufferAttribute, mesh.geometry.attributes.iBelly as THREE.BufferAttribute]) {
       a.clearUpdateRanges();
@@ -605,14 +591,14 @@ export class Traffic {
   get counts() {
     let planes = 0;
     for (const m of this.planeMeshes.values()) planes += m.count;
-    return { planes, ships: this.shipMesh.count };
+    return { planes, ships: this.vessels.length };
   }
 
   dispose() {
     this.disposed = true;
     this.abort.abort();
     this.card.dispose();
-    for (const m of [...this.planeMeshes.values(), this.shipMesh]) {
+    for (const m of this.planeMeshes.values()) {
       this.scene.layers.remove(m);
       m.geometry.dispose();
       m.dispose();

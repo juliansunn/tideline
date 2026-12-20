@@ -14,7 +14,7 @@
 // by AIS type and length: boatForAis) hand the fleet BoatInstances.
 
 import * as THREE from 'three';
-import { COMMON } from '../shaders';
+import { COMMON, WAVES, WATER_EDGE } from '../shaders';
 
 export const BOAT_TYPES = ['sail', 'motor', 'runabout', 'dinghy', 'fishing', 'ferry', 'tug', 'container', 'tanker'] as const;
 export type BoatType = (typeof BOAT_TYPES)[number];
@@ -26,7 +26,7 @@ export type BoatType = (typeof BOAT_TYPES)[number];
  *  type: which model; seed: any integer, picks its colours and proportions;
  *  y: height of the waterline in metres, when not the fleet's water level
  *  (a boat at a fixed pier at low tide, one hauled out). */
-export type BoatInstance = { x: number; z: number; heading: number; length: number; type: BoatType; seed: number; y?: number };
+export type BoatInstance = { x: number; z: number; heading: number; length: number; type: BoatType; seed: number; swing?: boolean; y?: number };
 
 /** Typical overall lengths (m) per type: for placement and for live ships with no length. */
 export const BOAT_LENGTHS: Record<BoatType, [min: number, max: number]> = {
@@ -234,7 +234,7 @@ export function loadBoatModels(url = BOATS_URL): Promise<BoatModels> {
 
 // ---- drawing ----------------------------------------------------------------
 
-const VS = /* glsl */ `${COMMON}
+const VS = /* glsl */ `${COMMON}${WAVES}${WATER_EDGE}
 in vec3 position;
 in vec3 normal;
 in vec3 color;
@@ -242,7 +242,9 @@ in float paint;
 in vec3 mast;
 in mat4 instanceMatrix;
 in vec3 instanceColor;
-in vec3 iAccent;
+in vec4 iAccent; // w: negative for fixed height, zero in slips, positive mooring phase
+uniform float uMoorHeading;
+uniform float uBoatDetail;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
 uniform float uPxAngle;
@@ -259,13 +261,41 @@ void main() {
     float k = clamp(0.6 * d * uPxAngle / r, 1.0, 60.0);
     p.xz = mast.xy + (p.xz - mast.xy) * k;
   }
-  vec4 w = instanceMatrix * vec4(p, 1.0);
+  vec3 origin = instanceMatrix[3].xyz;
+  mat3 basis = mat3(instanceMatrix);
+  if (iAccent.w > 0.0) {
+    float yaw = uMoorHeading + 0.14 * sin(uTime * 0.041 + iAccent.w);
+    float c = cos(yaw), s = sin(yaw);
+    basis = mat3(c, 0., s, 0., 1., 0., -s, 0., c) * basis;
+  }
+  // One rigid pose per instance. Sample WATER_VS at the waterline centre,
+  // including horizontal Gerstner drift, refraction, LOD and bake crossfade.
+  vec2 uv = origin.xz / uExtent;
+  float L = length(basis[2]), d = distance(origin, uEye);
+  float amount = 1.0 - smoothstep(850.0, 1800.0, d / uBoatDetail);
+  if (amount > 0.0 && uAerial < 1.0 && iAccent.w >= 0.0 &&
+      all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+    float depth = uLevel - softElev(uv);
+    if (depth > 0.0) {
+      Surf surf = waves(uv, origin.xz, depth, gridAt(origin));
+      amount *= windowEdgeK(origin.xz);
+      origin += surf.disp * amount;
+      // Pitch and roll follow the tangent plane. Limit heel on a plunging
+      // lip and damp the slope on long ships spanning several wave faces.
+      vec3 up = normalize(cross(surf.tz, surf.tx));
+      vec2 tilt = up.xz * amount / (max(0.85, up.y) + L * 0.012);
+      vec3 y = normalize(vec3(tilt.x, 1.0, tilt.y));
+      vec3 x = normalize(cross(y, basis[2]));
+      basis = mat3(x * length(basis[0]), y * length(basis[1]), cross(x, y) * L);
+    }
+  }
+  vec4 w = vec4(origin + basis * p, 1.0);
   // The earth's curve, as the terrain draws it.
   vec2 dc = w.xz - uEye.xz;
   w.y -= dot(dc, dc) / (2.0 * 6371000.0);
   vPos = w.xyz;
-  vN = mat3(instanceMatrix) * normal;
-  vCol = paint < 0.5 ? color : paint < 1.5 ? instanceColor : iAccent;
+  vN = basis * normal;
+  vCol = paint < 0.5 ? color : paint < 1.5 ? instanceColor : iAccent.rgb;
   // Below the waterline: antifouling, darker.
   if (position.y < -0.004) vCol *= 0.45;
   gl_Position = projectionMatrix * viewMatrix * w;
@@ -322,7 +352,7 @@ export class BoatFleet extends THREE.Group {
     this.name = 'boats';
     this.material = new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS, side: THREE.DoubleSide,
-      uniforms: { ...shared, uPxAngle: { value: 0.001 } },
+      uniforms: { ...shared, uPxAngle: { value: 0.001 }, uMoorHeading: { value: 0 }, uBoatDetail: { value: 1 } },
     });
   }
 
@@ -348,7 +378,7 @@ export class BoatFleet extends THREE.Group {
     for (const t of BOAT_TYPES) {
       const want = count.get(t) ?? 0, have = this.meshes.get(t);
       if (have && have[0].instanceMatrix.count >= want && want > 0) continue;
-      if (have) for (const mesh of have) { this.remove(mesh); mesh.dispose(); }
+      if (have) for (const mesh of have) { this.remove(mesh); mesh.geometry.dispose(); mesh.dispose(); }
       this.meshes.delete(t);
       if (!want) continue;
       const cap = Math.ceil(want * 1.25);
@@ -359,13 +389,36 @@ export class BoatFleet extends THREE.Group {
         mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3).setUsage(THREE.DynamicDrawUsage);
         // The accent colour rides on its own instanced attribute, per mesh (the geometry is shared between meshes of a level only).
         mesh.geometry = g.clone();
-        mesh.geometry.setAttribute('iAccent', new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3).setUsage(THREE.DynamicDrawUsage));
+        mesh.geometry.setAttribute('iAccent', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage));
         mesh.count = 0;
         mesh.frustumCulled = false; // culled per boat in update()
         mesh.matrixAutoUpdate = false;
         this.add(mesh);
         return mesh;
       }));
+    }
+    this.dirty = true;
+  }
+
+  /** Live fixes usually move the same roster. Keep the palettes, LOD
+   * history and buffer allocations until a hull arrives or leaves. */
+  move(list: BoatInstance[]) {
+    if (list.length !== this.list.length || list.some((b, i) =>
+      this.list[i].seed !== b.seed || this.list[i].type !== b.type)) {
+      this.set(list.slice());
+      return;
+    }
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i], prev = this.list[i], m = this.mats, j = i * 16;
+      if (b.heading !== prev.heading || b.length !== prev.length) {
+        const c = Math.cos(b.heading), s = Math.sin(b.heading);
+        const ratio = b.length / prev.length;
+        const beam = Math.hypot(m[j], m[j + 2]) * ratio;
+        m[j] = c * beam; m[j + 2] = s * beam; m[j + 5] *= ratio;
+        m[j + 8] = -s * b.length; m[j + 10] = c * b.length;
+      }
+      m[j + 12] = b.x; m[j + 14] = b.z;
+      this.list[i] = b;
     }
     this.dirty = true;
   }
@@ -377,6 +430,7 @@ export class BoatFleet extends THREE.Group {
     if (!this.dirty && key.length === this.lastKey.length && key.every((v, i) => v === this.lastKey[i])) return this.stats;
     this.lastKey = key;
     this.dirty = false;
+    this.material.uniforms.uBoatDetail.value = this.detail;
     (this.material.uniforms.uPxAngle.value as number) = pxAngle;
     this.pv.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.pv);
@@ -402,7 +456,8 @@ export class BoatFleet extends THREE.Group {
       M.set(mats.subarray(i * 16, i * 16 + 16), k * 16);
       M[k * 16 + 13] = y;
       (mesh.instanceColor!.array as Float32Array).set(cols.subarray(i * 6, i * 6 + 3), k * 3);
-      ((mesh.geometry.attributes.iAccent as THREE.InstancedBufferAttribute).array as Float32Array).set(cols.subarray(i * 6 + 3, i * 6 + 6), k * 3);
+      const phase = b.y !== undefined ? -1 : b.swing ? 0.01 + (b.seed & 1023) * (Math.PI / 512) : 0;
+      mesh.geometry.attributes.iAccent.setXYZW(k, cols[i * 6 + 3], cols[i * 6 + 4], cols[i * 6 + 5], phase);
       counts.set(mesh, k + 1);
       stats.drawn++; stats.lods[l]++;
       stats.triangles += (mesh.geometry.index!.count / 3);

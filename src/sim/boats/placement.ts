@@ -15,9 +15,7 @@
 // Deterministic: every choice is hashed from where it is, so a reload (or a
 // rebuild of the tile) puts the same boats in the same slips.
 //
-// The instance format is the boat models' (#74, src/sim/boats/models.ts):
-// {x, z, heading, length, type, seed}. Until those land the boats layer draws
-// placeholder hulls from it (moored.ts).
+// moored.ts converts packed placements to fleet instances.
 
 import type { VectorTile } from '@mapbox/vector-tile';
 import type { Pier } from '../detailBuild';

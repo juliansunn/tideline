@@ -2,6 +2,7 @@
 // walls of the region block. The camera is an orbit around a target (see
 // nav.ts); picking ray-marches the heightmap so it matches the shader.
 
+import { Wakes } from './boats/wakes';
 import { CLOSE_FADE_COUNT } from './closeup';
 import * as THREE from 'three';
 import {
@@ -334,6 +335,7 @@ export class Scene {
     return g && { h: g.h, src: String(g.z) };
   }
   /** Extra layers (clouds, buildings): drawn with the scene. */
+  readonly wakes = new Wakes();
   readonly layers = new THREE.Group();
   /** The uniforms every shader shares (sun, sky, haze, eye, exaggeration). */
   get shared() {
@@ -542,6 +544,7 @@ export class Scene {
 
     // One set of uniform objects shared by every material: one update feeds all.
     this.uniforms = {
+      ...this.wakes.uniforms,
       uFloatLinear: { value: linear },
       uElev: { value: this.elevTex },
       uElevSoft: { value: this.elevTex },

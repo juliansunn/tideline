@@ -278,10 +278,11 @@ function attachWorld(engine: Engine, world: World, on: {
     closeup.update();
     traffic.update();
     roads.update();
-    boats.update();
+    boats.enabled = detail.enabled;
+    boats.update(engine.qualityRung, traffic.vessels);
   };
   const stopFlight = () => rig.cancelMove();
-  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __roads: roads, __plane: plane, __detail: detail });
+  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __boats: boats, __roads: roads, __plane: plane, __detail: detail });
 
   // What's still loading, for the HUD ('' once everything is in): the
   // quadtree's wanted tiles, or the window's nine.
