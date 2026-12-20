@@ -240,7 +240,7 @@ export class HarbourTraffic {
     const keep = (id: number, p: typeof tmp, type: BoatType, length: number, farM: number) => {
       const [x, z] = far.toLocal(p.lon, p.lat);
       const d = Math.hypot(x - ex, z - ez);
-      if (d > farM) return false;
+      if (d > farM || (sc.rise < 0 && !sc.seaAt(x, z))) return false;
       for (const q of this.suppress) if ((q.x - x) ** 2 + (q.z - z) ** 2 < this.suppressR2) return false;
       out.push({ d, lon: x, lat: z, heading: p.heading, type, length, id });
       return true;

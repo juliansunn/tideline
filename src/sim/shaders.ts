@@ -1,6 +1,7 @@
 // GLSL ES 3.0 for the sky, terrain, water and the cut-away walls. Three.js
 // adds the #version line (RawShaderMaterial + GLSL3).
 
+import { WAKE_GLSL } from './boats/wakes';
 import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
 import { CLIP_GLSL } from './clipmap';
 import { CLOSEUP_GLSL } from './closeup';
@@ -8,6 +9,23 @@ import { NOISE_N } from './noiseLattice';
 //
 // World space: x east (m), y up (m, vertically exaggerated), z south (m).
 // Grid row 0 is the north edge, so z = v * extentY.
+
+/** Last part of the simulation window where exposed bathymetry meets
+ * the lower-resolution horizon rings. */
+export const BED_EDGE_M = 600;
+export const BED_GLSL = /* glsl */ `
+uniform float uRise;
+// Exposed sediment. Use only the measured gradient and depth, including
+// on the coarse outer rings where texture detail would imply a survey.
+vec3 seaBed(float depth, vec3 n, float aboveWater) {
+  vec3 sand = vec3(0.70, 0.60, 0.43);
+  vec3 mud = mix(vec3(0.41, 0.36, 0.28), vec3(0.25, 0.27, 0.27), smoothstep(60.0, 900.0, depth));
+  vec3 sediment = mix(sand, mud, smoothstep(1.0, 35.0, depth));
+  float rock = smoothstep(0.005, 0.14, 1.0 - n.y);
+  vec3 bed = mix(sediment, vec3(0.32, 0.31, 0.30), rock);
+  return bed * mix(vec3(0.58, 0.65, 0.68), vec3(1.0), smoothstep(0.0, 3.0, aboveWater));
+}
+`;
 
 export const COMMON = /* glsl */ `
 precision highp float;
@@ -731,7 +749,7 @@ void main() {
 // Gerstner loop: the plunging lip), then turn into a bore: a steep white front
 // with a long sloping back that runs up the beach as swash.
 
-const WAVES = /* glsl */ `
+export const WAVES = /* glsl */ `
 uniform float uLevel;
 uniform sampler2D uWave0;
 uniform sampler2D uWave1;
@@ -1042,6 +1060,8 @@ in vec2 aUV;
 uniform mat4 projectionMatrix;
 uniform mat4 modelViewMatrix;
 uniform float uLevel;
+uniform float uRise;
+uniform float uWaterEdge;
 out vec2 vUV;
 out vec3 vPos;
 out float vH;
@@ -1053,6 +1073,10 @@ void main() {
   e = shoreElev(e, clamp(uvT, 0.0, 1.0), uLevel);
   vec2 xz = uvT * uExtent;
   float k = smoothstep(0.0, 1.0, tileFadeAt(clamp(uvT, 0.0, 1.0)));
+  if (uRise < 0.0 && uWaterEdge > 0.0 && e < 1.5) {
+    vec2 edge = min(xz, uExtent - xz);
+    k *= smoothstep(0.0, ${BED_EDGE_M.toFixed(1)}, min(edge.x, edge.y));
+  }
   if (k < 1.0) e = mix(underElev(xz, e), e, k);
   vec3 pos = vec3(xz.x, e * uExag, xz.y);
   vUV = uvT;
@@ -1097,6 +1121,8 @@ uniform bool uUseImagery;
 uniform bool uShowSwash;
 uniform float uRunup;
 uniform float uMhhw;
+uniform float uBedDatum;
+${BED_GLSL}
 uniform sampler2D uLand; // the water map's code per grid cell (flood.ts MAP_*): 3 inland water
 uniform float uHasLand;
 uniform float uWaterEdge;
@@ -1104,7 +1130,8 @@ uniform float uSeaHide; // deeper than this (m) the bed can't be seen through th
 uniform sampler2D uElevGrad; // ELEV_GRAD_FS, when uGradOn
 uniform float uGradOn;
 out highp vec4 fragColor;
-const bool LAKES = true; // (TERRAIN_CLIP_DRY_FS leaves them out)
+const bool LAKES = true;
+const bool SHORE = true;
 
 float inlandCell(ivec2 p) { return abs(texelFetch(uLand, clamp(p, ivec2(0), uSize - 1), 0).r * 255.0 - 3.0) < 0.5 ? 1.0 : 0.0; }
 // 0..1: how much of the ground here the map has as a lake or river.
@@ -1126,7 +1153,7 @@ vec3 ramp(float e) {
 void main() {
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
   // Seabed under opaque water: never seen, so not shaded.
-  if (uSeaHide > 0.0 && vH < uLevel - uSeaHide && softElev(vUV) < uLevel - uSeaHide && texture(uMask, vUV).r > 0.99) {
+  if (SHORE && uSeaHide > 0.0 && vH < uLevel - uSeaHide && softElev(vUV) < uLevel - uSeaHide && texture(uMask, vUV).r > 0.99) {
     if (uWaterEdge > 0.0 && uEye.y > uLevel * uExag && !waterCovered(seaUV(vPos, uLevel))) discard;
     fragColor = vec4(0.01, 0.06, 0.1, 1.0);
     return;
@@ -1160,13 +1187,26 @@ void main() {
   } else {
     albedo = ramp(e);
   }
+  if (uRise < 0.0 && e < uBedDatum + 1.5) {
+    float code = uHasLand > 0.5 ? texelFetch(uLand, ivec2(round(g)), 0).r * 255.0 : 0.0;
+    // Avoid recolouring leveed land, inland lakes and below-sea-level basins.
+    if (abs(code - 2.0) < 0.5 || (code < 0.5 && e < uBedDatum)) {
+      // Colour the same blended bed as the vertices, easing from the
+      // rings' ambient term to the detailed window's baked occlusion.
+      vec2 edge = min(vPos.xz, uExtent - vPos.xz);
+      float k = uWaterEdge > 0.0 ? smoothstep(0.0, ${BED_EDGE_M.toFixed(1)}, min(edge.x, edge.y)) : 1.0;
+      float h = mix(vH, e, k);
+      albedo = seaBed(uBedDatum * k - h, n, h - uLevel);
+      ao = mix(0.55556, ao, k);
+    }
+  }
   // Wet shore. Sand the swash has just run over is soaked: dark and glossy.
   // Up to the last high tide's reach (plus a little spray) it stays damp:
   // a shade darker. Above that, dry. Heights, not the mask's cells, set the
   // edges, so the bands follow the beach's contours; a little noise keeps
   // them from looking ruled. Only shore the sea reaches (the mask), so low
   // ground behind a dune doesn't darken.
-  vec2 m = texture(uMask, vUV).rg;
+  vec2 m = SHORE ? texture(uMask, vUV).rg : vec2(0.0);
   // No photographic sea through the translucent water while the window
   // grows out of the rings. Restore the detailed bed as waves take over.
   if (uWaterEdge > 0.0 && m.r >= 0.6 && e < uLevel) {
@@ -1282,7 +1322,7 @@ void main() {
 // the water plane, so detail goes where the camera looks (crests and lips up
 // close, cheap far away). Fragments outside the region are discarded.
 // Match the surrounding ocean at the edge of loaded tiles (no edge on spot pages).
-const WATER_EDGE = /* glsl */ `
+export const WATER_EDGE = /* glsl */ `
 uniform float uWaterEdge;
 uniform float uAerial;
 float windowEdgeK(vec2 xz) {
@@ -1354,6 +1394,8 @@ uniform sampler2D uMask;
 uniform sampler2D uLand;
 uniform float uHasLand;
 uniform float uChop;
+uniform float uRise;
+${WAKE_GLSL}
 out highp vec4 fragColor;
 
 // Mean square slope of the chop's normal tilt (vnoiseSlope * CHOP), per unit
@@ -1362,11 +1404,14 @@ const float CHOP_S2 = 0.114;
 void main() {
   if (any(lessThan(vUV, vec2(0.0))) || any(greaterThan(vUV, vec2(1.0)))) discard;
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
+  // While the asynchronous flood fill catches up, never draw its old
+  // footprint across newly exposed terrain.
+  if (uRise < 0.0 && elevSmooth(vUV) >= uLevel) discard;
   float wet = texture(uMask, vUV).r;
   if (wet < 0.6) {
     // Shifting the window clears the incoming strip of the flood mask.
     // Draw mapped, submerged ocean at the tide until the worker catches up.
-    if (uWaterEdge <= 0.0 || uHasLand < 0.5) discard;
+    if (uRise < 0.0 || uWaterEdge <= 0.0 || uHasLand < 0.5) discard;
     ivec2 cell = ivec2(round(vUV * vec2(uSize - 1)));
     float code = texelFetch(uLand, cell, 0).r * 255.0;
     if (abs(code - 2.0) > 0.5 || elevAt(cell) >= uLevel) discard;
@@ -1543,6 +1588,11 @@ void main() {
     col = mix(col, foamCol * 1.05, veil);
   }
 
+  if (uWakeCount > 0) {
+    float wake = vesselFoam(vPos.xz, foot);
+    col = mix(col, vec3(0.87, 0.96, 0.98) * (uAmbient + 0.9 * uSunColor), wake);
+    foam = max(foam, wake);
+  }
   float alpha = mix(0.45, 1.0, smoothstep(0.0, 4.0, depth));
   alpha = max(alpha, max(max(foam, veil), fres * 0.9));
   // Feather the waterline: where the surface (wave included) is only a film
@@ -1766,3 +1816,7 @@ void main() {
 export const TERRAIN_CLIP_FS = withClip(TERRAIN_FS);
 /** For blocks with no lake or river (lakeCells.ts): that code costs every pixel, used or not. */
 export const TERRAIN_CLIP_DRY_FS = TERRAIN_CLIP_FS.replace('const bool LAKES = true;', 'const bool LAKES = false;');
+
+/** Both flood channels are zero throughout the filtered block. Keep
+ * elevation-dependent effects, including low ground behind a berm. */
+export const TERRAIN_CLIP_UPLAND_FS = TERRAIN_CLIP_DRY_FS.replace('const bool SHORE = true;', 'const bool SHORE = false;');

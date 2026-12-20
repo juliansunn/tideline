@@ -7,7 +7,8 @@ test('deck and surface returns become a continuous shelf only in mapped ocean', 
   const heights = Float32Array.of(0, -7, 0.25, 2, 0, 18, -1);
   shapeOcean(heights, map, 7, 15);
   expect([...heights.slice(0, 3)]).toEqual([-15, -7, 0.25]);
-  for (let i = 3; i < 7; i++) expect(heights[i]).toBeCloseTo(-(i - 2.5) * 0.6);
+  for (let i = 3; i < 6; i++) expect(heights[i]).toBeCloseTo(-(i - 2.5) * 0.6);
+  expect(heights[6]).toBe(-1);
 });
 
 test('padded tiles agree with the full shelf, including diagonal shore distances', () => {

@@ -184,3 +184,95 @@ BASE=http://localhost:3123 UNCAPPED=1 WHOLE=1 \
   MODES=high,high:tnoclose,high:tnonormal,high,high:trees,high:buildings,high \
   node scripts/bench-gpu.mjs
 ```
+
+## Terrain outside the flood mask, 20 December 2026
+
+Profiled the same 5 s Santa Cruz pan at 1512 × 945 and DPR 2 in a
+production build of `ac13fd8`. Under load, uncapped High took
+23.2–23.6 ms p50. Skipping terrain draws reached 14.5 ms, skipping
+trees 19.7 ms, skipping buildings 21.8 ms and disabling MSAA 20.2 ms.
+These are separate omissions and change occlusion. They point to terrain
+as the first place to look. Auto with vsync reached 60 FPS on rung 6,
+with a 16.8 ms maximum. Fixed High reached 36.9 and 40.7 FPS and had
+six intervals over 50 ms across the two pans.
+
+The new terrain program compiles out shoreline shading when neither a
+lake nor a nonzero flood texel can contribute. The flood worker includes
+a 32 × 32 cell occupancy index (5,400 bytes at 2880 × 1920) with each
+mask. Both channels count, including intertidal and swash-only cells.
+Queries expand two cells for filtering. Unreachable low ground still gets
+its elevation-based shading. Tile fades, shadows, AA and imagery are unchanged.
+
+For an in-session control, `high:allshore` selects the old shader on dry
+blocks, sharing the camera path, loaded tiles and quality settings.
+`NATIVE=1` leaves Chrome's extension defaults and Auto's GPU timer alone.
+The benchmark waits for all nine terrain tiles to avoid timing an empty
+ocean when tile downloads fail.
+
+```sh
+BASE=http://localhost:3187 LOAD_MS=19000 NATIVE=1 MODES=auto,high:allshore,high,high,high:allshore node scripts/bench-gpu.mjs
+BASE=http://localhost:3187 LOAD_MS=15000 NATIVE=1 PHONE=1 MODES=auto,high node scripts/bench-gpu.mjs
+```
+
+On `afac4b0` with the optimization, I compared synchronous High renders
+of the same loaded scene. I changed just the visible upland materials to
+their shoreline equivalents and read back both postprocessed frames. All
+5,715,360 pixels matched in each view. The views used pitch 0.73,
+distance 1500 m at yaw 0, 0.2 and π, and distance 600 m at yaw 0. Between
+19 and 30 visible blocks used the new program per view.
+
+Matched production pans on the shared Mac with vsync, after the rebase
+on `afac4b0`, in trial order. The 1-minute load average exceeded 65 during
+these measurements. I discarded an earlier session that included a 14 s
+stall during severe host contention.
+
+| Mode | FPS | p50 ms | p95 ms | Worst ms | Over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Auto, ended on rung 5 | 52.4 | 16.7 | 33.4 | 133.4 | 1 |
+| High, allshore | 35.0 | 33.3 | 33.4 | 116.7 | 3 |
+| High | 35.3 | 33.3 | 33.4 | 133.2 | 2 |
+| High | 35.9 | 33.3 | 33.4 | 116.6 | 1 |
+| High, allshore | 34.7 | 33.3 | 33.4 | 33.5 | 0 |
+
+Each High pair had three frames over 50 ms. The small FPS difference
+does not establish an improvement in frame time. The 50 ms target
+remains open.
+
+The touch viewport (390 × 844, DPR 3, renderer capped at 2) ran Auto
+at 60 FPS, maximum 16.8 ms, and High at 59.4 FPS, maximum 50.0 ms.
+Both recorded zero intervals over 50 ms. This used the desktop GPU.
+Physical phone verification is still pending.
+
+### Auto overload response
+
+After the measurements above, I changed the emergency decision to
+check ten recent frames so an abrupt overload stays visible in
+an otherwise fast window. Three steady frames over 50 ms within that
+sample and two seconds can now trigger the usual descent of up to two
+rungs. This lets rung 0 drop Retina MSAA on the first decision. The
+same cost, cooldown, backoff and rollback rules apply to ordinary and
+emergency decisions.
+
+In the governor test, after 105 easy frames a burst of expensive
+70 ms frames triggers rung 2 on the third. Occasional spikes and cheap
+drawing with long intervals do not trigger it. Constant 70 ms frames
+that never improve return to rung 0. These are synthetic tests.
+The change does not prevent isolated stalls and needs new Auto
+measurements under controlled load.
+
+### Integrated run with boats and sea-floor rendering
+
+With the revised governor, on the same Santa Cruz path after 22 seconds of
+warmup, the shared Mac recorded the following results. The one-minute
+system load average reached 74. The run verifies overload handling under
+contention. Isolated stalls still exceed the target.
+
+| Mode | Buffer | FPS | p95 ms | Worst ms | Over 50 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Auto, ended on rung 6 | 1874 × 1171 | 54.6 | 33.3 | 83.4 | 1 |
+| High | 3024 × 1890 | 36.3 | 33.4 | 100.0 | 1 |
+
+An earlier 16-second warmup run had a 2.72 s Auto stall and three High
+frames over 50 ms. With changing system load, neither run isolates the
+effect of the governor. A quiet machine and a physical phone are still
+needed for acceptance.

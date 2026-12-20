@@ -21,7 +21,7 @@ self.onmessage = async (e: MessageEvent<AnyJob & { id: number }>) => {
     try {
       const r = await elevationJob(e.data);
       if (!r.elev && !r.img) return post({ id, none: true });
-      return post({ id, ...r }, r.elev ? [r.elev.buffer] : r.img ? [r.img] : []);
+      return post({ id, ...r }, r.elev ? [r.elev.buffer, ...(r.edge ? [r.edge.buffer] : [])] : r.img ? [r.img] : []);
     } catch {
       return post({ id, failed: true });
     }

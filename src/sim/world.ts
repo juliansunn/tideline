@@ -275,7 +275,7 @@ export class World {
       }
       r.sources?.forEach(s => this.sources.add(s));
       this.surveyed.add(r.elev);
-      this.full.set(k, blendCoast(base, r.elev, TILE.w));
+      this.full.set(k, blendCoast(base, r.elev, TILE.w, r.edge));
       diag.survey('applied');
       if (!this.src && Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1) {
         this.place(i, j, true, false);
@@ -573,7 +573,7 @@ export class World {
         // shapeOcean's low-return fallback in the source datum.
         const code = this.land[o + x];
         const sea = code === MAP_OCEAN || (code === MAP_NONE && h <= 0.5);
-        elev[o + x] = (sea ? Math.min(-15, h) : h) + off;
+        elev[o + x] = (sea && h >= 0 ? -15 : h) + off;
       }
     }
   }
