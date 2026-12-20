@@ -2,7 +2,7 @@
 // best model per place: HRRR / ICON-D2 / GFS blends) at a 5 x 5 grid of
 // points 0.25 degrees apart (~110 km across), in one request. Low, mid and
 // high cloud cover and precipitation per hour drive the cloud deck and rain
-// (src/sim/weatherField.ts). Packed as bytes: about 7 kB of numbers for
+// (src/sim/weatherField.ts). Packed as bytes: about 9 kB of numbers for
 // three days, cached at the CDN for half an hour.
 
 import { getJSON } from './net';
@@ -22,9 +22,11 @@ export type WeatherGrid = {
   /** per hour, n*n points row-major from the south-west, 4 bytes each:
    *  low, mid, high cloud cover (%) and precipitation (0.1 mm/h, capped at 25.5 mm/h) */
   data: number[][];
+  /** Convective intensity, one byte per point per hour. */
+  storms: number[][];
 };
 
-const VARS = ['cloud_cover_low', 'cloud_cover_mid', 'cloud_cover_high', 'precipitation'] as const;
+const VARS = ['cloud_cover_low', 'cloud_cover_mid', 'cloud_cover_high', 'precipitation', 'weather_code', 'cape', 'lightning_potential'] as const;
 type Point = { hourly: Record<string, Array<number | null>> & { time: number[] } };
 
 export const snapCentre = (x: number) => Math.round(x / GRID_SNAP) * GRID_SNAP;
@@ -41,6 +43,16 @@ export function gridPoints(lat: number, lon: number) {
 export function packGrid(lat0: number, lon0: number, points: Point[]): WeatherGrid {
   const times = points[0]?.hourly.time ?? [];
   const clamp = (v: number | null | undefined, k: number) => Math.max(0, Math.min(255, Math.round((v ?? 0) * k)));
+  // Diagnose before interpolation. Dry instability and heavy stratiform
+  // rain alone are both insufficient. ICON lightning potential can be null.
+  const storms = times.map((_, t) => points.map(({ hourly: h }) => {
+    const code = h.weather_code?.[t] ?? 0;
+    const rain = h.precipitation?.[t] ?? 0;
+    const cape = h.cape?.[t] ?? 0;
+    const potential = h.lightning_potential?.[t] ?? 0;
+    if (code < 95 && !(rain > 0 && potential >= 1) && !(rain >= 4 && cape >= 1000)) return 0;
+    return clamp(0.35 + rain / 30 + cape / 6000 + potential / 40 + (code >= 96 ? 0.2 : 0), 255);
+  }));
   const data = times.map((_, t) => {
     const row: number[] = [];
     for (const p of points) {
@@ -49,7 +61,7 @@ export function packGrid(lat0: number, lon0: number, points: Point[]): WeatherGr
     }
     return row;
   });
-  return { lat0, lon0, step: GRID_STEP, n: GRID_N, times, data };
+  return { lat0, lon0, step: GRID_STEP, n: GRID_N, times, data, storms };
 }
 
 export async function weatherGrid(lat: number, lon: number): Promise<WeatherGrid> {

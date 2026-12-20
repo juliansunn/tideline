@@ -271,7 +271,7 @@ function attachWorld(engine: Engine, world: World, on: {
     labels.place();
     deck.enabled = clouds.enabled;
     clouds.update();
-    deck.update();
+    deck.update(engine.qualityRung);
     detail.update();
     closeup.update();
     traffic.update();

@@ -597,6 +597,7 @@ export class Scene {
       uMoonTexOn: { value: 0 },
       uZenith: { value: new THREE.Vector3() },
       uHorizon: { value: new THREE.Vector3() },
+      uLightning: { value: new THREE.Vector3() },
       uAmbient: { value: new THREE.Vector3(0.5, 0.55, 0.6) },
       uGlow: { value: new THREE.Vector3() },
       uKeyGlint: { value: 1 },

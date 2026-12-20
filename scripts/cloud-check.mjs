@@ -1,5 +1,5 @@
 // Render the real sky and forecast deck with fixed weather and no network data.
-// node scripts/cloud-check.mjs /tmp/clouds.png [--volume] [--peaks] [--msaa] [--cost]
+// node scripts/cloud-check.mjs /tmp/clouds.png [--volume] [--peaks] [--msaa] [--cost] [--storms]
 import { chromium } from 'playwright-core';
 import { createServer } from 'vite';
 import assert from 'node:assert/strict';
@@ -14,7 +14,8 @@ try {
     page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
     await page.route('**/fixture.html', route => route.fulfill({ contentType: 'text/html', body: '<body style="margin:0"><link rel="icon" href="data:,">' }));
     await page.goto(new URL('/fixture.html', server.resolvedUrls.local[0]).href);
-    const checks = await page.evaluate(async ({ volume, peaks, cost, msaa }) => {
+    const checks = await page.evaluate(async ({ volume, peaks, cost, msaa, storms }) => {
+      window.process = { env: { TL_BUILD: 'fixture' } };
       const { CloudDeck } = await import('/src/sim/cloudDeck.ts');
       const { SKY_VS, SKY_FS } = await import('/src/sim/shaders.ts');
       const { CLEAR, skyState } = await import('/src/sim/sky.ts');
@@ -24,7 +25,8 @@ try {
       document.body.append(renderer.domElement);
       const layers = new T.Scene();
       const farField = { origin: new T.Vector4(), scale: new T.Vector2(100000, 100000) };
-      const controller = new CloudDeck({ layers, farField, shared: {} }, () => 0);
+      const shared = { uLightning: { value: new T.Vector3() } };
+      const controller = new CloudDeck({ layers, farField, shared, viewRange: 1000, exag: 1, sky: { night: 1 } }, () => 0);
       controller.setVolumetric(volume);
       const deck = layers.children[0];
       const tex = new T.DataTexture(new Uint8Array(4), 1, 1);
@@ -51,7 +53,7 @@ try {
         tex.image.data.set([255 * cover, 0, 0, rain * 10]);
         tex.needsUpdate = true;
         const values = {
-          uEye: camera.position, uSun: s.key, uSunColor: s.keyColor, uSunDisc: s.sunDir,
+          uEye: camera.position, uExag: 1, uWind: new T.Vector2(8, 0), uSun: s.key, uSunColor: s.keyColor, uSunDisc: s.sunDir,
           uAmbient: s.ambient, uGlow: s.glow, uFogColor: s.horizon, uFogNear: s.fogNear,
           uFogFar: s.fogFar, uCloud: cover, uNight: s.night, uRain: s.rain, uDeckOn: 1,
           uZenith: s.zenith, uHorizon: s.horizon, uMoonDir: s.moonDir,
@@ -89,7 +91,7 @@ try {
       // charging queued GPU work to the next mode. Exclude switches,
       // compilation, texture upload and canvas presentation.
       const timings = [];
-      if (cost) {
+      if (cost && !storms) {
         const pixel = new Uint8Array(4);
         const bench = new T.WebGLRenderTarget(960, 540, { samples: msaa ? 4 : 0 });
         const drain = () => renderer.readRenderTargetPixels(bench, 0, 0, 1, 1, pixel);
@@ -185,8 +187,61 @@ try {
           render(i, 25, height, 0.55, 0, 0);
         renderer.domElement.replaceWith(sheet);
       }
+      if (storms) {
+        const { packGrid } = await import('/src/data/weatherGrid.ts');
+        const points = Array.from({ length: 25 }, (_, i) => ({
+          hourly: { time: [0], precipitation: [i === 17 ? 12 : 0], weather_code: [i === 17 ? 95 : 1] },
+        }));
+        controller.grid = packGrid(-0.5, -0.5, points);
+        controller.frame = new Float32Array(100);
+        controller.storms = new Float32Array(25);
+        controller.tex = new T.DataTexture(new Uint8Array(100), 5, 5);
+        controller.loading = true;
+        controller.update();
+        const before = render(0, 30, 50, 0.28, 0, 0);
+        controller.update(9);
+        const low = render(1, 30, 50, 0.28, 0, 0);
+        if (!before.some((v, j) => v !== low[j])) throw Error('Missing rain shafts');
+        controller.update();
+        // Force a branched strike for this fixture, independent of frame time.
+        const lightning = controller.lightning;
+        const random = Math.random;
+        try {
+          Math.random = () => 0.2;
+          lightning.next = 0;
+          lightning.update(0, controller.cells, 1400, 1);
+          lightning.update(65, controller.cells, 1400, 1);
+        } finally { Math.random = random; }
+        shared.uLightning.value.set(0, -25000, 0.3);
+        const lit = render(2, -15, 50, 0.3, 0, 0);
+        shared.uLightning.value.z = 0;
+        const dark = render(3, -15, 50, 0.3, 0, 0);
+        if (cost) {
+          const bench = new T.WebGLRenderTarget(960, 540);
+          const pixel = new Uint8Array(4);
+          renderer.setRenderTarget(bench);
+          const drain = () => renderer.readRenderTargetPixels(bench, 0, 0, 1, 1, pixel);
+          const runs = { shaftsOff: [], shaftsOn: [] };
+          for (let i = 0; i < 9; i++) for (const rung of (i % 2 ? [6, 0] : [0, 6])) {
+            controller.update(rung);
+            lightning.mesh.visible = false;
+            shared.uLightning.value.z = 0;
+            renderer.render(layers, camera);
+            drain();
+            const start = performance.now();
+            for (let k = 0; k < 8; k++) renderer.render(layers, camera);
+            drain();
+            runs[rung ? 'shaftsOff' : 'shaftsOn'].push((performance.now() - start) / 8);
+          }
+          for (const [mode, times] of Object.entries(runs))
+            timings.push({ height: 50, mode, medianMs: times.sort((a, b) => a - b)[4] });
+          renderer.setRenderTarget(null);
+          bench.dispose();
+        }
+        if (!lit.some((v, j) => v > dark[j])) throw Error('Missing storm light');
+      }
       return { occlusion, clipped: deck.material.uniforms.uClipClouds.value, frames, motion, timings, error: gl.getError() };
-    }, { volume: process.argv.includes('--volume'), peaks: process.argv.includes('--peaks'), msaa: process.argv.includes('--msaa'), cost: process.argv.includes('--cost') });
+    }, { storms: process.argv.includes('--storms'), volume: process.argv.includes('--volume'), peaks: process.argv.includes('--peaks'), msaa: process.argv.includes('--msaa'), cost: process.argv.includes('--cost') });
     assert.deepEqual(errors, []);
     const volume = process.argv.includes('--volume');
     if (process.argv.includes('--peaks')) assert.equal(checks.clipped, volume);

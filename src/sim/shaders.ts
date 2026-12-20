@@ -18,6 +18,12 @@ uniform ivec2 uSize;
 uniform vec2 uExtent;
 uniform float uExag;
 uniform vec3 uEye;
+uniform vec3 uLightning; // world x,z and linear intensity
+vec3 lightningAt(vec2 xz) {
+  if (uLightning.z <= 0.0) return vec3(0.0);
+  vec2 delta = (xz - uLightning.xy) / 4200.0;
+  return vec3(0.68, 0.78, 1.0) * (uLightning.z * exp2(-dot(delta, delta)));
+}
 uniform vec3 uSun;       // key light direction (sun by day, moon by night)
 uniform vec3 uSunColor;  // key light colour and strength
 uniform vec3 uSunDisc;   // true sun direction, for the disc
@@ -1174,6 +1180,7 @@ void main() {
     caustic = mix(caustic, 0.08, smoothstep(0.03, 0.15, length(fwidth(q))));
     col += vec3(0.55, 0.85, 0.80) * uSunColor * caustic * exp(-d / 2.0) * 0.22 * smoothstep(0.0, 0.3, d) * sunVis;
   }
+  col += 0.23 * lightningAt(vPos.xz);
   fragColor = vec4(col * vFogT + vFogA, 1.0);
 }`;
 
@@ -1285,7 +1292,7 @@ void main() {
     distant = aerialOcean(vPos, V, uLevel, shelf);
     opacity = mix(1.0, smoothstep(0.0, 0.9, depth) * mix(0.45, 1.0, smoothstep(0.0, 4.0, depth)), ek);
     if (aerial >= 1.0) {
-      fragColor = vec4(applyFog(distant, vPos), opacity);
+      fragColor = vec4(applyFog(distant + 0.17 * lightningAt(vPos.xz), vPos), opacity);
       return;
     }
   }
@@ -1434,7 +1441,7 @@ void main() {
   alpha *= smoothstep(0.0, 0.9, film);
   col = mix(col, distant, aerial);
   alpha = mix(alpha, opacity, aerial);
-  fragColor = vec4(applyFog(col, vPos), alpha);
+  fragColor = vec4(applyFog(col + 0.17 * lightningAt(vPos.xz), vPos), alpha);
 }`;
 
 // --- smoothed elevation (for the waves) ------------------------------------

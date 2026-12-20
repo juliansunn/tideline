@@ -8,9 +8,9 @@ import type { WeatherGrid } from '../data/weatherGrid';
 export type LocalWeather = { low: number; mid: number; high: number; rainMm: number };
 
 /** The grid at time t into out (n*n*4 floats: low, mid, high in 0..1, rain in mm/h). */
-export function frameAt(g: WeatherGrid, t: number, out: Float32Array) {
+export function frameAt(g: WeatherGrid, t: number, out: Float32Array, storms?: Float32Array) {
   const T = g.times;
-  if (!T.length) return out.fill(0);
+  if (!T.length) { storms?.fill(0); return out.fill(0); }
   let i = T.findIndex((x) => x > t);
   if (i === -1) i = T.length - 1;
   const a = g.data[Math.max(0, i - 1)], b = g.data[i];
@@ -19,6 +19,10 @@ export function frameAt(g: WeatherGrid, t: number, out: Float32Array) {
   for (let k = 0; k < out.length; k++) {
     const v = a[k] + (b[k] - a[k]) * f;
     out[k] = k % 4 === 3 ? v / 10 : v / 100;
+  }
+  if (storms) {
+    const start = g.storms[Math.max(0, i - 1)], end = g.storms[i];
+    for (let k = 0; k < storms.length; k++) storms[k] = (start[k] + (end[k] - start[k]) * f) / 255;
   }
   return out;
 }

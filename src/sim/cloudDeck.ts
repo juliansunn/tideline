@@ -11,6 +11,9 @@
 // are hidden when the sky is clear or the camera is high.
 
 import * as THREE from 'three';
+import { RainShafts } from './rainShafts';
+import { StormTowers, MAX_TOWERS } from './stormTowers';
+import { Lightning } from './lightning';
 import { COMMON, SKY_VS } from './shaders';
 import { cloudNoise, VOLUME_FS } from './cloudVolume';
 import type { Scene } from './scene';
@@ -97,6 +100,7 @@ void main() {
     float rim = (1.0 - dens) * (0.08 + 0.62 * pow(forward, 8.0));
     col += uSunColor * (1.0 - rain) * (0.13 * relief + rim * smoothstep(-0.02, 0.08, uSunDisc.y));
   }
+  col += lightningAt(vPos.xz);
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos) * 0.75), a * 0.94);
 }`;
 
@@ -125,6 +129,11 @@ export class CloudDeck {
   private tex: THREE.DataTexture | null = null;
   private grid: WeatherGrid | null = null;
   private frame: Float32Array | null = null;
+  private storms = new Float32Array(0);
+  private cells: { x: number; z: number; strength: number }[] = [];
+  private readonly shafts: RainShafts;
+  private readonly towers: StormTowers;
+  private readonly lightning = new Lightning();
   private frameT = NaN;
   private maxCover = 0;
   private fetchedAt = 0;
@@ -161,6 +170,9 @@ export class CloudDeck {
       if (this.noise) this.captureDepth(renderer);
     };
     scene.layers.add(this.mesh);
+    this.shafts = new RainShafts(scene, this.mat.uniforms);
+    this.towers = new StormTowers(scene, this.mat.uniforms);
+    scene.layers.add(this.lightning.mesh);
   }
 
   // The transparent deck draws after opaque geometry. Resolve depth alone
@@ -222,6 +234,7 @@ export class CloudDeck {
       if (!g.times?.length) throw new Error('empty');
       this.grid = g;
       this.frame = new Float32Array(g.n * g.n * 4);
+      this.storms = new Float32Array(g.n * g.n);
       this.frameT = NaN;
       this.centre = [g.lat0 + ((g.n - 1) / 2) * g.step, g.lon0 + ((g.n - 1) / 2) * g.step];
       this.tex?.dispose();
@@ -245,7 +258,7 @@ export class CloudDeck {
     const g = this.grid, f = this.frame, tex = this.tex;
     if (!g || !f || !tex || Math.abs(t - this.frameT) < 60) return;
     this.frameT = t;
-    frameAt(g, t, f);
+    frameAt(g, t, f, this.storms);
     const px = tex.image.data as Uint8Array;
     let mx = 0;
     for (let k = 0; k < f.length; k++) {
@@ -268,14 +281,41 @@ export class CloudDeck {
     return { ...w, rainMm: w.rainMm * below, cloud: totalCover(w) };
   }
 
-  update() {
+  update(rung = 0) {
     const s = this.scene, far = s.farField;
     const sh = s.shared as Record<string, THREE.IUniform>;
     const o = this.enabled && far && this.grid ? 1 - THREE.MathUtils.smoothstep(s.viewRange, DECK_FADE[0], DECK_FADE[1]) : 0;
     this.refresh(this.now());
     this.mat.uniforms.uOpacity.value = o;
     this.mat.uniforms.uAltY.value = BASE * s.exag;
-    this.mesh.visible = o > 0 && this.maxCover > 0.03;
+    // The floating origin can move between forecast updates.
+    const g = this.grid, cells = this.cells;
+    let count = 0;
+    if (o > 0 && far && g) {
+      const { origin, scale } = far;
+      for (let i = 0; i < this.storms.length; i++) {
+        const strength = this.storms[i] * o;
+        if (strength < 0.02) continue;
+        const cell = cells[count++] ??= { x: 0, z: 0, strength: 0 };
+        cell.x = origin.z + (g.lon0 + i % g.n * g.step - origin.x) * scale.x;
+        cell.z = origin.w - (g.lat0 + Math.floor(i / g.n) * g.step - origin.y) * scale.y;
+        cell.strength = strength;
+      }
+    }
+    cells.length = count;
+    // Keep flashes on visible towers. Prefer nearby, well-developed cores.
+    if (count > MAX_TOWERS) {
+      const eye = s.eyePos();
+      const priority = (c: typeof cells[number]) =>
+        c.strength / (1 + ((c.x - eye.x) ** 2 + (c.z - eye.z) ** 2) / 225e6);
+      cells.sort((a, b) => priority(b) - priority(a));
+      cells.length = MAX_TOWERS;
+    }
+    this.mesh.visible = o > 0 && (this.maxCover > 0.03 || count > 0);
+    this.shafts.update(o > 0 && rung < 6, g, this.frame, this.frameT);
+    this.towers.update(cells, !!this.noise);
+    this.lightning.update(performance.now(), cells, BASE * s.exag, s.sky.night, rung < 8);
+    sh.uLightning.value.copy(this.lightning.pulse);
     // The sky dome draws high cloud only while the deck draws the low and mid.
     if (sh.uDeckOn) sh.uDeckOn.value = this.grid && this.enabled ? 1 : 0;
     if (!this.enabled || !far) return;
@@ -289,6 +329,11 @@ export class CloudDeck {
   }
 
   dispose() {
+    this.shafts.dispose();
+    this.towers.dispose();
+    this.scene.layers.remove(this.lightning.mesh);
+    this.lightning.dispose();
+    this.scene.shared.uLightning.value.set(0, 0, 0);
     this.scene.layers.remove(this.mesh);
     this.mesh.geometry.dispose();
     this.mat.dispose();
