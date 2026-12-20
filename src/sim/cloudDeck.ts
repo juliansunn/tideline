@@ -6,7 +6,11 @@
 // stays on the sky dome (shaders.ts cloudAt). The satellite picture
 // (clouds.ts) takes over as you climb past ~40 km.
 //
-// Cost: one request per ~25 km moved (or half hour), a 5 x 5 texture, one
+// Radar (src/data/radar.ts, US only) sharpens it to ~1 km while the timeline
+// is near now: cells where the storms are, darker under their cores.
+//
+// Cost: one request per ~25 km moved (or half hour) plus two small radar
+// requests per 5 min, a 128 x 128 texture, one
 // transparent sheet by default, optional volume (cloudVolume.ts). Both
 // are hidden when the sky is clear or the camera is high.
 
@@ -18,7 +22,8 @@ import { COMMON, SKY_VS } from './shaders';
 import { cloudNoise, VOLUME_FS } from './cloudVolume';
 import type { Scene } from './scene';
 import type { WeatherGrid } from '../data/weatherGrid';
-import { frameAt, sampleFrame, totalCover, type LocalWeather } from './weatherField';
+import { FIELD_N, composeField, fieldScratch, frameAt, radarWeight, sampleField, totalCover, type LocalWeather } from './weatherField';
+import { RadarFeed } from '../data/radar';
 
 /** Cloud base (m above sea level, before vertical exaggeration). */
 const BASE = 1400;
@@ -134,6 +139,11 @@ export class CloudDeck {
   private readonly shafts: RainShafts;
   private readonly towers: StormTowers;
   private readonly lightning = new Lightning();
+  /** the grid with radar laid in (weatherField.ts composeField), FIELD_N² samples */
+  private field = new Float32Array(FIELD_N * FIELD_N * 4);
+  private scratch = fieldScratch(FIELD_N);
+  private radar = new RadarFeed(FIELD_N);
+  private radarSeen = -1;
   private frameT = NaN;
   private maxCover = 0;
   private fetchedAt = 0;
@@ -238,11 +248,11 @@ export class CloudDeck {
       this.frameT = NaN;
       this.centre = [g.lat0 + ((g.n - 1) / 2) * g.step, g.lon0 + ((g.n - 1) / 2) * g.step];
       this.tex?.dispose();
-      this.tex = new THREE.DataTexture(new Uint8Array(g.n * g.n * 4), g.n, g.n, THREE.RGBAFormat, THREE.UnsignedByteType);
+      this.tex = new THREE.DataTexture(new Uint8Array(FIELD_N * FIELD_N * 4), FIELD_N, FIELD_N, THREE.RGBAFormat, THREE.UnsignedByteType);
       this.tex.magFilter = this.tex.minFilter = THREE.LinearFilter;
       this.tex.colorSpace = THREE.NoColorSpace;
       this.mat.uniforms.uField.value = this.tex;
-      this.mat.uniforms.uN.value = g.n;
+      this.mat.uniforms.uN.value = FIELD_N;
       const e = g.step * (g.n - 1);
       (this.mat.uniforms.uBox.value as THREE.Vector4).set(g.lon0, g.lat0, g.lon0 + e, g.lat0 + e);
       this.fetchedAt = Date.now() / 1000;
@@ -253,12 +263,15 @@ export class CloudDeck {
     }
   }
 
-  /** The grid at the simulation's time, into the texture (only when the time has moved a minute). */
+  /** The grid at the simulation's time with radar laid in, into the texture
+   * (only when the time has moved a minute or a radar frame arrived). */
   private refresh(t: number) {
-    const g = this.grid, f = this.frame, tex = this.tex;
-    if (!g || !f || !tex || Math.abs(t - this.frameT) < 60) return;
+    const g = this.grid, tex = this.tex, r = this.radar;
+    if (!g || !this.frame || !tex || (Math.abs(t - this.frameT) < 60 && r.version === this.radarSeen)) return;
     this.frameT = t;
-    frameAt(g, t, f, this.storms);
+    this.radarSeen = r.version;
+    frameAt(g, t, this.frame, this.storms);
+    const f = composeField(g, this.frame, r.frame, r.frame ? radarWeight(t, r.frame.time) : 0, this.scratch, this.field);
     const px = tex.image.data as Uint8Array;
     let mx = 0;
     for (let k = 0; k < f.length; k++) {
@@ -275,7 +288,7 @@ export class CloudDeck {
     if (!this.enabled || !g || !this.frame || !far) return null;
     this.refresh(t);
     const [lon, lat] = far.lonLat(this.scene.camera.target[0], this.scene.camera.target[2]);
-    const w = sampleFrame(g, this.frame, lat, lon);
+    const w = sampleField(g, FIELD_N, this.field, lat, lon);
     // Above the cloud base it doesn't rain on you.
     const below = 1 - THREE.MathUtils.smoothstep(this.scene.eyePos().y, BASE * this.scene.exag * 0.8, BASE * this.scene.exag);
     return { ...w, rainMm: w.rainMm * below, cloud: totalCover(w) };
@@ -320,6 +333,10 @@ export class CloudDeck {
     if (sh.uDeckOn) sh.uDeckOn.value = this.grid && this.enabled ? 1 : 0;
     if (!this.enabled || !far) return;
     const nowS = Date.now() / 1000;
+    if (g) {
+      const e = g.step * (g.n - 1);
+      this.radar.want({ lon0: g.lon0, lat0: g.lat0, lon1: g.lon0 + e, lat1: g.lat0 + e }, nowS);
+    }
     if (this.loading || nowS - this.checked < 2) return;
     this.checked = nowS;
     const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);

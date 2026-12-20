@@ -19,6 +19,7 @@ import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
 import { Cars } from '@/sim/cars';
 import { MooredBoats } from '@/sim/boats/moored';
+import { HarbourTraffic } from '@/sim/boats/harbourTraffic';
 import { demand, localTime, zoneFormat } from '@/data/roadDemand';
 import SearchBox from '@/components/SearchBox';
 import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
@@ -34,6 +35,7 @@ import { clearAreaBuilds } from '@/lib/clearAreas';
 import { snap as snapGrid } from '@/data/geo';
 import { diag } from '@/lib/diagnostics';
 import PerfPanel from '@/components/PerfPanel';
+import StormAlerts from '@/components/StormAlerts';
 import { LoadProgress, TileBar } from '@/components/LoadProgress';
 import { EOX_ATTRIBUTION, inUsgsCoverage } from '@/data/imagery';
 
@@ -200,7 +202,7 @@ const LAYER_NAMES: Array<[LayerKey, string, string]> = [
   ['labels', 'Place names', 'Towns, peaks, beaches and landmarks'],
   ['clouds', 'Live clouds', 'Clouds and rain from the forecast around you (Open-Meteo); satellite clouds (GOES-West) from high up'],
   ['detail', 'Buildings and trees', '3D buildings and trees, close up'],
-  ['roads', 'Road traffic', 'Cars and trucks on the mapped roads, as busy as they usually are at this hour and weekday (a prediction from typical patterns, not live data); follows the timeline'],
+  ['roads', 'Road traffic', 'Cars and trucks on the mapped roads, and ferries, boats and ships in harbour, as busy as they usually are at this hour, weekday and weather (a prediction from typical patterns and timetables, not live data); follows the timeline'],
   ['traffic', 'Live planes and ships', 'Aircraft from ADS-B (adsb.lol, ODbL) and ships from AIS (aisstream.io), a few seconds behind real time'],
 ];
 /** What road traffic is drawn like now: the typical level for the local hour. */
@@ -251,6 +253,9 @@ function attachWorld(engine: Engine, world: World, on: {
   const traffic = new Traffic(scene);
   const roads = new Cars(scene, detail, () => ({ t: engine.t, tz: engine.timeZone }));
   const boats = new MooredBoats(scene, detail); // moored boats and floating docks (#73)
+  // Typical harbour traffic (#76): ferries on schedule, boats out and back, ships on the lanes; shown with road traffic.
+  const harbour = new HarbourTraffic(scene, () => ({ t: engine.t }), () => engine.qualityRung);
+  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __harbour: harbour });
   const layers: Session['layers'] = { labels, clouds, detail, traffic, roads };
   const plane = new Aircraft(scene);
   plane.solids = detail;
@@ -276,6 +281,8 @@ function attachWorld(engine: Engine, world: World, on: {
     deck.update(engine.qualityRung);
     detail.update();
     closeup.update();
+    harbour.enabled = roads.enabled;
+    harbour.update();
     traffic.update();
     roads.update();
     boats.enabled = detail.enabled;
@@ -413,6 +420,7 @@ function attachWorld(engine: Engine, world: World, on: {
     closeup.dispose();
     traffic.dispose();
     roads.dispose();
+    harbour.dispose();
     boats.dispose();
     world.dispose();
   };
@@ -713,6 +721,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   useEffect(() => { engineRef.current?.setSpeed(speed); }, [speed, viewReady]);
   const headingRef = useRef<HTMLSpanElement>(null);
   const [chromeHidden, setChromeHidden] = useState(false);
+  /** Where the storm alerts banner goes (under the search). */
+  const [alertSlot, setAlertSlot] = useState<HTMLDivElement | null>(null);
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
@@ -881,8 +891,12 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
             <button type="button" aria-pressed={!flying} title="Move around the world" onClick={() => flying && toggleFlight()}>Explore</button>
             <button type="button" aria-pressed={flying} title="Fly a small plane from here" onClick={() => !flying && toggleFlight()}>✈ Fly</button>
           </div>
+          {!flying && <div ref={setAlertSlot} style={{ display: 'contents' }} />}
         </div>
       )}
+      <StormAlerts ready={viewReady} slot={chromeHidden || flying ? null : alertSlot} engine={engine}
+        where={() => ({ lat: posRef.current[0], lon: posRef.current[1], distance: engineRef.current?.scene.camera.distance ?? 5000 })}
+        goTo={(la, lo, d) => sessionRef.current?.goTo(la, lo, d)} />
 
       {flying && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
 
