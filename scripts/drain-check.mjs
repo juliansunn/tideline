@@ -25,7 +25,9 @@ try {
     const [x, z] = s.farField.toLocal(-122.492, 37.808);
     Object.assign(s.camera, { target: [x, 0, z], yaw: 1.57, pitch: .63, distance: 4600 });
   });
-  await page.waitForFunction(() => window.__tideline.scene.tilesComplete && !window.__world.refining, null, { timeout: 60000 });
+  // Require the surveyed deep channel in the view. Unrelated surveys at
+  // the edge of the window may still be queued.
+  await page.waitForFunction(() => window.__tideline.scene.minElev < -80 && window.__tideline.scene.tilesComplete, null, { timeout: 90000 });
   const wet = [];
   for (const feet of [0, -40, -400, -36100, 50]) {
     await page.getByRole('button', { name: 'World settings' }).click();
