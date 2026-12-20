@@ -892,7 +892,7 @@ export class Engine {
           this.floodPending = false;
           if (m.ver !== this.terrainVer || m.id !== this.floodId) return;
           this.mask = m.mask;
-          this.scene.setMask(m.mask);
+          this.scene.setMask(m.mask, m.shore);
           this.floodedLevel = m.level;
           this.floodedRunup = m.runup;
           return;

@@ -1104,7 +1104,8 @@ uniform float uSeaHide; // deeper than this (m) the bed can't be seen through th
 uniform sampler2D uElevGrad; // ELEV_GRAD_FS, when uGradOn
 uniform float uGradOn;
 out highp vec4 fragColor;
-const bool LAKES = true; // (TERRAIN_CLIP_DRY_FS leaves them out)
+const bool LAKES = true;
+const bool SHORE = true;
 
 float inlandCell(ivec2 p) { return abs(texelFetch(uLand, clamp(p, ivec2(0), uSize - 1), 0).r * 255.0 - 3.0) < 0.5 ? 1.0 : 0.0; }
 // 0..1: how much of the ground here the map has as a lake or river.
@@ -1126,7 +1127,7 @@ vec3 ramp(float e) {
 void main() {
   if (tileHidden(vUV, gl_FragCoord.xy)) discard;
   // Seabed under opaque water: never seen, so not shaded.
-  if (uSeaHide > 0.0 && vH < uLevel - uSeaHide && softElev(vUV) < uLevel - uSeaHide && texture(uMask, vUV).r > 0.99) {
+  if (SHORE && uSeaHide > 0.0 && vH < uLevel - uSeaHide && softElev(vUV) < uLevel - uSeaHide && texture(uMask, vUV).r > 0.99) {
     if (uWaterEdge > 0.0 && uEye.y > uLevel * uExag && !waterCovered(seaUV(vPos, uLevel))) discard;
     fragColor = vec4(0.01, 0.06, 0.1, 1.0);
     return;
@@ -1166,7 +1167,7 @@ void main() {
   // edges, so the bands follow the beach's contours; a little noise keeps
   // them from looking ruled. Only shore the sea reaches (the mask), so low
   // ground behind a dune doesn't darken.
-  vec2 m = texture(uMask, vUV).rg;
+  vec2 m = SHORE ? texture(uMask, vUV).rg : vec2(0.0);
   // No photographic sea through the translucent water while the window
   // grows out of the rings. Restore the detailed bed as waves take over.
   if (uWaterEdge > 0.0 && m.r >= 0.6 && e < uLevel) {
@@ -1766,3 +1767,7 @@ void main() {
 export const TERRAIN_CLIP_FS = withClip(TERRAIN_FS);
 /** For blocks with no lake or river (lakeCells.ts): that code costs every pixel, used or not. */
 export const TERRAIN_CLIP_DRY_FS = TERRAIN_CLIP_FS.replace('const bool LAKES = true;', 'const bool LAKES = false;');
+
+/** Both flood channels are zero throughout the filtered block. Keep
+ * elevation-dependent effects, including low ground behind a berm. */
+export const TERRAIN_CLIP_UPLAND_FS = TERRAIN_CLIP_DRY_FS.replace('const bool SHORE = true;', 'const bool SHORE = false;');

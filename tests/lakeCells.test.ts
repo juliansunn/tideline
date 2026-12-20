@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { LakeCells } from '../src/sim/lakeCells';
+import { FloodCells, LakeCells } from '../src/sim/lakeCells';
 
 test('finds inland water in and next to a block, and follows edits', () => {
   const w = 100, h = 70, land = new Uint8Array(w * h).fill(1);
@@ -29,4 +29,24 @@ test('agrees with a direct search over random maps', () => {
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) direct ||= land[y * w + x] === 3;
     if (direct) expect(c.any(x0, y0, x1, y1)).toBe(true); // never misses one
   }
+});
+
+test('the filtered block includes both flood channels and follows partial edits', () => {
+  const w = 97, h = 73, mask = new Uint8Array(w * h * 2);
+  const cells = new FloodCells(mask, w, h);
+  expect(cells.any(0, 0, w, h)).toBe(false);
+  // Swash-only and intertidal cells on opposite edges of a coarse square.
+  mask[2 * (32 * w + 64) + 1] = 1;
+  mask[2 * (63 * w + 95)] = 96;
+  mask[2 * (72 * w + 96)] = 255;
+  cells.refresh(64, 32, w, h);
+  expect(cells.any(10, 10, 62, 30)).toBe(true); // padded across the corner
+  expect(cells.any(10, 10, 61, 29)).toBe(false);
+  mask[2 * (63 * w + 95)] = 0;
+  cells.refresh(95, 63, 96, 64);
+  expect(cells.any(64, 32, 75, 45)).toBe(true); // swash still present
+  mask[2 * (32 * w + 64) + 1] = 0;
+  cells.refresh(64, 32, 65, 33);
+  expect(cells.any(64, 32, 75, 45)).toBe(false);
+  expect(cells.any(96, 72, 128, 128)).toBe(true); // partial edge block
 });
