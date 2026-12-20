@@ -33,6 +33,7 @@ import { clearAreaBuilds } from '@/lib/clearAreas';
 import { snap as snapGrid } from '@/data/geo';
 import { diag } from '@/lib/diagnostics';
 import PerfPanel from '@/components/PerfPanel';
+import StormAlerts from '@/components/StormAlerts';
 import { LoadProgress, TileBar } from '@/components/LoadProgress';
 import { EOX_ATTRIBUTION, inUsgsCoverage } from '@/data/imagery';
 
@@ -707,6 +708,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   useEffect(() => { engineRef.current?.setSpeed(speed); }, [speed, viewReady]);
   const headingRef = useRef<HTMLSpanElement>(null);
   const [chromeHidden, setChromeHidden] = useState(false);
+  /** Where the storm alerts banner goes (under the search). */
+  const [alertSlot, setAlertSlot] = useState<HTMLDivElement | null>(null);
   const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ labels: true, clouds: true, detail: true, traffic: true, roads: true });
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
@@ -875,8 +878,12 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
             <button type="button" aria-pressed={!flying} title="Move around the world" onClick={() => flying && toggleFlight()}>Explore</button>
             <button type="button" aria-pressed={flying} title="Fly a small plane from here" onClick={() => !flying && toggleFlight()}>✈ Fly</button>
           </div>
+          {!flying && <div ref={setAlertSlot} style={{ display: 'contents' }} />}
         </div>
       )}
+      <StormAlerts ready={viewReady} slot={chromeHidden || flying ? null : alertSlot} engine={engine}
+        where={() => ({ lat: posRef.current[0], lon: posRef.current[1], distance: engineRef.current?.scene.camera.distance ?? 5000 })}
+        goTo={(la, lo, d) => sessionRef.current?.goTo(la, lo, d)} />
 
       {flying && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
 
