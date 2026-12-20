@@ -7,7 +7,7 @@ import { CLOSE_FADE_COUNT } from './closeup';
 import * as THREE from 'three';
 import {
   EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, ELEV_GRAD_FS, SOFT_ELEV_FS, SOFT_ELEV_VS, TERRAIN_CLIP_DRY_FS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
-  TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
+  BED_EDGE_M, TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { DETAIL_MAX, GroundMap } from './groundMap';
@@ -321,10 +321,12 @@ export class Scene {
           ? clipHeight(this.clip, u * (w - 1), v * (h - 1), this.elevTexel)
           : gridMeshHeight(u, v, cols, rows, vert);
         // Still growing out of the ring under it (see TERRAIN_VS).
-        if (f < 1 && this.far) {
+        const edge = this.rise < 0 && gh < 1.5 && this.far
+          ? THREE.MathUtils.smoothstep(Math.min(x, z, this.extent[0] - x, this.extent[1] - z), 0, BED_EDGE_M) : 1;
+        if ((f < 1 || edge < 1) && this.far) {
           const [lon, lat] = this.far.lonLat(x, z);
           const under = this.far.ground(lon, lat);
-          if (under) { const k = f * f * (3 - 2 * f); this.lastMorph = [f, gh, under.h, under.z]; gh = under.h + (gh - under.h) * k; }
+          if (under) { const k = edge * f * f * (3 - 2 * f); this.lastMorph = [f, gh, under.h, under.z]; gh = under.h + (gh - under.h) * k; }
         }
         return { h: gh, src: f < 1 ? 'm' : 'w' };
       }
