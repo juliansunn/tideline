@@ -62,6 +62,8 @@ const STARVED = 20000;
 const HITCH_MS = 50;
 const HITCHES = 3;
 const HITCH_SPAN = 2000;
+// A late burst should not be hidden by 40 easy frames earlier in the window.
+const HITCH_WINDOW = 10;
 /** Recent windows kept for the contended test. */
 const LATE_WINDOWS = 10;
 
@@ -126,28 +128,27 @@ export class Governor {
     if (steady) this.lastSteady = now;
     else if (now - this.lastSteady < STARVED) return null;
     this.iv.push(dt);
-    if (cost !== undefined && cost > 0) this.costs.push(cost);
+    this.costs.push(cost ?? 0); // keep samples aligned for the short hitch window
     if (dt > HITCH_MS && steady) {
       this.hitches.push(now);
       while (this.hitches[0] < now - HITCH_SPAN) this.hitches.shift();
-      // Too slow to wait for the window (and slow through and through, not
-      // the odd stall): down one now. Whether it paid is judged against the
-      // frames so far, as for any step.
-      const sofar = !this.holdDown && this.hitches.length >= HITCHES && this.iv.length >= 8 && now - this.lastChange >= SETTLE && this.canGoDown(now)
-        ? this.judge([...this.iv].sort((a, b) => a - b), this.costs.length >= this.iv.length * 0.8 ? [...this.costs].sort((a, b) => a - b) : null)
-        : null;
-      if (sofar?.slow) {
-        const since = this.down ?? { origin: this.level, at: sofar };
-        const to = this.change(this.level + 1, now);
-        this.down = since;
-        return to;
+      // Use the same cost, step size and rollback rules as a full window.
+      // From rung 0 a severe overload can reach rung 2 (no Retina MSAA)
+      // immediately. Late frames with cheap drawing still leave quality alone.
+      if (!this.holdDown && this.hitches.length >= HITCHES && this.iv.length >= HITCH_WINDOW &&
+          now - this.lastChange >= SETTLE && this.canGoDown(now)) {
+        const recent = this.iv.slice(-HITCH_WINDOW).sort((a, b) => a - b);
+        if (recent[HITCH_WINDOW - HITCHES] > HITCH_MS) {
+          const j = this.judge(recent, this.costs.slice(-HITCH_WINDOW));
+          if (j.slow) return this.decide(j, now);
+        }
       }
     }
     if (this.iv.length < WINDOW) return null;
     const s = this.iv.sort((a, b) => a - b);
     // The fastest frames tell the refresh rate; drift up slowly in case the display changed.
     this.period = Math.max(6.5, Math.min(this.period * 1.002, pct(s, 0.1)));
-    const j = this.judge(s, this.costs.length >= WINDOW * 0.8 ? this.costs.sort((a, b) => a - b) : null);
+    const j = this.judge(s, this.costs);
     this.late.push(pct(s, 0.75) > this.target * SLOW);
     if (this.late.length > LATE_WINDOWS) this.late.shift();
     this.iv = [];
@@ -159,6 +160,10 @@ export class Governor {
       this.down = null;
       return this.upward(j, now);
     }
+    return this.decide(j, now);
+  }
+
+  private decide(j: Judged, now: number) {
     // Going down: has it paid since the level it last did? Once UNPAID levels
     // haven't, go back there and leave the levels below alone for a while.
     const down = this.down;
@@ -213,10 +218,12 @@ export class Governor {
     return null;
   }
 
-  /** A window's frame intervals (sorted) and, when enough came with one, costs (sorted). */
-  private judge(iv: number[], costs: number[] | null): Judged {
+  /** Sorted intervals and the corresponding costs, with zero for missing samples. */
+  private judge(iv: number[], samples: number[]): Judged {
     const t = this.target, p75 = pct(iv, 0.75);
-    if (!costs) return { slow: p75 > t * SLOW, easy: pct(iv, 0.9) <= t * EASY, p75, mean: mean(iv), cost: false };
+    const costs = samples.filter(c => c > 0);
+    if (costs.length < iv.length * 0.8) return { slow: p75 > t * SLOW, easy: pct(iv, 0.9) <= t * EASY, p75, mean: mean(iv), cost: false };
+    costs.sort((a, b) => a - b);
     const c75 = pct(costs, 0.75);
     return {
       // Frames late while drawing them costs little: the time goes elsewhere
