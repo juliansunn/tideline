@@ -1,16 +1,14 @@
-// Live traffic for explore mode: real aircraft (adsb.lol) and ships
-// (aisstream, via /api/traffic/sea) drawn as instanced models. Fixes
+// Live traffic for explore mode: real aircraft (adsb.lol) drawn as instanced
+// meshes per family. Fixes
 // arrive every few seconds; between them each one is dead-reckoned along
 // its velocity, and a new fix is eased into over a second or so instead of
 // snapping. Models grow with distance so they stay visible from high up.
 
 import * as THREE from 'three';
-import { boatForAis } from './boats/models';
-import type { Vessel } from './boats/wakes';
 import { COMMON } from './shaders';
 import type { Scene } from './scene';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { advance, type Plane, type Ship } from '../data/traffic';
+import { advance, type Plane } from '../data/traffic';
 import { aircraftKind, airlineOf, FAMILIES, privateColour, type Family } from '../data/aircraftTypes';
 
 /** Instances per aircraft family (most traffic is narrow-body). */
@@ -18,9 +16,7 @@ const MAX_PER_FAMILY: Record<Family, number> = { narrow: 250, wide: 120, quad: 4
 /** Pick radius around a plane on screen (CSS px). */
 const PICK_PX = 18;
 const EARTH_R = 6_371_000;
-const MAX_SHIPS = 600;
 const AIR_MS = 5000;
-const SEA_MS = 15000;
 /** Planes not in a reply for this long are dropped (s). */
 const PLANE_TTL = 30;
 /** How fast a new fix's correction fades (s). */
@@ -28,7 +24,7 @@ const EASE = 1.2;
 /** Farthest drawn (m from the eye). */
 const FAR_M = 160_000;
 /** Smallest drawn size as a share of the distance from the eye. */
-const MIN_PLANE = 0.011, MIN_SHIP = 0.008;
+const MIN_PLANE = 0.011;
 /** The same with "Highlight planes" on. */
 const MIN_PLANE_HI = 0.026;
 /** Lights per plane: nav left (red), right (green), tail (white), beacons
@@ -220,7 +216,7 @@ type Track = {
   lat: number; lon: number; t: number;
   vN: number; vE: number; vy: number;
   alt: number | null; heading: number; pitch: number;
-  len: number; kind: number; seed?: number;
+  len: number; kind: number;
   /** Planes: model family, turn rate (rad/s, + right) and the bank drawn. */
   family: Family; turn: number; bank: number; colour: string; body: string; belly: string;
   /** Planes: what the card shows. */
@@ -247,7 +243,6 @@ const GROUND_EVERY = 1000;
 
 export class Traffic {
   private planes = new Map<string, Track>();
-  private ships = new Map<string, Track>();
   private planeMeshes = new Map<Family, THREE.InstancedMesh>();
   private spots = new Map<Family, ReturnType<typeof lightSpots>>();
   private lights: THREE.Points;
@@ -255,12 +250,10 @@ export class Traffic {
   private lightN = 0;
   private l = new THREE.Vector3();
   private c2 = new THREE.Color();
-  readonly vessels: Vessel[] = [];
   private card: PlaneCard;
   private mat: THREE.RawShaderMaterial;
   private lastAir = -Infinity;
-  private lastSea = -Infinity;
-  private busy = { air: false, sea: false };
+  private busy = { air: false };
   private prev = 0;
   private abort = new AbortController();
   private m = new THREE.Matrix4();
@@ -268,11 +261,10 @@ export class Traffic {
   private e = new THREE.Euler(0, 0, 0, 'YXZ');
   private v = new THREE.Vector3();
   private s = new THREE.Vector3();
+  private c = new THREE.Color();
   enabled = true;
   /** Draw planes larger, each in a ring ("Highlight planes" in the settings). */
   highlight = false;
-  /** Why ships aren't showing ('' when they are, or none are near). */
-  seaNote = '';
 
   constructor(private scene: Scene) {
     const clock = { value: 0 };
@@ -347,15 +339,6 @@ export class Traffic {
         .catch(() => {})
         .finally(() => { this.busy.air = false; });
     }
-    if (!this.busy.sea && nowMs - this.lastSea > SEA_MS && this.seaNote !== 'no_key') {
-      this.lastSea = nowMs;
-      this.busy.sea = true;
-      fetch(`/api/traffic/sea?${q}`, { signal: this.abort.signal })
-        .then((r) => r.json() as Promise<{ ships?: Ship[]; error?: string }>)
-        .then((b) => { this.seaNote = b.error ?? ''; this.takeShips(b.ships ?? []); })
-        .catch(() => {})
-        .finally(() => { this.busy.sea = false; });
-    }
   }
 
   /** Fold new fixes in. A track already drawn keeps where it was drawn: the
@@ -397,34 +380,12 @@ export class Traffic {
     }
   }
 
-  private takeShips(list: Ship[]) {
-    if (!this.scene.farField) return;
-    const seen = new Set<string>();
-    for (const s of list) {
-      seen.add(s.id);
-      const old = this.ships.get(s.id);
-      if (old && old.t === s.t) { old.seen = Date.now() / 1000; continue; } // nothing new
-      // Under a knot: moored or drifting, hold still (AIS courses are noise then).
-      const moving = s.sogMs > 0.5, cog = (s.cog * Math.PI) / 180;
-      let seed = 0;
-      for (const ch of s.id) seed = Math.imul(seed, 31) + ch.charCodeAt(0);
-      this.take(this.ships, s.id, { seed,
-        lat: s.lat, lon: s.lon, t: s.t, alt: null,
-        vN: moving ? s.sogMs * Math.cos(cog) : 0, vE: moving ? s.sogMs * Math.sin(cog) : 0, vy: 0,
-        heading: (s.heading * Math.PI) / 180, pitch: 0,
-        len: s.lenM || (s.kind >= 70 && s.kind < 90 ? 180 : 25), kind: s.kind, family: 'narrow', colour: '', body: '', belly: '',
-      });
-    }
-    for (const id of this.ships.keys()) if (!seen.has(id)) this.ships.delete(id);
-  }
-
   /** Per frame (from the scene's render): poll, then place every mover. */
   update() {
     const nowMs = performance.now();
     const dt = this.prev ? Math.min(0.1, (nowMs - this.prev) / 1000) : 0;
     this.prev = nowMs;
     const show = this.enabled && !!this.scene.farField;
-    this.vessels.length = 0;
     this.lights.visible = show;
     for (const m of this.planeMeshes.values()) m.visible = show;
     if (!show) { this.card.hide(); return; }
@@ -435,7 +396,6 @@ export class Traffic {
     const now = Date.now() / 1000;
     for (const [id, p] of this.planes) if (now - p.seen > PLANE_TTL) this.planes.delete(id);
     this.placePlanes(dt, now);
-    if (this.ships.size) this.place(this.ships.values(), null, MAX_SHIPS, dt, now, MIN_SHIP);
     const lg = this.lights.geometry;
     lg.setDrawRange(0, this.lightN);
     for (const k of ['position', 'color', 'kind']) {
@@ -457,7 +417,7 @@ export class Traffic {
       if (!list) by.set(t.family, (list = []));
       list.push(t);
     }
-    for (const [f, mesh] of this.planeMeshes) mesh.count = this.place(by.get(f) ?? [], mesh, MAX_PER_FAMILY[f], dt, now, this.highlight ? MIN_PLANE_HI : MIN_PLANE);
+    for (const [f, mesh] of this.planeMeshes) mesh.count = this.place(by.get(f) ?? [], mesh, MAX_PER_FAMILY[f], dt, now, this.highlight ? MIN_PLANE_HI : MIN_PLANE, true);
   }
   /** placePlanes' per-family lists, reused. */
   private byFamily = new Map<Family, Track[]>();
@@ -489,8 +449,7 @@ export class Traffic {
     return this.planes.get(id);
   }
 
-  private place(tracks: Iterable<Track>, mesh: THREE.InstancedMesh | null, max: number, dt: number, now: number, minSize: number) {
-    const air = !!mesh;
+  private place(tracks: Iterable<Track>, mesh: THREE.InstancedMesh, max: number, dt: number, now: number, minSize: number, air: boolean) {
     const sc = this.scene, far = sc.farField!, exag = sc.exag, eye = sc.shared.uEye.value as THREE.Vector3;
     const fade = Math.exp(-dt / EASE);
     const ms = performance.now();
@@ -524,16 +483,9 @@ export class Traffic {
       // coordinated turn would (tan bank = v·ω / g), eased.
       const speed = Math.hypot(t.vN, t.vE);
       const heading = t.heading + (air ? t.turn * Math.min(age, 15) : 0);
-      if (!mesh) {
-        if (sc.rise < 0 && !sc.seaAt(x, z)) continue;
-        this.vessels.push({ x, z, heading, length: size, type: boatForAis(t.kind, t.len),
-          seed: t.seed ?? 0, speed: age < 600 ? speed : 0 });
-        n++;
-        continue;
-      }
-      const wantBank = t.alt !== null ? Math.max(-0.5, Math.min(0.5, Math.atan((speed * t.turn) / 9.81))) : 0;
+      const wantBank = air && t.alt !== null ? Math.max(-0.5, Math.min(0.5, Math.atan((speed * t.turn) / 9.81))) : 0;
       t.bank += (wantBank - t.bank) * (1 - fade);
-      this.e.set(t.pitch, -heading, -t.bank);
+      this.e.set(air ? t.pitch : 0, -heading, air ? -t.bank : 0);
       this.q.setFromEuler(this.e);
       this.s.setScalar(size);
       mesh.setMatrixAt(n, this.m.compose(this.v, this.q, this.s));
@@ -541,13 +493,12 @@ export class Traffic {
       const body = mesh.geometry.attributes.iBody as THREE.InstancedBufferAttribute, belly = mesh.geometry.attributes.iBelly as THREE.InstancedBufferAttribute;
       const b = t.body ? colourOf(t.body) : BODY;
       body.setXYZ(n, b.r, b.g, b.b);
-      const moving = t.alt !== null || speed > 1;
+      const moving = air && (t.alt !== null || speed > 1);
       const e = t.belly ? colourOf(t.belly) : BELLY;
       belly.setXYZW(n, e.r, e.g, e.b, moving ? 1 : 0);
-      this.addLights(t, this.m, moving, t.alt !== null);
+      if (air) this.addLights(t, this.m, moving, t.alt !== null);
       n++;
     }
-    if (!mesh) return n;
     // Upload only the instances drawn.
     for (const a of [mesh.instanceMatrix, mesh.instanceColor!, mesh.geometry.attributes.iBody as THREE.BufferAttribute, mesh.geometry.attributes.iBelly as THREE.BufferAttribute]) {
       a.clearUpdateRanges();
@@ -592,7 +543,7 @@ export class Traffic {
   get counts() {
     let planes = 0;
     for (const m of this.planeMeshes.values()) planes += m.count;
-    return { planes, ships: this.vessels.length };
+    return { planes };
   }
 
   dispose() {

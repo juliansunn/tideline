@@ -14,7 +14,7 @@ const HOSTS: Array<[RegExp, Provider]> = [
   [/(^|\.)earthdata\.nasa\.gov$/, 'Weather'],
   [/(^|\.)(openfreemap\.org|overturemaps\.org)$/, 'Map data'],
   [/^overturemaps-/, 'Map data'],
-  [/(^|\.)(adsb\.lol|adsbdb\.com|aisstream\.io)$/, 'Traffic'],
+  [/(^|\.)(adsb\.lol|adsbdb\.com)$/, 'Traffic'],
   [/(^|\.)(openstreetmap\.org|photon\.komoot\.io)$/, 'Search'],
 ];
 
