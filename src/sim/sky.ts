@@ -84,7 +84,14 @@ export function toWorld({ alt, az }: AltAz): [number, number, number] {
   return [sin(az) * cos(alt), sin(alt), -cos(az) * cos(alt)];
 }
 
-export type Weather = { humidityPct?: number; cloud: number; rainMm: number; windMs: number; windFrom: number; visKm: number };
+/** Gust factor (peak gust over mean wind, 1..2). A gust under the wind (a
+ *  sandbox wind over the forecast's gusts) or none: a typical 1.35. */
+export function gustRatio(windMs: number, gustMs?: number | null) {
+  if (gustMs == null || !(windMs > 0.5) || gustMs < windMs) return 1.35;
+  return Math.min(2, gustMs / windMs);
+}
+
+export type Weather = { humidityPct?: number; cloud: number; rainMm: number; windMs: number; windFrom: number; visKm: number; gustMs?: number };
 export const CLEAR: Weather = { cloud: 0.15, rainMm: 0, windMs: 4, windFrom: 270, visKm: 30 };
 
 /** Measured wind folded into the forecast's: the measurement at its time,
@@ -122,6 +129,7 @@ export type SkyState = {
   cloud: number;
   rain: number; // 0..1 intensity
   wind: [number, number]; // m/s toward x, z
+  gust: number; // gusts over the mean wind (gustRatio), for the sea's gusty patches
   fogNear: number;
   fogFar: number;
   rayleigh: number; // clear-air share of optical depth
@@ -183,6 +191,7 @@ export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather,
     cloud,
     rain,
     wind: [Math.sin(to) * w.windMs, -Math.cos(to) * w.windMs],
+    gust: gustRatio(w.windMs, w.gustMs),
     fogNear: Math.min(400, visM * 0.1),
     fogFar: visM,
     rayleigh: clear * (1 - overcast) * day,
@@ -191,7 +200,7 @@ export function skyState(sun: AltAz, moon: AltAz, moonPhase: number, w: Weather,
   };
 }
 
-type HourLike = { t: number; humidityPct?: number | null; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null };
+type HourLike = { t: number; humidityPct?: number | null; gustMs?: number | null; cloud: number | null; visKm: number | null; precipMm: number | null; windMs: number | null; windDir: number | null };
 
 /** Weather at time t from hourly forecast rows (linear between hours). */
 export function weatherAt(hours: HourLike[], t: number): Weather | null {
@@ -209,6 +218,7 @@ export function weatherAt(hours: HourLike[], t: number): Weather | null {
     cloud: lerp(a.cloud, b.cloud, 20) / 100,
     rainMm: lerp(a.precipMm, b.precipMm, 0),
     windMs: lerp(a.windMs, b.windMs, 4),
+    ...(a.gustMs != null || b.gustMs != null ? { gustMs: lerp(a.gustMs ?? null, b.gustMs ?? null, 0) } : {}),
     windFrom: (da + dd * f + 360) % 360,
     humidityPct: lerp(a.humidityPct ?? null, b.humidityPct ?? null, 60),
     visKm: lerp(a.visKm, b.visKm, 30),
