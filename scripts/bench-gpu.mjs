@@ -9,9 +9,12 @@
 //                those main-view draws); noaa, nobloom, noshadow, norefl,
 //                dpr1, noui, noblur; nodr (no depth resolve), inv (invalidate
 //                the multisampled frame); early / late (buildings and trees
-//                before / with the ground); nograd (ground normals from four
+//                before / with the ground); allshore (shore shader on dry ground);
+//                nograd (ground normals from four
 //                height reads); ground shader parts: tflat, tnoshadow,
 //                tnoclose, tnorock, tnofog, tvfog, tnoinland, tnonormal, tnoimg
+//   NATIVE=1     keep Auto's own GPU timing, no privileged extension or bench queries
+//   PHONE=1      emulate a mobile touch viewport (390 x 844 at 3, desktop GPU)
 //   UNCAPPED=1   no vsync: FPS and p50 show headroom past 60
 //   WHOLE=1      one timer query per frame. ANGLE's Metal backend reports the
 //                GPU time of whole command buffers, so per-pass queries (the
@@ -23,12 +26,15 @@
 // numbers by 2x: interleave A/B modes and compare neighbours.
 import { chromium } from 'playwright-core';
 
-const W = +(process.env.W ?? 1512), H = +(process.env.H ?? 945), DPR = +(process.env.DPR ?? 2);
-const args = ['--use-angle=metal', '--enable-privileged-webgl-extensions'];
+const phone = !!process.env.PHONE, native = !!process.env.NATIVE;
+const W = +(process.env.W ?? (phone ? 390 : 1512)), H = +(process.env.H ?? (phone ? 844 : 945));
+const DPR = +(process.env.DPR ?? (phone ? 3 : 2));
+const args = ['--use-angle=metal'];
+if (!native) args.push('--enable-privileged-webgl-extensions');
 if (process.env.UNCAPPED) args.push('--disable-gpu-vsync', '--disable-frame-rate-limit');
 const browser = await chromium.launch({ channel: 'chrome', args });
 try {
-  const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: DPR });
+  const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: DPR, isMobile: phone, hasTouch: phone });
   page.on('pageerror', error => { console.error(error); process.exitCode = 1; });
   page.on('console', msg => {
     if (/Shader Error|GL_INVALID|VALIDATE_STATUS/.test(msg.text())) { console.error(msg.text()); process.exitCode = 1; }
@@ -47,12 +53,14 @@ try {
     Object.assign(e.scene.camera, { pitch: 0.73, distance: 1500, yaw: 0 });
   });
   await page.waitForTimeout(+(process.env.LOAD_MS ?? 25000));
+  // Do not silently time an empty ocean when terrain requests fail.
+  await page.waitForFunction(() => window.__tideline.scene.tilesComplete, null, { timeout: 60000 });
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT, quality: 80 });
   const modes = (process.env.MODES ?? 'auto,high,high').split(',');
   for (const mode of modes) {
-    const pending = page.evaluate(async ([mode, FINISH, WHOLE, SHOTMODE]) => {
+    const pending = page.evaluate(async ([mode, FINISH, WHOLE, SHOTMODE, native]) => {
       const e = window.__tideline, s = e.scene, renderer = s.renderer;
-      const gl = renderer.getContext(), ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+      const gl = renderer.getContext(), ext = !native && gl.getExtension('EXT_disjoint_timer_query_webgl2');
       // A mode can carry ablations after a colon: high:noui+nobloom+trees ...
       const [rung, opts = ''] = mode.split(':'), off = new Set(opts.split('+').filter(Boolean));
       if (rung === 'auto') e.qualityMode = 'auto';
@@ -67,6 +75,8 @@ try {
       if (off.has('noshadow')) s.shadowSize = 0;
       if (off.has('norefl')) s.reflScale = 0;
       if (off.has('dpr1')) s.renderer.setPixelRatio(1);
+      // Before #54 dry blocks used the same material as beaches.
+      if (off.has('allshore')) s.shore.any = () => true;
       // nograd: the ground's normals from four height reads again (before the slope texture).
       const gradOn = s.uniforms.uGradOn?.value;
       if (off.has('nograd') && s.uniforms.uGradOn) s.uniforms.uGradOn.value = 0;
@@ -82,19 +92,20 @@ try {
         'tnonormal': ['vec3 n = normalize(vec3(-dx, 1.0, -dz));', 'vec3 n = vec3(0.0, 1.0, 0.0);'],
         'tnoimg': ['photo = closeUp(vPos.xz, uImagery, vUV);', 'photo = vec3(0.4);'],
       };
+      const materials = (s.clipMats ?? []).flatMap(m => Object.values(m));
       const vpatches = {
         'tvfog': [/void main\(\) \{/, 'out vec3 vFogA; out vec3 vFogT;\nvoid main() {', /(gl_Position = projectionMatrix \* modelViewMatrix \* vec4\(pos, 1\.0\);)/,
           '$1\n  float fe = 0.0; if (uEdgeFade > 0.0) { float ee = min(min(pos.x, uExtent.x - pos.x), min(pos.z, uExtent.y - pos.z)); fe = 1.0 - smoothstep(0.0, uEdgeFade, ee); }\n  vFogA = aerialPerspective(vec3(0.0), pos, fe); vFogT = aerialPerspective(vec3(1.0), pos, fe) - vFogA;'],
       };
       patches.tvfog = [/void main\(\) \{/, 'in vec3 vFogA; in vec3 vFogT;\nvoid main() {', 'fragColor = vec4(applyFog(col, vPos), 1.0);', 'fragColor = vec4(col * vFogT + vFogA, 1.0);'];
       const saved = [];
-      for (const [k, p] of Object.entries(vpatches)) if (off.has(k) && !s.clipMats?.[0]?.dry.vertexShader.includes('vFogA')) for (const m of (s.clipMats ?? []).flatMap(m => [m.lake, m.dry])) {
+      for (const [k, p] of Object.entries(vpatches)) if (off.has(k) && !s.clipMats?.[0]?.dry.vertexShader.includes('vFogA')) for (const m of materials) {
         saved.push([m, m.fragmentShader, m.vertexShader]);
         let next = m.vertexShader;
         for (let i = 0; i < p.length; i += 2) next = next.replace(p[i], p[i + 1]);
         m.vertexShader = next;
       }
-      for (const [k, p] of Object.entries(patches)) if (off.has(k) && !(k === 'tvfog' && s.clipMats?.[0]?.dry.fragmentShader.includes('vFogA'))) for (const m of (s.clipMats ?? []).flatMap(m => [m.lake, m.dry])) {
+      for (const [k, p] of Object.entries(patches)) if (off.has(k) && !(k === 'tvfog' && s.clipMats?.[0]?.dry.fragmentShader.includes('vFogA'))) for (const m of materials) {
         saved.push([m, m.fragmentShader, m.vertexShader]);
         let next = m.fragmentShader;
         for (let i = 0; i < p.length; i += 2) next = next.replace(p[i], p[i + 1]);
@@ -190,7 +201,7 @@ try {
       const start = await tick(), times = [];
       let last = start;
       timing = true;
-      e.gpuTimed = false; // the engine's own frame query would nest around these
+      if (!native) e.gpuTimed = false; // the engine's own frame query would nest around these
       while (last - start < 5000) {
         const now = await tick();
         times.push(now - last);
@@ -203,6 +214,7 @@ try {
       renderer.render = draw;
       renderer.renderBufferDirect = drawBuf;
       delete s.render;
+      if (off.has('allshore')) delete s.shore.any;
       css.textContent = '';
       for (const [o, r] of orders) o.renderOrder = r;
       for (const [m, fs, vs] of saved.reverse()) { m.fragmentShader = fs; m.vertexShader = vs; m.needsUpdate = true; }
@@ -220,7 +232,7 @@ try {
         fps: Math.round(times.length * 10000 / (last - start)) / 10, p50: +times[times.length >> 1].toFixed(1),
         p95: +times[Math.floor(times.length * .95)].toFixed(1), max: +times.at(-1).toFixed(1), over50: times.filter(t => t > 50).length,
         cpuMs: +(cpu / frames).toFixed(2), shadowTexel: s.shadow ? +s.shadow.texel.toFixed(2) : null, gpuMs: ext ? +total.toFixed(2) : 'n/a', gpu: per, calls };
-    }, [mode, process.env.FINISH ?? '', process.env.WHOLE ?? '', process.env.SHOTS ?? '']);
+    }, [mode, process.env.FINISH ?? '', process.env.WHOLE ?? '', process.env.SHOTS ?? '', native]);
     if (process.env.SHOTS) {
       // SHOTS=dir: a still screenshot of each mode (yaw 0, after its shaders link) before timing.
       await page.waitForFunction(m => window.__shotReady === m, mode, { timeout: 120000 });

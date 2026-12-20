@@ -7,11 +7,12 @@
 //                                                   after the first, also re-derives the wave grid
 //   in  {type:'rise', seaBelow, mhhw, guardBelow}    re-derives seeds and the high-tide reach (sea level what-if)
 //   in  {type:'flood', id, ver, level, runup, maxSwash}
-//   out {kind:'flood', id, ver, level, runup, mask}
+//   out {kind:'flood', id, ver, level, runup, mask, shore}
 //   in  {type:'focus', id, level, swells: ({h, period} | null)[]}   uses the last baked fields
 //   out {kind:'focus', id, focus | null}      also sets the local runup used by later floods
 //   in  {type:'light', id, width, height, cell, exag, sun, elev?}   elev defaults to the kept copy
 //   out {kind:'light', id, map}
+import { FloodCells } from './lakeCells';
 import { applyHeights } from './textureEdits';
 import { findOceanSeeds, flood, markIntertidal, reachMask, type FloodGuard, type FloodScratch, type RunupField } from './flood';
 import { runupField, surfFocus, type FocusSwell } from './focus';
@@ -108,7 +109,11 @@ ctx.onmessage = (e: MessageEvent) => {
     const { elev, width, height, seeds, reach, ver, guard } = terrain;
     const mask = flood(elev, width, height, seeds, msg.level, msg.runup, msg.maxSwash, undefined, scratch, runup, guard).mask;
     markIntertidal(mask, reach);
-    ctx.postMessage({ kind: 'flood', id: msg.id, ver, level: msg.level, runup: msg.runup, mask }, [mask.buffer as ArrayBuffer]);
+    // Keep the scan of both flood channels off the render thread.
+    const shore = new FloodCells(mask, width, height);
+    shore.refresh(0, 0, width, height);
+    ctx.postMessage({ kind: 'flood', id: msg.id, ver, level: msg.level, runup: msg.runup, mask, shore: shore.has },
+      [mask.buffer as ArrayBuffer, shore.has.buffer as ArrayBuffer]);
   } else if (msg.type === 'light') {
     const elev = msg.elev ?? terrain?.elev;
     if (!elev) return;

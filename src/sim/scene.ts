@@ -7,13 +7,13 @@ import { CLOSE_FADE_COUNT } from './closeup';
 import * as THREE from 'three';
 import {
   EARTH_FS, EARTH_VS, FOCUS_FS, FOCUS_VS, RAIN_FS, RAIN_VS, SEA_WALL_FS, SEA_WALL_VS, SKY_FS, SKY_VS, ELEV_GRAD_FS, SOFT_ELEV_FS, SOFT_ELEV_VS, TERRAIN_CLIP_DRY_FS, TERRAIN_CLIP_FS, TERRAIN_CLIP_HEIGHT_FS,
-  TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
+  TERRAIN_CLIP_HEIGHT_VS, TERRAIN_CLIP_UPLAND_FS, TERRAIN_CLIP_VS, TERRAIN_FS, TERRAIN_VS, WATER_FS, WATER_VS,
 } from './shaders';
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { DETAIL_MAX, GroundMap } from './groundMap';
 import { Post } from './post';
 import { changedRect, paddedRect, seabedRect, type Rect } from './textureEdits';
-import { LakeCells } from './lakeCells';
+import { FloodCells, LakeCells } from './lakeCells';
 import { NOISE_N, noiseLattice } from './noiseLattice';
 import { Reflection } from './reflection';
 import { FarShadow, SunShadow, depthMaterial } from './shadows';
@@ -224,8 +224,9 @@ export class Scene {
   private reflLast: number | null = null;
   private landArr: Uint8Array | null = null;
   private lakes: LakeCells | null = null;
-  /** Per LOD level: the ground's material with lakes, and without. */
-  private clipMats: { lake: THREE.RawShaderMaterial; dry: THREE.RawShaderMaterial }[] = [];
+  private shore: FloodCells;
+  /** Per LOD level: full water, coast only, or neither. */
+  private clipMats: { lake: THREE.RawShaderMaterial; dry: THREE.RawShaderMaterial; upland: THREE.RawShaderMaterial }[] = [];
   private reflEye = new THREE.Vector3();
   private reflIvp = new THREE.Matrix4();
   private imageTex: THREE.Texture;
@@ -506,7 +507,9 @@ export class Scene {
     this.elevTex.unpackAlignment = 1;
     this.elevTex.needsUpdate = true;
 
-    this.maskTex = new THREE.DataTexture(new Uint8Array(width * height * 2), width, height, THREE.RGFormat, THREE.UnsignedByteType);
+    const mask = new Uint8Array(width * height * 2);
+    this.shore = new FloodCells(mask, width, height);
+    this.maskTex = new THREE.DataTexture(mask, width, height, THREE.RGFormat, THREE.UnsignedByteType);
     this.maskTex.minFilter = this.maskTex.magFilter = THREE.LinearFilter;
     this.maskTex.unpackAlignment = 1;
     this.maskTex.needsUpdate = true;
@@ -961,10 +964,10 @@ export class Scene {
     for (let l = 0; l < levels; l++) {
       const u = { ...this.uniforms, uLod: { value: l } };
       const ground = (fs: string) => new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: TERRAIN_CLIP_VS, fragmentShader: fs, uniforms: u });
-      const mats = { lake: ground(TERRAIN_CLIP_FS), dry: ground(TERRAIN_CLIP_DRY_FS) };
+      const mats = { lake: ground(TERRAIN_CLIP_FS), dry: ground(TERRAIN_CLIP_DRY_FS), upland: ground(TERRAIN_CLIP_UPLAND_FS) };
       this.clipMats.push(mats);
-      // Both link now: whichever isn't drawn first would stall a frame later.
-      if (l === 0) for (const m of [mats.lake, mats.dry]) this.warm(new THREE.Mesh(blocks[0].g, m));
+      // Warm all variants to avoid a first-use stall when panning.
+      if (l === 0) for (const m of Object.values(mats)) this.warm(new THREE.Mesh(blocks[0].g, m));
       this.clipBlocks.push(blocks.map((b) => {
         const mesh = new THREE.Mesh(b.g, mats.dry);
         mesh.frustumCulled = false;
@@ -979,7 +982,7 @@ export class Scene {
       hMesh.frustumCulled = false;
       hMesh.renderOrder = 100;
       this.heightWindow.add(hMesh);
-      this.disposables.push(mats.lake, mats.dry, hMat);
+      this.disposables.push(...Object.values(mats), hMat);
     }
     this.disposables.push(geom);
     // The full-resolution grid isn't drawn any more: free it.
@@ -1018,7 +1021,11 @@ export class Scene {
         const outside = tx1 < 0 || ty1 < 0 || tx0 > W || ty0 > H;
         const covered = keep > 0 && tx0 > c.eye[0] - keep && tx1 < c.eye[0] + keep && ty0 > c.eye[1] - keep && ty1 < c.eye[1] + keep;
         b.mesh.visible = !outside && !covered && this.inView(Math.max(0, tx0) * ex, y0, Math.max(0, ty0) * ez, Math.min(W, tx1) * ex, y1, Math.min(H, ty1) * ez);
-        if (b.mesh.visible) b.mesh.material = this.lakes?.any(tx0, ty0, tx1, ty1) ? this.clipMats[l].lake : this.clipMats[l].dry;
+        if (b.mesh.visible) {
+          const m = this.clipMats[l];
+          b.mesh.material = this.lakes?.any(tx0, ty0, tx1, ty1) ? m.lake :
+            this.shore.any(tx0, ty0, tx1, ty1) ? m.dry : m.upland;
+        }
       }
     });
   }
@@ -1413,11 +1420,13 @@ export class Scene {
     this.uniforms.uHasLand.value = ok ? 1 : 0;
   }
 
-  setMask(mask: Uint8Array) {
+  setMask(mask: Uint8Array, shore?: Uint8Array) {
     this.maskVersion++;
     (this.maskTex.image.data as Uint8Array).set(mask);
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    this.sendChanged(this.maskTex, gl.RG, gl.UNSIGNED_BYTE);
+    const r = this.sendChanged(this.maskTex, gl.RG, gl.UNSIGNED_BYTE);
+    if (shore) this.shore.has.set(shore);
+    else if (r) this.shore.refresh(r.x0, r.y0, r.x1, r.y1); // synchronous flood
   }
 
   /** World x,z (m) for a lon/lat inside bbox. */

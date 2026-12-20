@@ -232,13 +232,37 @@ describe('Governor with frame costs (GPU timer)', () => {
     expect(runCost(g, c, (l) => 45 * 0.88 ** (l - 3), 20000)).toBeGreaterThan(3);
   });
 
-  it('steps down at once on frames over 50 ms', () => {
-    const g = new Governor(10, 0), c = { t: 0 };
-    runCost(g, c, () => 10, 3000);
-    // A full window of 70 ms frames would take 4 s: it goes well before that.
-    let k = 0;
-    while (g.level === 0 && k < 60) { c.t += 70; g.frame(70, c.t, true, 70); k++; }
-    expect(g.level).toBe(1);
-    expect(k).toBeLessThanOrEqual(30);
+  it('reacts to sustained GPU overload late in an otherwise easy window', () => {
+    const g = new Governor(10, 0);
+    let t = 0;
+    for (let i = 0; i < 105; i++) g.frame(16.7, t += 16.7, true, 10);
+    for (let i = 0; i < 2; i++) g.frame(70, t += 70, true, 66);
+    expect(g.level).toBe(0);
+    expect(g.frame(70, t += 70, true, 66)).toBe(2);
+    for (let i = 0; i < 15; i++) g.frame(70, t += 70, true, 66);
+    expect(g.level).toBe(2); // still settling
+  });
+
+  it('keeps quality for isolated spikes and for long frames with cheap drawing', () => {
+    const g = new Governor(10, 0);
+    let t = 0;
+    for (let i = 0; i < 300; i++) {
+      const dt = i % 20 === 0 ? 70 : 16.7;
+      g.frame(dt, t += dt, true, dt === 70 ? 65 : 16);
+    }
+    expect(g.level).toBe(0);
+    for (let i = 0; i < 120; i++) g.frame(70, t += 70, true, 8);
+    expect(g.level).toBe(0);
+  });
+
+  it('rolls back even emergency descents if they buy no frame time', () => {
+    const g = new Governor(10, 0);
+    let t = 0, worst = 0;
+    for (let i = 0; i < 200; i++) {
+      g.frame(70, t += 70, true, 66);
+      worst = Math.max(worst, g.level);
+    }
+    expect(worst).toBe(4);
+    expect(g.level).toBe(0);
   });
 });
