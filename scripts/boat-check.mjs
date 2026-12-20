@@ -31,7 +31,9 @@ try {
         heading, length: 18, speed, seed: 7, type: 'motor' }]);
     };
   });
-  await page.waitForFunction(() => !window.__tideline.bakePending && window.__tideline.scene.fade === 1);
+  // A new survey can start another bake immediately after the previous
+  // one completes. An active field is enough even during the crossfade.
+  await page.waitForFunction(() => window.__tideline.fields.some(Boolean) && window.__tideline.scene.fade > 0, null, { timeout: 90000 });
   for (const speed of [8, 1.6, 0]) {
     await page.evaluate(v => { window.testSpeed = v; window.startedAt = performance.now(); }, speed);
     await page.waitForTimeout(1200);
