@@ -203,7 +203,7 @@ const LAYER_NAMES: Array<[LayerKey, string, string]> = [
   ['clouds', 'Live clouds', 'Clouds and rain from the forecast around you (Open-Meteo); satellite clouds (GOES-West) from high up'],
   ['detail', 'Buildings and trees', '3D buildings and trees, close up'],
   ['roads', 'Road traffic', 'Cars and trucks on the mapped roads, and ferries, boats and ships in harbour, as busy as they usually are at this hour, weekday and weather (a prediction from typical patterns and timetables, not live data); follows the timeline'],
-  ['traffic', 'Live planes and ships', 'Aircraft from ADS-B (adsb.lol, ODbL) and ships from AIS (aisstream.io), a few seconds behind real time'],
+  ['traffic', 'Live planes', 'Aircraft from ADS-B (adsb.lol, ODbL), a few seconds behind real time'],
 ];
 /** What road traffic is drawn like now: the typical level for the local hour. */
 function roadNote(t: number, tz: string | undefined) {
