@@ -18,6 +18,7 @@ import { maskVector, OpenMask, photoTrees, treeLike } from './treeSpots';
 import { insetRing } from './sports';
 import { RoofAtlas, type Atlas } from './roofAtlas';
 import { addBigBridges, laidIn, nearBigTower, onBigBridge, type Laid } from './bigBridges';
+import { boatsOf, type MarinaData } from './boats/placement';
 export { minRect, type Rect } from './geom';
 
 const Z = 14;
@@ -258,6 +259,8 @@ export type BuildInput = {
   /** a sharper photo for the roofs' texture (falls back to roofImg) */
   atlasJpg?: ArrayBuffer | null;
   atlasImg?: Img | null;
+  /** where boats moor, baked from OpenStreetMap (boats/placement.ts marinaTile), when there is any */
+  marina?: MarinaData | null;
 };
 /** roofUv: where each vertex's roof is in roofAtlas (−1 where it has none).
  *  Packed small for the upload (a town is millions of vertices): normal as
@@ -295,7 +298,7 @@ export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32A
  *  lampArm: per lamp, the unit direction (x, z) from the road out to its pole. */
 /** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
 /** roads: drivable roads for the traffic layer (roadsOf), packed. */
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** what can be flown into */ solids: Solids | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
+export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** moored boats and floating pontoons (boats/placement.ts) */ boats?: { boats: Float32Array; pontoons: Float32Array } | null; /** what can be flown into */ solids: Solids | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
@@ -304,6 +307,7 @@ export const transferables = (o: BuildOutput) => [
   ...(o.lamps ? [o.lamps] : []),
   ...(o.lampArm ? [o.lampArm] : []),
   ...(o.roads ? [o.roads] : []),
+  ...(o.boats ? [o.boats.boats, o.boats.pontoons] : []),
   ...(o.roofAtlas ? [o.roofAtlas.data] : []),
   ...(o.solids ? (Object.values(o.solids).filter((v) => ArrayBuffer.isView(v)) as ArrayBufferView[]) : []),
 ].map((a) => a.buffer);
@@ -450,7 +454,8 @@ function addBridges(vt: VectorTile | null, k: Sink, laid: Laid[] = []) {
  *  (or the sea), so without this they'd sit under water. Polygons as mapped;
  *  pier lines get a 4 m walkway. Deck height: level with the land it leaves
  *  from, at least 4.5 m (above high water), at most 8 m. */
-export type Pier = { ring: Pt[]; deck: number };
+/** line: as mapped, for a pier mapped as a line; floating: a marina's pontoon (boats/placement.ts boatsOf), drawn by the boats layer at the water's level. */
+export type Pier = { ring: Pt[]; deck: number; line?: Pt[]; floating?: boolean };
 const PIER_WOOD = colour('#a09382'), PILING = colour('#4d443b');
 export function piersOf(vt: VectorTile | null, ground: Sink['ground'], mx: Sink['mx'], mz: Sink['mz']): Pier[] {
   const tl = vt?.layers.transportation;
@@ -471,7 +476,7 @@ export function piersOf(vt: VectorTile | null, ground: Sink['ground'], mx: Sink[
       const k = ext / mx(ext, ext), M = line.map((q) => ({ x: q.x, y: q.y }));
       const L = offsetLine(M, 2 * k), R = offsetLine(M, -2 * k);
       const ring = [...L, ...R.reverse()];
-      out.push({ ring, deck: deckFor(ring) });
+      out.push({ ring, deck: deckFor(ring), line: M });
     }
   }
   void mz;
@@ -793,8 +798,12 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const laid = laidIn({ lon0, lat0, sx, sy, w: mx(1, 1), h: mz(1, 1) });
   const pierExt = vt?.layers.transportation?.extent ?? 4096;
   // (a big bridge's tower footings are mapped as piers sometimes: bigBridges draws those)
-  const piers = piersOf(vt, ground, mx, mz).filter((p) => !laid.length || !nearBigTower(laid,
+  const allPiers = piersOf(vt, ground, mx, mz).filter((p) => !laid.length || !nearBigTower(laid,
     mx(p.ring.reduce((s, q) => s + q.x, 0) / p.ring.length, pierExt), mz(p.ring.reduce((s, q) => s + q.y, 0) / p.ring.length, pierExt)));
+  // Moored boats; a marina's floating pontoons are theirs to draw (at the tide), not decks on piles.
+  out.boats = inp.lite ? null : boatsOf(vt, allPiers, inp.marina ?? null, { x, y, z: Z }, ground, mx, mz);
+  const piers = allPiers.filter((p) => !p.floating);
+  lap('boats');
   /** The building being added stands on a pier deck: absolute heights (aSize < 0, see BUILDING_VS). */
   let onDeck = false;
   const push = (tris: number[], c: readonly number[], base: number, ax0: number, az0: number, size: number) => {
