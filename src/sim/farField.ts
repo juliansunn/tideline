@@ -249,7 +249,7 @@ void main() {
     if (edge > 0.0) lake = mix(lake, textureLod(uParLake, puv, 0.0).r, edge);
     if (overlap && lake < 0.7) discard;
     if (lake >= 0.7) {
-      fragColor = vec4(applyFog(inlandWater(vPos, V, e), vPos), 1.0);
+      fragColor = vec4(applyFog(inlandWater(vPos, V, e) + 0.17 * lightningAt(vPos.xz), vPos), 1.0);
       return;
     }
     float dx = (re(vUV + vec2(px.x, 0.0)) - re(vUV - vec2(px.x, 0.0))) * uExag / (2.0 * uRingCell.x);
@@ -284,7 +284,7 @@ void main() {
     col = albedo * light * 1.1 * rainDarkening(step(uLevel, e));
     if (lake > 0.3) col = mix(col, inlandWater(vPos, V, e), smoothstep(0.3, 0.7, lake));
   }
-  fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
+  fragColor = vec4(aerialPerspective(col + 0.20 * lightningAt(vPos.xz), vPos, 0.0), 1.0);
 }`;
 
 function gridGeometry(n: number) {

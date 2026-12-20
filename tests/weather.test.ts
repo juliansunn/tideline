@@ -30,3 +30,24 @@ describe('weather grid', () => {
     expect(sampleFrame(g, f, 10, 10).low).toBeCloseTo(0.8);
   });
 });
+
+it('requires thunder or wet convection and interpolates only diagnosed cells', () => {
+  const points = Array.from({ length: 25 }, (_, i) => ({
+    hourly: {
+      time: [0, 3600], precipitation: [i === 0 ? 0 : 6, 0],
+      cape: [i === 0 || i === 2 ? 1500 : 0, 0],
+      lightning_potential: [i === 3 ? 2 : null, null],
+      weather_code: [i === 4 ? 95 : 61, 0],
+    },
+  }));
+  const grid = packGrid(36, -123, points);
+  const storms = new Float32Array(25);
+  frameAt(grid, 1800, new Float32Array(100), storms);
+  expect([...storms.slice(0, 2)]).toEqual([0, 0]);
+  for (const i of [2, 3, 4]) {
+    expect(storms[i]).toBeGreaterThan(0);
+    expect(storms[i]).toBeCloseTo(grid.storms[0][i] / 510);
+  }
+  frameAt(grid, 7200, new Float32Array(100), storms);
+  expect(storms.every(v => v === 0)).toBe(true);
+});

@@ -246,6 +246,7 @@ export class Engine {
   private litKey: [number, number, number] = [0, 1, 0];
   private qualityMode: QualityMode = 'auto';
   private qualityLevel = 0;
+  get qualityRung() { return this.qualityLevel; }
   /** For the governor's steady-frame test (govern). */
   private jobRan = false;
   private govSeq = 0;
