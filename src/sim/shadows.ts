@@ -1,4 +1,4 @@
-// Sun shadows from the 3D detail (buildings, bridges, trees) onto everything
+// Sun shadows from the 3D detail (buildings, bridges, trees, boats) onto everything
 // near the eye: orthographic depth maps along the key light, centred ahead
 // of the eye and snapped to its own texels so it doesn't shimmer as the eye
 // moves. The terrain's own shadows are baked (lighting.ts); this adds what the
@@ -64,7 +64,7 @@ export class SunShadow {
   private readonly up = new THREE.Vector3();
   private readonly look = new THREE.Matrix4();
 
-  constructor(public size: number, private readonly cacheTreeDensity = false) {
+  constructor(public size: number, private readonly distant = false) {
     this.rt = SunShadow.target(size);
   }
 
@@ -133,7 +133,11 @@ export class SunShadow {
     root.traverseVisible((o) => {
       const m = o as THREE.Mesh;
       if (!m.isMesh || !m.userData.caster) return;
-      const g = m.geometry, bs = g.boundingSphere;
+      const boat = m.userData.caster === 'boat' ? m as THREE.InstancedMesh : null;
+      // The coarse map spans ~8 m per texel. Keep moving fleets out of
+      // its cache and submit the already packed LODs to the near map.
+      if (boat && (this.distant || !boat.count)) return;
+      const g = m.geometry, bs = boat ? boat.boundingSphere : g.boundingSphere;
       if (bs) {
         const sp = this.sphere.copy(bs).applyMatrix4(m.matrixWorld);
         if (m.userData.caster === 'tile') sp.center.y = this.groundY; // shaders lift tiles onto the ground
@@ -145,11 +149,20 @@ export class SunShadow {
       // Tree thinning varies by a few instances on every pan frame. Far
       // shadows refresh it at the eye threshold. Still track tile replacement,
       // visibility, fade and changes between coarse and full tree geometry.
-      if (!this.cacheTreeDensity || !g.userData.full) {
+      if (!this.distant || !g.userData.full) {
         key = mix(key, (g as THREE.InstancedBufferGeometry).instanceCount ?? 0);
       }
       key = mix(key, g.drawRange.start); // tree level changed
       const u = (m.material as THREE.RawShaderMaterial).uniforms;
+      if (boat) {
+        key = mix(mix(key, boat.count), boat.userData.pose);
+        // Wave tilt and swinging moorings animate in the vertex shader
+        // without a matrix upload. Refresh at most 10 Hz for those alone.
+        if (boat.userData.floating) {
+          key = mix(key, (u.uTime?.value ?? 0) * 10);
+          key = mix(key, u.uMoorHeading.value * 100);
+        }
+      }
       if (u?.uFade) key = mix(key, u.uFade.value * 100);
       if (u?.uFadeR) key = mix(mix(key, u.uFadeR.value.x), u.uFadeR.value.y);
     });

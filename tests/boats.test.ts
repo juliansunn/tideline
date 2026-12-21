@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
+import { FarShadow, SunShadow } from '../src/sim/shadows';
 import { BOAT_TYPES, BoatFleet, LODS, boatDetail, boatForAis, boatGeometry, boatLook, pickLod, type BoatInstance, type BoatModels } from '../src/sim/boats/models';
 
 describe('pickLod', () => {
@@ -135,6 +136,62 @@ describe('BoatFleet', () => {
       expect(visible.length).toBe(z > 0 ? 0 : 1);
       expect(visible.reduce((n, m) => n + (m as THREE.InstancedMesh).count, 0)).toBe(drawn);
     }
+  });
+  it('casts at instance coordinates and updates the near map for waves and travel', () => {
+    const time = { value: 0 };
+    const fleet = new BoatFleet(fakeModels(), { ...shared, uTime: time });
+    const boat: BoatInstance = { x: 5000, z: -60, heading: 0, length: 12, type: 'motor', seed: 3 };
+    const c = camera(10);
+    c.position.x = boat.x;
+    c.updateMatrixWorld();
+    fleet.set([boat]);
+    fleet.update(c, pxAngle);
+    const near = new SunShadow(2048), far = new FarShadow();
+    const centre = new THREE.Vector3(boat.x, 0, boat.z);
+    const sun = new THREE.Vector3(0, 0.8, 0.6);
+    let submitted = 0;
+    const renderer = {
+      getRenderTarget: () => null, setRenderTarget() {}, clear() {},
+      render(root: THREE.Group, cam: THREE.Camera) {
+        root.traverseVisible(o => {
+          if (!(o instanceof THREE.InstancedMesh) || !o.layers.test(cam.layers)) return;
+          expect(o.material.colorWrite).toBe(false);
+          expect(o.material.vertexShader).toBe(fleet.material.vertexShader);
+          expect(o.material.uniforms.uTime).toBe(time);
+          submitted += o.count;
+        });
+      },
+    } as unknown as THREE.WebGLRenderer;
+    near.place(centre, sun, 350);
+    const draw = () => near.render(renderer, fleet, 0);
+    expect(draw()).toBe(true);
+    expect(submitted).toBe(1);
+    expect(fleet.children.every(m => (m as THREE.Mesh).material === fleet.material)).toBe(true);
+    expect(draw()).toBe(false);
+    fleet.move([{ ...boat }]);
+    fleet.update(c, pxAngle);
+    time.value = 0.01;
+    expect(draw()).toBe(false);
+    time.value = 0.2;
+    expect(draw()).toBe(true);
+    fleet.move([{ ...boat, x: boat.x + 2 }]);
+    fleet.update(c, pxAngle);
+    expect(draw()).toBe(true);
+    far.update(renderer, fleet, 0, centre, sun);
+    expect(far.drawn).toBe(0);
+    fleet.visible = false;
+    expect(draw()).toBe(true);
+    expect(near.drawn).toBe(0);
+    fleet.visible = true;
+    expect(draw()).toBe(true);
+    near.place(new THREE.Vector3(), sun, 350);
+    expect(draw()).toBe(true);
+    expect(near.drawn).toBe(0);
+    time.value++;
+    expect(draw()).toBe(false);
+    near.dispose();
+    far.dispose();
+    fleet.dispose();
   });
   it('puts boats at the water level and scales them by length', () => {
     const f = new BoatFleet(fakeModels(), shared);

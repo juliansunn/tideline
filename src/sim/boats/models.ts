@@ -14,6 +14,7 @@
 // by AIS type and length: boatForAis) hand the fleet BoatInstances.
 
 import * as THREE from 'three';
+import { depthMaterial } from '../shadows';
 import { COMMON, WAVES, WATER_EDGE } from '../shaders';
 
 export const BOAT_TYPES = ['sail', 'motor', 'runabout', 'dinghy', 'fishing', 'ferry', 'tug', 'container', 'tanker'] as const;
@@ -312,9 +313,10 @@ void main() {
   float lambert = max(dot(n, uSun), 0.0);
   vec3 V = normalize(uEye - vPos);
   float spec = pow(max(dot(reflect(-uSun, n), V), 0.0), 40.0) * 0.25;
-  vec3 light = uAmbient * (0.75 + 0.35 * n.y) + uSunColor * lambert;
+  vec3 direct = uSunColor * sunShadow(vPos, n);
+  vec3 light = uAmbient * (0.75 + 0.35 * n.y) + direct * lambert;
   // At night: a faint warm glow (cabin and deck lights) so boats still read.
-  vec3 col = vCol * light + uSunColor * spec + vCol * vec3(1.0, 0.85, 0.6) * uNight * 0.2;
+  vec3 col = vCol * light + direct * spec + vCol * vec3(1.0, 0.85, 0.6) * uNight * 0.2;
   fragColor = vec4(mix(col, hazeColor(vPos), hazeAt(vPos) * 0.7), 1.0);
 }`;
 
@@ -334,6 +336,7 @@ export class BoatFleet extends THREE.Group {
   /** Farthest drawn (m from the eye). */
   maxDistance = 40_000;
   readonly material: THREE.RawShaderMaterial;
+  readonly depth: THREE.RawShaderMaterial;
   private meshes = new Map<BoatType, THREE.InstancedMesh[]>();
   private list: BoatInstance[] = [];
   get instances(): readonly BoatInstance[] { return this.list; }
@@ -355,6 +358,7 @@ export class BoatFleet extends THREE.Group {
       glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS, side: THREE.DoubleSide,
       uniforms: { ...shared, uPxAngle: { value: 0.001 }, uMoorHeading: { value: 0 }, uBoatDetail: { value: 1 } },
     });
+    this.depth = depthMaterial(this.material);
   }
 
   /** The boats to draw (replaces the last set). */
@@ -391,6 +395,8 @@ export class BoatFleet extends THREE.Group {
         // The accent colour rides on its own instanced attribute, per mesh (the geometry is shared between meshes of a level only).
         mesh.geometry = g.clone();
         mesh.geometry.setAttribute('iAccent', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage));
+        mesh.userData.caster = 'boat';
+        mesh.boundingSphere = new THREE.Sphere();
         mesh.count = 0;
         mesh.visible = false;
         mesh.frustumCulled = false; // culled per boat in update()
@@ -438,7 +444,12 @@ export class BoatFleet extends THREE.Group {
     this.frustum.setFromProjectionMatrix(this.pv);
     const ex = camera.matrixWorld.elements[12], ey = camera.matrixWorld.elements[13], ez = camera.matrixWorld.elements[14];
     const counts = new Map<THREE.InstancedMesh, number>();
-    for (const list of this.meshes.values()) for (const mesh of list) counts.set(mesh, 0);
+    for (const list of this.meshes.values()) for (const mesh of list) {
+      counts.set(mesh, 0);
+      mesh.boundingSphere!.makeEmpty();
+      mesh.userData.pose = 0;
+      mesh.userData.floating = false;
+    }
     const stats: FleetStats = { drawn: 0, lods: [0, 0, 0, 0], triangles: 0 };
     const { mats, cols, lod, list } = this;
     for (let i = 0; i < list.length; i++) {
@@ -453,6 +464,21 @@ export class BoatFleet extends THREE.Group {
       const px = b.length / Math.max(1e-3, d * pxAngle);
       const l = (lod[i] = pickLod(px, lod[i], this.detail));
       const mesh = this.meshes.get(b.type)![l];
+      // Reuse the visible instances for the near depth pass. The model's
+      // unit sphere alone says nothing about where these boats are.
+      const data = mesh.userData;
+      const floating = b.y === undefined && (b.swing || d < 1800 * this.detail);
+      if (floating) {
+        data.floating = true;
+        this.sphere.radius += 8 * this.exag; // wave displacement
+      }
+      mesh.boundingSphere!.union(this.sphere);
+      // Camera drift and repeated AIS fixes can repack identical matrices.
+      // Hash actual poses at decimetre precision to retain the map then.
+      const position = Math.imul(Math.round(b.x * 10), 73856093)
+        ^ Math.imul(Math.round(b.z * 10), 19349663) ^ Math.imul(Math.round(y * 10), 83492791);
+      data.pose = Math.imul(data.pose ^ position ^ b.seed, 16777619)
+        ^ Math.round(b.heading * 1000) ^ (Math.round(b.length * 10) << 16);
       const k = counts.get(mesh)!;
       const M = mesh.instanceMatrix.array as Float32Array;
       M.set(mats.subarray(i * 16, i * 16 + 16), k * 16);
@@ -480,6 +506,7 @@ export class BoatFleet extends THREE.Group {
   dispose() {
     for (const list of this.meshes.values()) for (const mesh of list) { mesh.geometry.dispose(); mesh.dispose(); }
     this.meshes.clear();
+    this.depth.dispose();
     this.material.dispose();
     this.removeFromParent();
   }
