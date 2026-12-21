@@ -79,3 +79,62 @@ export function zoneOffset(t: number, localHour: number) {
   off -= Math.round(off / 86400) * 86400; // to (-12 h, 12 h]
   return Math.round(off / 900) * 900; // zones are whole quarter-hours
 }
+
+// ---- holidays (#95) ----
+
+/** US public holidays and the days around them that timetables treat specially, by day number (days since
+ *  1970-01-01): a name, or null. A fixed-date holiday on a weekend also names its observed weekday
+ *  (name + ':obs': the Friday before a Saturday, the Monday after a Sunday). */
+export function holidayOf(n: number): string | null {
+  const d = new Date(n * 86400000), m = d.getUTCMonth() + 1, day = d.getUTCDate(), wd = d.getUTCDay();
+  const fixed = (mm: number, dd: number) => FIXED.find((f) => f[0] === mm && f[1] === dd)?.[2] ?? null;
+  const at = (k: number) => { const e = new Date((n + k) * 86400000); return fixed(e.getUTCMonth() + 1, e.getUTCDate()); };
+  const f = fixed(m, day);
+  if (f) return f;
+  if (wd === 5 && at(1) && OBSERVED.has(at(1)!)) return at(1) + ':obs';
+  if (wd === 1 && at(-1) && OBSERVED.has(at(-1)!)) return at(-1) + ':obs';
+  const nth = Math.ceil(day / 7), last = new Date(Date.UTC(d.getUTCFullYear(), m, 0)).getUTCDate() - day < 7;
+  if (wd === 1 && m === 1 && nth === 3) return 'mlk';
+  if (wd === 1 && m === 2 && nth === 3) return 'presidents';
+  if (wd === 1 && m === 5 && last) return 'memorial';
+  if (wd === 1 && m === 9 && nth === 1) return 'labor';
+  if (wd === 1 && m === 10 && nth === 2) return 'indigenous';
+  if (wd === 4 && m === 11 && nth === 4) return 'thanksgiving';
+  if (wd === 5 && m === 11 && Math.ceil((day - 1) / 7) === 4) return 'thanksgiving+1';
+  return null;
+}
+const FIXED: Array<[number, number, string]> = [[1, 1, 'newyear'], [6, 19, 'juneteenth'], [7, 4, 'independence'], [11, 11, 'veterans'], [12, 24, 'christmaseve'], [12, 25, 'christmas'], [12, 31, 'newyearseve']];
+const OBSERVED = new Set(['newyear', 'juneteenth', 'independence', 'veterans', 'christmas']);
+/** Days people are at home with family rather than out on the water. */
+const HOME = new Set(['thanksgiving', 'christmaseve', 'christmas', 'christmas:obs']);
+
+/** The weekday whose boating a day follows: a public holiday is a Sunday on the water (but for the family ones). */
+export function demandDay(day: number, holiday: string | null) {
+  return holiday && !HOME.has(holiday) ? 0 : day;
+}
+
+/** A ferry feed's service (baked by scripts/build-harbour-traffic.ts): weekday mask (bit 0 Sunday) between
+ *  days s and e, days added (a) and removed (x), days as day numbers. */
+export type Service = { f: number; m: number; s: number; e: number; a?: number[]; x?: number[] };
+/** Whether a service runs on day n (its calendar, then calendar_dates' exceptions). */
+export function serviceRuns(v: Service, n: number) {
+  if (v.x?.includes(n)) return false;
+  if (v.a?.includes(n)) return true;
+  return n >= v.s && n <= v.e && !!(v.m & (1 << ((((n + 4) % 7) + 7) % 7)));
+}
+/** The day of a feed's timetable to run on day n: n itself inside the feed's days [r0, r1]; outside, the
+ *  same holiday in the feed (a holiday runs its holiday timetable), else the nearest same weekday that
+ *  isn't a holiday. */
+export function feedDay(r: [number, number], n: number) {
+  if (n >= r[0] && n <= r[1]) return n;
+  const h = holidayOf(n);
+  if (h) {
+    let best = -1;
+    for (let d = r[0]; d <= r[1]; d++) if (holidayOf(d) === h && (best < 0 || Math.abs(d - n) < Math.abs(best - n))) best = d;
+    if (best >= 0) return best;
+  }
+  const step = n > r[1] ? -7 : 7;
+  let d = n + step * Math.ceil((n > r[1] ? n - r[1] : r[0] - n) / 7);
+  for (let i = 0; i < 6 && holidayOf(d) && d + step >= r[0] && d + step <= r[1]; i++) d += step;
+  return d;
+}

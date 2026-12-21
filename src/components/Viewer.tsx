@@ -258,6 +258,7 @@ function attachWorld(engine: Engine, world: World, on: {
   const boats = new MooredBoats(scene, detail); // moored boats and floating docks (#73)
   // Typical harbour traffic (#76): ferries on schedule, boats out and back, ships on the lanes; shown with road traffic.
   const harbour = new HarbourTraffic(scene, () => ({ t: engine.t }), () => engine.qualityRung);
+  harbour.slips = boats; // outings take boats out of their slips (#94)
   if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __harbour: harbour });
   const layers: Session['layers'] = { labels, clouds, detail, traffic, roads };
   const plane = new Aircraft(scene);
