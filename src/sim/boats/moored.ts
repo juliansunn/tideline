@@ -77,6 +77,16 @@ export class MooredBoats {
   private mat: THREE.RawShaderMaterial;
   /** What the instances were last written for. */
   private sig = '';
+  /** Every boat in its slip round the view, and the slips (by seed) whose boat is out with harbour traffic (#94). */
+  private placed: BoatInstance[] = [];
+  private away = new Set<number>();
+  private awayDirty = false;
+  private awayAt = 0;
+  /** Bumped when the boats round the view are re-picked. */
+  slipsVersion = 0;
+  get slips(): readonly BoatInstance[] { return this.placed; }
+  /** Boats out of their slips (by seed): left out of the berthed fleet until they're back. */
+  setAway(seeds: readonly number[]) { this.away = new Set(seeds); this.awayDirty = true; }
   private m = new THREE.Matrix4();
   private q = new THREE.Quaternion();
   private v = new THREE.Vector3();
@@ -151,6 +161,12 @@ export class MooredBoats {
       this.sig = sig;
       this.write(list, eye, far);
     }
+    // Slips emptied or filled since: at most a few times a second (scrubbing the timeline moves many).
+    if (berthed && this.awayDirty && performance.now() - this.awayAt > 250) {
+      this.awayDirty = false;
+      this.awayAt = performance.now();
+      berthed.set(this.placed.filter(b => !this.away.has(b.seed)));
+    }
     if (berthed) {
       const time = sc.shared.uTime.value as number;
       this.heading = mooringHeading(this.heading, sc.shared.uWind.value as THREE.Vector2, Math.max(0, time - this.lastTime));
@@ -184,7 +200,10 @@ export class MooredBoats {
         instances.push(placedBoat(boats, i, x, z));
       }
     }
-    this.berthed?.set(instances);
+    this.placed = instances;
+    this.slipsVersion++;
+    if (this.berthed) this.awayDirty = false;
+    this.berthed?.set(instances.filter(b => !this.away.has(b.seed)));
     this.pontoons.count = np;
     this.pontoons.visible = np > 0;
     const attr = this.pontoons.instanceMatrix;

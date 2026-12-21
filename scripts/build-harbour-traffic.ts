@@ -1,8 +1,13 @@
 // Builds public/harbour/<region>.json: the typical harbour traffic's data
 // (src/sim/boats/harbourTraffic.ts), baked offline. Run: node scripts/build-harbour-traffic.ts [region]
 //   ferries: GTFS schedules (route_type 4) from agencies that publish them:
-//     SF Bay Ferry (WETA, via Trillium) and Golden Gate Ferry. Kept: shapes
-//     (simplified), each trip's stop times and the weekdays it runs.
+//     SF Bay Ferry (WETA, via Trillium), Golden Gate Ferry, Washington State
+//     Ferries, King County Water Taxi, Kitsap Transit, San Diego MTS (Coronado
+//     Ferry) and Catalina Express. Kept: shapes (simplified), each trip's stop
+//     times and its service: the weekdays and dates it runs, with the
+//     calendar_dates exceptions (holidays run their own timetable, #95). A
+//     sailing listed under several routes (WSF lists each pair of islands) is
+//     kept once.
 //   marinas: each baked marina area (public/boats, from OpenStreetMap) with
 //     the way out to open water and a few places boats head once out: paths
 //     found over the OpenMapTiles water layer (OpenFreeMap z14, the tiles the
@@ -18,14 +23,17 @@ const OUT = 'public/harbour';
 const UA = { 'user-agent': 'tideline-bake (open source; offline build)' };
 const BOM = String.fromCharCode(0xfeff);
 
-/** seeds: harbours to include even where no marina area is mapped (lon, lat, slips). */
-type Region = { id: string; bbox: [number, number, number, number]; tz: string; gtfs: Array<{ id: string; url: string }>; seeds?: Array<[number, number, number]> };
+/** seeds: harbours to include even where no marina area is mapped (lon, lat, slips).
+ *  gtfs len: the boat's length (m) by route (route_long_name, route_desc); under 25 m draws as a motor boat. */
+type Gtfs = { id: string; url: string; len?: (name: string) => number };
+type Region = { id: string; bbox: [number, number, number, number]; tz: string; gtfs: Gtfs[]; seeds?: Array<[number, number, number]> };
 const REGIONS: Region[] = [
   {
     id: 'sfbay', bbox: [-122.62, 37.42, -121.98, 38.13], tz: 'America/Los_Angeles',
     gtfs: [
-      { id: 'sfbayferry', url: 'https://data.trilliumtransit.com/gtfs/sfbayferry-ca-us/sfbayferry-ca-us.zip' },
-      { id: 'goldengate', url: 'https://realtime.goldengate.org/gtfsstatic/GTFSTransitData.zip' },
+      // The OAS water shuttle is a small boat; the rest are 35-50 m catamarans and ferries.
+      { id: 'sfbayferry', url: 'https://data.trilliumtransit.com/gtfs/sfbayferry-ca-us/sfbayferry-ca-us.zip', len: (n) => (/shuttle|water taxi/i.test(n) ? 16 : 40) },
+      { id: 'goldengate', url: 'https://realtime.goldengate.org/gtfsstatic/GTFSTransitData.zip', len: () => 48 },
     ],
     seeds: [[-122.4835, 37.5015, 370]], // Pillar Point
   },
@@ -33,6 +41,25 @@ const REGIONS: Region[] = [
     id: 'monterey', bbox: [-122.1, 36.55, -121.75, 37.0], tz: 'America/Los_Angeles', gtfs: [],
     // Santa Cruz, Moss Landing, Monterey.
     seeds: [[-122.0016, 36.9675, 900], [-121.787, 36.8075, 600], [-121.8935, 36.604, 400]],
+  },
+  {
+    // San Diego Bay, Mission Bay and Oceanside; the Coronado Ferry (MTS, no shapes: straight across).
+    id: 'sandiego', bbox: [-117.42, 32.55, -117.05, 33.25], tz: 'America/Los_Angeles',
+    gtfs: [{ id: 'sdmts', url: 'https://www.sdmts.com/google_transit_files/google_transit.zip', len: () => 22 }],
+  },
+  {
+    // Marina del Rey to Newport, the ports of LA and Long Beach, Avalon; Catalina Express (LA Metro's GitLab).
+    id: 'lalb', bbox: [-118.62, 33.3, -117.85, 34.05], tz: 'America/Los_Angeles',
+    gtfs: [{ id: 'catalina', url: 'https://gitlab.com/LACMTA/gtfs_lax/-/archive/master/gtfs_lax-master.zip?path=catalina_express', len: () => 45 }],
+  },
+  {
+    // Puget Sound to the San Juans: Washington State Ferries, the King County water taxis, Kitsap fast and foot ferries.
+    id: 'puget', bbox: [-123.1, 47.25, -122.2, 48.75], tz: 'America/Los_Angeles',
+    gtfs: [
+      { id: 'wsf', url: 'https://business.wsdot.wa.gov/Transit/csv_files/wsf/google_transit.zip', len: () => 120 },
+      { id: 'kcm', url: 'https://metro.kingcounty.gov/GTFS/google_transit.zip', len: () => 32 },
+      { id: 'kitsap', url: 'https://pride.kitsaptransit.com/gtfs/google_transit.zip', len: (n) => (/foot/i.test(n) ? 18 : 40) },
+    ],
   },
 ];
 
@@ -94,37 +121,73 @@ type FerryOut = {
   shapes: number[][];
   /** patterns: route index, shape index, each stop's distance along the shape (m) */
   patterns: Array<{ r: number; s: number; d: number[] }>;
-  /** trips: [pattern, weekday mask (bit 0 Sunday), then per stop arrival, departure (minutes from the service day's midnight)] */
+  /** trips: [pattern, service, then per stop arrival, departure (minutes from the service day's midnight)] */
   trips: number[][];
+  /** services (GTFS calendar + calendar_dates): feed, weekday mask (bit 0 Sunday), first and last day it runs by
+   *  the mask, days added and removed (day numbers: days since 1970-01-01). */
+  services: Array<{ f: number; m: number; s: number; e: number; a?: number[]; x?: number[] }>;
+  /** per feed: the days its timetable covers (first, last day number) */
+  feeds: Array<{ id: string; r: [number, number] }>;
 };
 
+/** Day number (days since 1970-01-01) of a GTFS date (YYYYMMDD). */
+const dayOf = (d: string) => Math.round(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8)) / 86400000);
+
 async function ferries(reg: Region): Promise<FerryOut | null> {
-  const out: FerryOut = { routes: [], shapes: [], patterns: [], trips: [] };
+  const out: FerryOut = { routes: [], shapes: [], patterns: [], trips: [], services: [], feeds: [] };
   for (const g of reg.gtfs) {
     const dir = CACHE + '/' + g.id;
     await mkdir(dir, { recursive: true });
     try { await cached(dir + '/feed.zip', g.url); } catch (e) { console.warn('  skip', g.id, String(e)); continue; }
-    const read = (f: string) => { try { return csv(execFileSync('unzip', ['-p', dir + '/feed.zip', f], { maxBuffer: 1 << 30 }).toString('utf8')); } catch { return []; } };
+    // Some feeds keep their tables a folder or two down (Catalina Express's GitLab export).
+    const entries = execFileSync('unzip', ['-Z1', dir + '/feed.zip'], { maxBuffer: 1 << 26 }).toString('utf8').split('\n').filter(Boolean);
+    const read = (f: string) => {
+      const e = entries.filter((n) => n === f || n.endsWith('/' + f)).sort((a, b) => a.length - b.length)[0];
+      if (!e) return [];
+      try { return csv(execFileSync('unzip', ['-p', dir + '/feed.zip', e], { maxBuffer: 1 << 30 }).toString('utf8')); } catch { return []; }
+    };
     const routes = read('routes.txt').filter((r) => r.route_type === '4' || r.route_type === '1200');
     if (!routes.length) { console.warn('  no ferry routes in', g.id); continue; }
     const agencies = new Map(read('agency.txt').map((a) => [a.agency_id, a.agency_name]));
     const rIdx = new Map<string, number>();
     for (const r of routes) {
-      const name = r.route_short_name || r.route_long_name;
-      // The OAS water shuttle is a small boat; the rest are 35-50 m catamarans and ferries.
-      const len = /shuttle|water taxi/i.test(r.route_long_name) ? 16 : g.id === 'goldengate' ? 48 : 40;
-      rIdx.set(r.route_id, out.routes.push({ name, long: r.route_long_name, agency: agencies.get(r.agency_id) ?? [...agencies.values()][0] ?? g.id, len }) - 1);
+      const name = r.route_short_name || r.route_long_name || r.route_desc;
+      const len = g.len ? g.len(r.route_long_name + ' ' + r.route_desc) : 40;
+      rIdx.set(r.route_id, out.routes.push({ name, long: r.route_long_name || r.route_desc, agency: agencies.get(r.agency_id) ?? [...agencies.values()][0] ?? g.id, len }) - 1);
     }
+    // Services: the weekdays from calendar.txt between its dates, then calendar_dates' exceptions (1 added, 2 removed).
     const DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-    const cal = new Map<string, number>();
-    for (const c of read('calendar.txt')) cal.set(c.service_id, DAYS.reduce((m, d, i) => m | (c[d] === '1' ? 1 << i : 0), 0));
-    // Services only in calendar_dates (added dates): the weekdays they fall on.
-    const extra = new Map<string, number>();
-    for (const c of read('calendar_dates.txt')) if (c.exception_type === '1' && !cal.has(c.service_id)) {
-      const d = c.date, wd = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))).getUTCDay();
-      extra.set(c.service_id, (extra.get(c.service_id) ?? 0) | (1 << wd));
+    type Svc = { m: number; s: number; e: number; a: number[]; x: number[] };
+    const svcs = new Map<string, Svc>();
+    let r0 = Infinity, r1 = -Infinity;
+    for (const c of read('calendar.txt')) {
+      const v = { m: DAYS.reduce((m, d, i) => m | (c[d] === '1' ? 1 << i : 0), 0), s: dayOf(c.start_date), e: dayOf(c.end_date), a: [], x: [] };
+      svcs.set(c.service_id, v);
+      r0 = Math.min(r0, v.s); r1 = Math.max(r1, v.e);
     }
-    for (const [k, v] of extra) cal.set(k, v);
+    for (const c of read('calendar_dates.txt')) {
+      let v = svcs.get(c.service_id);
+      if (!v) svcs.set(c.service_id, (v = { m: 0, s: 0, e: -1, a: [], x: [] }));
+      const d = dayOf(c.date);
+      (c.exception_type === '1' ? v.a : v.x).push(d);
+      r0 = Math.min(r0, d); r1 = Math.max(r1, d);
+    }
+    const fi = out.feeds.push({ id: g.id, r: [r0, r1] }) - 1;
+    // The days each service runs in the feed's span (WSF has a service per date: the same sailing on each
+    // of its days is kept once, with the days it runs).
+    const wdOf = (n: number) => (((n + 4) % 7) + 7) % 7;
+    const daysOf = new Map<string, number[]>();
+    const runs = (id: string) => {
+      let l = daysOf.get(id);
+      if (!l) {
+        const v = svcs.get(id)!, add = new Set(v.a), drop = new Set(v.x);
+        l = [];
+        for (let n = r0; n <= r1; n++) if (!drop.has(n) && (add.has(n) || (n >= v.s && n <= v.e && v.m & (1 << wdOf(n))))) l.push(n);
+        daysOf.set(id, l);
+      }
+      return l;
+    };
+    const sailings = new Map<string, { pi: number; times: number[]; days: Set<number> }>();
     const stops = new Map(read('stops.txt').map((s) => [s.stop_id, [Number(s.stop_lon), Number(s.stop_lat)] as [number, number]]));
     const shapePts = new Map<string, Array<[number, number, number]>>();
     for (const p of read('shapes.txt')) {
@@ -141,12 +204,30 @@ async function ferries(reg: Region): Promise<FerryOut | null> {
       l.push({ seq: Number(st.stop_sequence), stop: st.stop_id, a: secs(st.arrival_time), d: secs(st.departure_time || st.arrival_time) });
       times.set(st.trip_id, l);
     }
+    // One boat per sailing: a trip leaving the same stop at the same time on the same service as
+    // another (or arriving at the same stop and time) is that sailing listed under another route; keep the longest.
+    const cands = trips.map((t) => ({ t, st: (times.get(t.trip_id) ?? []).sort((a, b) => a.seq - b.seq) }))
+      .filter(({ t, st }) => st.length >= 2 && svcs.has(t.service_id) && !st.some((s) => !stops.has(s.stop)))
+      .map((c) => ({ ...c, dur: c.st[c.st.length - 1].a - c.st[0].d }))
+      .sort((p, q) => q.dur - p.dur || q.st.length - p.st.length || (p.t.trip_id < q.t.trip_id ? -1 : 1));
+    // The feed's span: the days its ferry services cover (a shared feed's buses can run far longer).
+    r0 = Infinity; r1 = -Infinity;
+    for (const { t } of cands) {
+      const v = svcs.get(t.service_id)!;
+      if (v.m && v.e >= v.s) { r0 = Math.min(r0, v.s); r1 = Math.max(r1, v.e); }
+      for (const d of v.a) { r0 = Math.min(r0, d); r1 = Math.max(r1, d); }
+    }
+    if (!(r1 >= r0)) { console.warn('  no ferry service days in', g.id); continue; }
+    out.feeds[fi].r = [r0, r1];
+    const seen = new Set<string>();
     const shapeIdx = new Map<string, number>(), patIdx = new Map<string, number>();
-    let kept = 0;
-    for (const t of trips) {
-      const st = (times.get(t.trip_id) ?? []).sort((a, b) => a.seq - b.seq);
-      const mask = cal.get(t.service_id) ?? 0;
-      if (st.length < 2 || !mask || st.some((s) => !stops.has(s.stop))) continue;
+    let kept = 0, dup = 0;
+    for (const { t, st } of cands) {
+      const v = svcs.get(t.service_id)!;
+      if (!v.m && !v.a.length) continue;
+      const k1 = t.service_id + '|d|' + st[0].stop + '|' + st[0].d, k2 = t.service_id + '|a|' + st[st.length - 1].stop + '|' + st[st.length - 1].a;
+      if (seen.has(k1) || seen.has(k2)) { dup++; continue; }
+      seen.add(k1); seen.add(k2);
       // The shape, or the stops in a straight line when there's none.
       const key = t.shape_id && shapePts.has(t.shape_id) ? g.id + ':' + t.shape_id : g.id + ':' + st.map((s) => s.stop).join('>');
       let si = shapeIdx.get(key);
@@ -186,10 +267,34 @@ async function ferries(reg: Region): Promise<FerryOut | null> {
         pi = out.patterns.push({ r: rIdx.get(t.route_id)!, s: si, d }) - 1;
         patIdx.set(pkey, pi);
       }
-      out.trips.push([pi, mask, ...st.flatMap((s) => [Math.round(s.a / 60), Math.round(s.d / 60)])]);
+      const times = st.flatMap((s) => [Math.round(s.a / 60), Math.round(s.d / 60)]), skey = pi + '|' + times.join(',');
+      let sa = sailings.get(skey);
+      if (!sa) sailings.set(skey, (sa = { pi, times, days: new Set() }));
+      for (const n of runs(t.service_id)) sa.days.add(n);
       kept++;
     }
-    console.log('  ' + g.id + ':', routes.length, 'ferry routes,', kept, 'trips');
+    // Each sailing's days as a service: the weekdays it runs on most of, from r0 to r1, with the days added and dropped.
+    const perWd = [0, 0, 0, 0, 0, 0, 0];
+    for (let n = r0; n <= r1; n++) perWd[wdOf(n)]++;
+    const sIdx = new Map<string, number>();
+    for (const sa of sailings.values()) {
+      if (!sa.days.size) continue;
+      const c = [0, 0, 0, 0, 0, 0, 0];
+      for (const n of sa.days) c[wdOf(n)]++;
+      const m = c.reduce((mm, k, w) => (k * 2 > perWd[w] ? mm | (1 << w) : mm), 0);
+      const a: number[] = [], x: number[] = [];
+      for (let n = r0; n <= r1; n++) {
+        const on = sa.days.has(n), byMask = !!(m & (1 << wdOf(n)));
+        if (on && !byMask) a.push(n);
+        else if (!on && byMask) x.push(n);
+      }
+      const v = { f: fi, m, s: r0, e: r1, ...(a.length ? { a } : {}), ...(x.length ? { x } : {}) }, key = JSON.stringify(v);
+      let si = sIdx.get(key);
+      if (si === undefined) sIdx.set(key, (si = out.services.push(v) - 1));
+      out.trips.push([sa.pi, si, ...sa.times]);
+    }
+    const iso = (n: number) => new Date(n * 86400000).toISOString().slice(0, 10);
+    console.log('  ' + g.id + ':', routes.length, 'ferry routes,', kept, 'trips (' + dup + ' duplicate sailings dropped) as', sailings.size, 'sailings,', sIdx.size, 'services,', iso(r0), 'to', iso(r1));
   }
   return out.trips.length ? out : null;
 }
@@ -439,17 +544,67 @@ async function marinas(reg: Region): Promise<MarinaOut[]> {
   return out;
 }
 
+// ---- ship lanes (src/data/shipLanes.ts): warn where one crosses land ----
+/** Whether a point is on the OpenMapTiles water layer (z14). */
+const tileRings = new Map<string, Array<Array<Array<[number, number]>>>>();
+async function isWater(lon: number, lat: number) {
+  const fx = tileX(lon), fy = tileY(lat), tx = Math.floor(fx), ty = Math.floor(fy), key = tx + '-' + ty;
+  let polys = tileRings.get(key);
+  if (!polys) {
+    const L = (await waterTile(tx, ty)).layers.water;
+    polys = [];
+    if (L) for (let i = 0; i < L.length; i++) {
+      const f = L.feature(i);
+      if (f.type === 3 && (f.properties as Record<string, unknown>).class !== 'swimming_pool')
+        polys.push(f.loadGeometry().map((r) => r.map((p) => [p.x / L.extent, p.y / L.extent] as [number, number])));
+    }
+    tileRings.set(key, polys);
+  }
+  const x = fx - tx, y = fy - ty;
+  for (const rings of polys) {
+    let c = false;
+    for (const r of rings) for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      const a = r[i], b = r[j];
+      if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) c = !c;
+    }
+    if (c) return true;
+  }
+  return false;
+}
+async function checkLanes(reg: Region) {
+  // A plain .ts import is fine for node; the path is built so the type checker doesn't follow it.
+  const { SHIP_LANES } = (await import('../src/data/' + 'shipLanes.ts')) as { SHIP_LANES: Array<{ id: string; region: string; ll: number[] }> };
+  for (const l of SHIP_LANES) {
+    if (l.region !== reg.id) continue;
+    const dry: string[] = [];
+    for (let i = 2; i < l.ll.length; i += 2) {
+      const [ax, ay, bx, by] = [l.ll[i - 2], l.ll[i - 1], l.ll[i], l.ll[i + 1]];
+      const n = Math.ceil((Math.hypot((bx - ax) * Math.cos((ay * Math.PI) / 180), by - ay) * mPerDegLat) / 150);
+      for (let s = 0; s <= n; s++) {
+        const lon = ax + ((bx - ax) * s) / n, lat = ay + ((by - ay) * s) / n;
+        if (!(await isWater(lon, lat))) dry.push(lon.toFixed(4) + ',' + lat.toFixed(4) + ' (leg ' + (i / 2) + ')');
+      }
+    }
+    console.log('  lane', l.id, dry.length ? 'crosses land at ' + dry.slice(0, 8).join('; ') + (dry.length > 8 ? ' …' : '') : 'all water');
+  }
+}
+
 await mkdir(CACHE, { recursive: true });
 await mkdir(OUT, { recursive: true });
-const only = process.argv[2];
+// node scripts/build-harbour-traffic.ts [region] [--ferries: keep the baked marinas, rebuild the timetables] [--lanes: only check the ship lanes]
+const args = process.argv.slice(2), only = args.find((a) => !a.startsWith('--'));
 const index: Array<{ id: string; bbox: number[]; tz: string }> = [];
 for (const reg of REGIONS) {
   index.push({ id: reg.id, bbox: reg.bbox, tz: reg.tz });
   if (only && only !== reg.id) continue;
   console.log(reg.id);
-  const data = { v: 1, id: reg.id, tz: reg.tz, ferries: await ferries(reg), marinas: await marinas(reg) };
+  await checkLanes(reg);
+  if (args.includes('--lanes')) continue;
+  const path = OUT + '/' + reg.id + '.json';
+  const old = args.includes('--ferries') && (await exists(path)) ? (JSON.parse(await readFile(path, 'utf8')) as { marinas: MarinaOut[] }) : null;
+  const data = { v: 2, id: reg.id, tz: reg.tz, ferries: await ferries(reg), marinas: old ? old.marinas : await marinas(reg) };
   const json = JSON.stringify(data);
-  await writeFile(OUT + '/' + reg.id + '.json', json);
-  console.log('  wrote', OUT + '/' + reg.id + '.json', (json.length / 1024).toFixed(1), 'KB');
+  await writeFile(path, json);
+  console.log('  wrote', path, (json.length / 1024).toFixed(1), 'KB');
 }
-await writeFile(OUT + '/index.json', JSON.stringify({ v: 1, regions: index }));
+await writeFile(OUT + '/index.json', JSON.stringify({ v: 2, regions: index }));

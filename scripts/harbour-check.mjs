@@ -1,6 +1,7 @@
 // Local check for the typical harbour traffic (#76): SF Bay on a Saturday
 // morning (ferries, boats heading out, ships), a weekday small hours, and a
-// storm; frame times on each. Needs a running dev server:
+// storm; Puget Sound, LA/Long Beach and San Diego (#95); a marina's slips
+// emptying as its boats go out (#94); frame times on each. Needs a running dev server:
 //   BASE=http://localhost:3006 node scripts/harbour-check.mjs [--phone]
 import { chromium } from 'playwright-core';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -34,6 +35,9 @@ try {
     { name: 'sat-0300', t: at(3), sim: calm, view: [-122.44, 37.815, 9000, 0.75] },
     { name: 'sat-storm', t: at(9.5), sim: storm, view: [-122.44, 37.815, 9000, 0.75] },
     { name: 'santa-cruz-sat', t: at(9), sim: calm, view: [-122.0, 36.955, 3000, 0.7] },
+    { name: 'seattle-sat', t: at(9.5), sim: calm, view: [-122.42, 47.61, 9000, 0.75] },
+    { name: 'lalb-sat', t: at(9.5), sim: calm, view: [-118.22, 33.73, 9000, 0.75] },
+    { name: 'sandiego-sat', t: at(9.5), sim: calm, view: [-117.2, 32.71, 7000, 0.75] },
   ];
   const rows = [];
   for (const c of cases) {
@@ -62,6 +66,8 @@ try {
       const sorted = [...ft].sort((a, b) => a - b);
       return {
         t: e.t, stats: { ...window.__harbour.stats }, rung: e.qualityRung,
+        // Slips whose boat is out, and the moored boats round the view: all of them, and those drawn in their slips.
+        away: h.away.length, slips: window.__boats.slips.length, inSlips: window.__boats.berthed?.instances.length ?? 0,
         fps: 1000 / (ft.reduce((a, b) => a + b, 0) / ft.length), p95: sorted[Math.floor(sorted.length * 0.95)], max: sorted[sorted.length - 1],
         over50: ft.filter((f) => f > 50).length,
         ownMean: own.reduce((a, b) => a + b, 0) / Math.max(1, own.length), ownMax: Math.max(0, ...own),
@@ -77,6 +83,11 @@ try {
   if (!off && !(by['sat-0930'].stats.boats > by['sat-0300'].stats.boats)) failures.push('Saturday morning should have more boats out than at 3 am');
   if (!off && by['sat-0930'].stats.ferries < 1) failures.push('no ferries running Saturday 9:30');
   if (!off && by['sat-storm'].stats.boats !== 0) failures.push('the storm should empty the water of leisure boats');
+  // Slips stand empty while their boats are out (#94): the moored boats round SF's waterfront.
+  const s3 = by['sat-0300'], s9 = by['sat-0930-close'];
+  if (!off && s9.slips && !(s9.away > 0 && s9.inSlips < s9.slips)) failures.push('Saturday 9:30 should leave slips empty (' + s9.away + ' out, ' + s9.inSlips + ' of ' + s9.slips + ' in their slips)');
+  if (!off && s3.away) failures.push('at 3 am every leisure boat should be in its slip');
+  for (const k of ['seattle-sat', 'lalb-sat', 'sandiego-sat']) if (!off && !(by[k].stats.ferries + by[k].stats.boats > 0)) failures.push(k + ': no harbour traffic');
 } finally {
   await browser.close();
 }
