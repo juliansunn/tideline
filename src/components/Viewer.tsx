@@ -37,6 +37,8 @@ import { diag } from '@/lib/diagnostics';
 import PerfPanel from '@/components/PerfPanel';
 import StormAlerts from '@/components/StormAlerts';
 import { LoadProgress, TileBar } from '@/components/LoadProgress';
+import { AwayPause } from '@/components/AwayPause';
+import { pagePresence, whilePresent } from '@/lib/presence';
 import { EOX_ATTRIBUTION, inUsgsCoverage } from '@/data/imagery';
 
 /** Weather and swell over time (Open-Meteo), tide context: fetched by the
@@ -138,7 +140,8 @@ async function refinePlace(engine: Engine, world: World, lat: number, lon: numbe
       .then((w) => !isCancelled() && engine.setWaves(w))
       .catch(() => {});
     void pull();
-    const timer = window.setInterval(() => (isCancelled() ? window.clearInterval(timer) : void pull()), 10 * 60 * 1000);
+    // Only while someone is watching (presence.ts); on return, at once if one was missed.
+    const stop = whilePresent(pagePresence(), 10 * 60 * 1000, () => (isCancelled() ? stop() : void pull()));
   }
   return m;
 }
@@ -807,7 +810,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       engine.onVolumetric = (on) => sessionRef.current?.deck.setVolumetric(on);
       sessionRef.current.deck.setVolumetric(engine.volumetric);
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
-      if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads, __tlDeck: sessionRef.current.deck });
+      if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads, __tlDeck: sessionRef.current.deck, __tlPresence: pagePresence() });
       // Everything below is optional and arrives after first paint.
       void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
         if (m && !cancelled) setMeta((prev) => (prev ? { ...prev, sources: sources(data.tides.method, m.datum_source) } : prev));
@@ -899,6 +902,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         goTo={(la, lo, d) => sessionRef.current?.goTo(la, lo, d)} />
 
       {flying && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
+      <AwayPause engineRef={engineRef} flying={flying} ready={viewReady} />
 
       <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
