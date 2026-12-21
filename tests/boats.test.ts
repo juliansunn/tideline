@@ -123,6 +123,19 @@ describe('BoatFleet', () => {
     const meshes = f.children as THREE.InstancedMesh[];
     expect(meshes.reduce((a, m) => a + m.count, 0)).toBe(s.drawn);
   });
+  it('submits only occupied model levels as boats enter and leave the view', () => {
+    const f = new BoatFleet(fakeModels(), shared);
+    const c = camera(10);
+    const boat: BoatInstance = { x: 0, z: -50, heading: 0, length: 12, type: 'motor', seed: 3 };
+    f.set([boat]);
+    for (const z of [-50, 200, -2000]) {
+      f.move([{ ...boat, z }]);
+      const { drawn } = f.update(c, pxAngle);
+      const visible = f.children.filter(m => m.visible);
+      expect(visible.length).toBe(z > 0 ? 0 : 1);
+      expect(visible.reduce((n, m) => n + (m as THREE.InstancedMesh).count, 0)).toBe(drawn);
+    }
+  });
   it('puts boats at the water level and scales them by length', () => {
     const f = new BoatFleet(fakeModels(), shared);
     f.level = 1.5; f.exag = 2;

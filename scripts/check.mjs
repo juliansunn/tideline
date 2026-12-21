@@ -72,7 +72,9 @@ async function pixels(buf) {
     const c = new OffscreenCanvas(img.width, img.height);
     const g = c.getContext('2d');
     g.drawImage(img, 0, 0);
-    return Array.from(g.getImageData(0, 0, img.width, img.height).data.filter((_, i) => i % 16 < 4));
+    const data = g.getImageData(0, 0, img.width, img.height).data;
+    const sample = data.filter((_, i) => i % 16 < 4);
+    return new Uint8Array(sample.buffer);
   }, buf.toString('base64'));
 }
 function spread(px) {
@@ -102,14 +104,27 @@ for (const p of PAGES) {
       await page.waitForSelector('.overlay.done', { timeout: 120000 });
       console.log('  loaded in', ((Date.now() - t0) / 1000).toFixed(1), 's');
       await page.addStyleTag({ content: '.panels,.hud,header,footer,.timeline{visibility:hidden!important}' });
-      const fps = await page.evaluate(async () => {
+      const { fps, p95, worst, over50, rung, settled } = await page.evaluate(async () => {
         await new Promise((r) => setTimeout(r, 2500));
-        let n = 0; const t0 = performance.now();
-        await new Promise((r) => { const f = () => { n++; performance.now() - t0 < 3000 ? requestAnimationFrame(f) : r(); }; requestAnimationFrame(f); });
-        return n / 3;
+        const tick = () => new Promise(requestAnimationFrame);
+        const times = [], start = await tick();
+        let last = start;
+        while (last - start < 3000) {
+          const now = await tick();
+          times.push(now - last);
+          last = now;
+        }
+        times.sort((a, b) => a - b);
+        return {
+          fps: times.length * 1000 / (last - start),
+          p95: times[Math.floor(times.length * .95)], worst: times.at(-1),
+          over50: times.filter(t => t > 50).length,
+          rung: window.__tideline?.qualityLevel, settled: window.__tlStats?.settled(),
+        };
       });
-      console.log('  fps', fps.toFixed(0));
-      if (fps < MIN_FPS) fail(p.name, 'fps ' + fps.toFixed(0) + ' < ' + MIN_FPS);
+      console.log('  fps', fps.toFixed(1), 'p95', p95.toFixed(1), 'max', worst.toFixed(1),
+        'ms, >50 ms', over50, 'rung', rung, settled ? 'settled' : 'streaming');
+      if (fps < MIN_FPS) fail(p.name, 'fps ' + fps.toFixed(1) + ' < ' + MIN_FPS);
       const ok = await page.evaluate((f) => {
         const e = window.__tideline;
         if (!e) return false;

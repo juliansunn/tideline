@@ -125,6 +125,8 @@ class AlertCurtain {
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 6;
     this.mesh.visible = false;
+    // Link while the first alert request is in flight.
+    scene.warm(this.mesh);
     scene.layers.add(this.mesh);
     this.off = engine.addFrameHook((dt) => this.update(dt));
   }

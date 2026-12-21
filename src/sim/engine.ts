@@ -256,8 +256,7 @@ export class Engine {
   private fpsWindowStart = 0;
   private fps = 60;
   private lastFrameMs = 0;
-  /** When the governor starts judging: once the first load settles (frames
-   *  are slow then for reasons quality can't fix), or after 12 s at most. */
+  /** Start sampling once the visible terrain is ready, or after 12 s at most. */
   private governFrom = 0;
   private governor!: Governor;
   /** Per-frame GPU time (timer queries) for the governor and the Performance panel. */
@@ -1092,16 +1091,21 @@ export class Engine {
     // What the last frame cost: its GPU time (a few frames late) or CPU time, whichever is more.
     const cost = this.gpuTimer && this.frames - this.gpuFrame < 10 && this.gpuFrame >= 0 ? Math.max(this.lastGpu, this.cpuMs) : undefined;
     if (!this.governFrom) { this.governFrom = nowMs + 12000; this.loadCap = nowMs + LOAD_CAP_MS; }
-    // Loaded: the first view is in and nothing is streaming (or the cap has passed).
+    // Don’t let a slow background photo hold a complete view at High for
+    // 45 s. Only steady samples count, and remembering a rung still waits
+    // for the full load (or its cap).
+    const terrainReady = this.scene.firstViewReady && this.scene.tilesComplete;
     const loaded = (this.scene.firstViewReady && stats.settled()) || nowMs > this.loadCap;
     if (loaded && !this.settledAt) { this.settledAt = nowMs; this.governor.reset(nowMs); } // judge loaded frames only
     if (nowMs < this.governFrom) {
-      if (!loaded) return;
+      if (!loaded && !terrainReady) return;
       this.governFrom = nowMs;
       this.governor.reset(nowMs);
     }
-    // Until then it may step up, never down.
-    this.governor.holdDown = !loaded;
+    this.governor.holdDown = !loaded && !terrainReady;
+    // The governor normally accepts busy frames after prolonged starvation.
+    // While detail streams they must not drive a quality change.
+    if (!loaded && !steady) return;
     const level = this.governor.frame(dt, nowMs, steady, cost);
     if (level !== null && level !== this.qualityLevel) {
       this.applyQuality(level);

@@ -88,7 +88,9 @@ export class MooredBoats {
     this.pontoons = new THREE.InstancedMesh(new THREE.BoxGeometry(), this.mat, MAX_PONTOONS);
     this.pontoons.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.pontoons.count = 0;
+    this.pontoons.visible = false;
     this.pontoons.frustumCulled = false;
+    scene.warm(this.pontoons);
     scene.layers.add(this.pontoons);
     void loadBoatModels().then(models => {
       if (this.disposed) return;
@@ -120,7 +122,7 @@ export class MooredBoats {
     const far = BOAT_FAR * Math.min(1, Math.max(0.5, sc.thinD / 900));
     const on = this.enabled && eye.y - sc.level * sc.exag < far;
     this.mat.uniforms.uLevel.value = sc.level;
-    this.pontoons.visible = on;
+    this.pontoons.visible = on && this.pontoons.count > 0;
     const detail = boatDetail(rung);
     const px = sc.viewCamera.fov * Math.PI / 180 / Math.max(1, sc.cssH);
     const draw = (fleet: BoatFleet) => {
@@ -182,6 +184,7 @@ export class MooredBoats {
     }
     this.berthed?.set(instances);
     this.pontoons.count = np;
+    this.pontoons.visible = np > 0;
     const attr = this.pontoons.instanceMatrix;
     attr.clearUpdateRanges();
     if (np) { attr.addUpdateRange(0, np * 16); attr.needsUpdate = true; }

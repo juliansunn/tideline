@@ -392,6 +392,7 @@ export class BoatFleet extends THREE.Group {
         mesh.geometry = g.clone();
         mesh.geometry.setAttribute('iAccent', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage));
         mesh.count = 0;
+        mesh.visible = false;
         mesh.frustumCulled = false; // culled per boat in update()
         mesh.matrixAutoUpdate = false;
         this.add(mesh);
@@ -465,6 +466,9 @@ export class BoatFleet extends THREE.Group {
     }
     for (const [mesh, n] of counts) {
       mesh.count = n;
+      // Three uploads geometry and binds the material before it checks
+      // instance count. Keep unused LODs out of all render lists.
+      mesh.visible = n > 0;
       for (const a of [mesh.instanceMatrix, mesh.instanceColor!, mesh.geometry.attributes.iAccent as THREE.InstancedBufferAttribute]) {
         a.clearUpdateRanges();
         if (n) { a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
