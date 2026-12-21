@@ -11,6 +11,7 @@ import * as THREE from 'three';
 import type { Engine } from '@/sim/engine';
 import { COMMON } from '@/sim/shaders';
 import type { StormAlert } from '@/data/coastAlerts';
+import { pagePresence, whilePresent } from '@/lib/presence';
 import styles from './StormAlerts.module.css';
 
 /** Colour by severity (rank 1–5), banner and curtain alike. */
@@ -211,8 +212,9 @@ export default function StormAlerts({ engine, where, goTo, ready, slot }: {
       busy = false;
     };
     void check();
-    const timer = window.setInterval(check, 20000);
-    return () => { cancelled = true; window.clearInterval(timer); };
+    // Only while someone is watching (presence.ts).
+    const stop = whilePresent(pagePresence(), 20000, () => void check());
+    return () => { cancelled = true; stop(); };
   }, [ready]);
 
   // The curtains follow the list.

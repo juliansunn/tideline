@@ -393,6 +393,8 @@ export class Engine {
     this.requestLight();
     const start = () => {
       if (this.disposed) return;
+      this.started = true;
+      if (this.paused) return; // resume() starts it
       this.prev = performance.now();
       this.raf = requestAnimationFrame(this.frame);
     };
@@ -401,6 +403,26 @@ export class Engine {
   }
 
   private disposed = false;
+  private started = false;
+  private paused = false;
+
+  /** Stop the frame loop: no drawing, streaming, polling or periodic jobs
+   *  (nobody is watching: presence.ts). The last frame stays on screen. */
+  pause() {
+    if (this.paused || this.disposed) return;
+    this.paused = true;
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+  }
+
+  /** Pick the frame loop back up where it stopped (no jump in the flight). */
+  resume() {
+    if (!this.paused || this.disposed) return;
+    this.paused = false;
+    if (!this.started) return;
+    this.prev = performance.now();
+    this.raf = requestAnimationFrame(this.frame);
+  }
 
   /** A cheap stand-in for the first flood: every cell below the level is sea. */
   private quickMask() {
@@ -1422,6 +1444,6 @@ export class Engine {
     this.emit();
     this.cpuMs = performance.now() - work0;
     diag.frame(dtMs, this.cpuMs);
-    this.raf = requestAnimationFrame(this.frame);
+    if (!this.paused) this.raf = requestAnimationFrame(this.frame);
   };
 }

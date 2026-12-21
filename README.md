@@ -33,6 +33,10 @@ npm run dev                       # http://localhost:3000
   under World settings → View. One quadtree of tiles from the continent to
   street level, sharpening smoothly as you approach
   (see `docs/quadtree-terrain.md`).
+- **Away pauses:** with the tab in the background, or no input for 10 minutes
+  (3 while flying), the world pauses and stops loading or polling anything.
+  A 30 s warning comes first; any key or click carries on. Leaving the tab
+  mid-flight holds the plane until you say go.
 - **Tap the ground** for its elevation and, near the sea, when the tide or
   waves will reach it in the next 24 hours.
 - Near a coast the panel shows the tide, waves and runup, and the map key:
