@@ -1374,7 +1374,8 @@ export class Scene {
     // a reflection a frame old lags the water (and uneven frames judder).
     // Live tides change every frame. Compare to the last rendered plane,
     // so sub-millimetre drift cannot defeat the stationary cadence.
-    if (last !== null && Math.abs(last - m) * this.exag < 0.001 && this.camStill && this.reflEvery > 1 && ++this.reflFrame % this.reflEvery) {
+    if (last !== null && Math.abs(last - m) * this.exag < 0.001 && this.reflEvery > 1
+      && r.canReuse(this.view, y, this.canvas.height) && ++this.reflFrame % this.reflEvery) {
       this.reflLast = last;
       u.uReflOn.value = 1;
       return;

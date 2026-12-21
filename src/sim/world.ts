@@ -7,7 +7,7 @@
 import { LoadQueue } from './loadQueue';
 import { stats } from './stats';
 import { diag } from '../lib/diagnostics';
-import { blendCoast, coastalCandidate } from './terrain/coastal';
+import { coastalCandidate } from './terrain/coastal';
 import { shiftGrid } from './shift';
 import { Workers } from './terrain/workers';
 import { terrariumGrid } from './terrarium';
@@ -266,7 +266,7 @@ export class World {
     try {
       const r = await this.surveys.add(k, 'gis.ngdc.noaa.gov',
         () => current() ? -Math.hypot(i - this.ci, j - this.cj) : null,
-        () => this.workers.run({ kind: 'grid', band: this.opts.band, i, j }));
+        () => this.workers.run({ kind: 'grid', band: this.opts.band, i, j, base }));
       if (!current()) return;
       stats.note(r.elev ? 'noaa-grid' : r.failed ? 'noaa-error' : 'noaa-empty', performance.now() - start);
       if (!r.elev) {
@@ -275,7 +275,7 @@ export class World {
       }
       r.sources?.forEach(s => this.sources.add(s));
       this.surveyed.add(r.elev);
-      this.full.set(k, blendCoast(base, r.elev, TILE.w, r.edge));
+      this.full.set(k, r.elev);
       diag.survey('applied');
       if (!this.src && Math.abs(i - this.ci) <= 1 && Math.abs(j - this.cj) <= 1) {
         this.place(i, j, true, false);

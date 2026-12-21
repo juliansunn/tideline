@@ -334,3 +334,16 @@ Use `NATIVE=1 LOAD_MS=18500 MODES=auto,high,high` with the production
 pan script above. Run `npm run check` for the four early samples.
 The check keeps the 30 FPS floor, reports actual elapsed frame times,
 the final rung and whether streams settled.
+
+### Huntington trace
+
+The live camera moved by fractions of a millimetre to 1.3 cm between
+samples at altitude. Exact matrix equality (#30) prevented alternate
+reflection frames even at rest. Reflection occupied 551 ms inclusive
+in a 3.87 s profile. Compare against the last reflected camera with a
+1/8 pixel tolerance, retaining the tide and projection checks.
+
+Coastal blending took 191 ms self time during that same sample. #90
+added survey-edge weighting to this existing work. The tile worker now
+blends against a copy of the cached land grid and returns the finished
+surface. These costs overlap other work and are not additive FPS gains.
