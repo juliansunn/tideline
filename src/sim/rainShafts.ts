@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import type { WeatherGrid } from '../data/weatherGrid';
 import type { Scene } from './scene';
 import { COMMON } from './shaders';
-import { sampleFrame } from './weatherField';
+import { sampleFrame, type FieldCell } from './weatherField';
 
 const VS = /* glsl */ `${COMMON}
 uniform mat4 projectionMatrix;
@@ -56,7 +56,8 @@ void main() {
 export class RainShafts {
   private mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.RawShaderMaterial>;
   private grid: WeatherGrid | null = null;
-  private time = NaN;
+  private key = NaN;
+  private cells: readonly FieldCell[] | null = null;
 
   constructor(private scene: Scene, uniforms: Record<string, THREE.IUniform>) {
     const quad = new THREE.PlaneGeometry();
@@ -73,32 +74,41 @@ export class RainShafts {
     scene.layers.add(this.mesh);
   }
 
-  update(enabled: boolean, grid: WeatherGrid | null, frame: Float32Array | null, time: number) {
+  /**
+   * Shafts under the rain. `key` changes whenever the frame (or cells) do.
+   * With radar cells (weatherField.ts fieldCells over the composed field)
+   * each shaft stands under a radar cell and moves with it; without, they
+   * come from the forecast frame, three samples per grid interval.
+   */
+  update(enabled: boolean, grid: WeatherGrid | null, frame: Float32Array | null, key: number, cells?: readonly FieldCell[] | null) {
     this.mesh.visible = false;
     if (!enabled || !grid || !frame) return;
     const geo = this.mesh.geometry;
-    if (grid !== this.grid || time !== this.time) {
+    if (grid !== this.grid || key !== this.key || (cells ?? null) !== this.cells) {
       this.grid = grid;
-      this.time = time;
+      this.key = key;
+      this.cells = cells ?? null;
       // Three samples per forecast interval keep narrow cores distinct.
-      const n = (grid.n - 1) * 3;
-      let cells = geo.getAttribute('aCell') as THREE.InstancedBufferAttribute;
-      if (!cells || cells.count !== n * n) {
-        cells = new THREE.InstancedBufferAttribute(new Float32Array(n * n * 4), 4);
-        geo.setAttribute('aCell', cells);
+      const n = (grid.n - 1) * 3, size = Math.max(n * n, cells?.length ?? 0);
+      let attr = geo.getAttribute('aCell') as THREE.InstancedBufferAttribute;
+      if (!attr || attr.count < size) {
+        attr = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(size, 256) * 4), 4);
+        geo.setAttribute('aCell', attr);
       }
       let count = 0;
-      for (let j = 1; j < n; j++) for (let i = 1; i < n; i++) {
-        const lon = grid.lon0 + i * grid.step / 3;
-        const lat = grid.lat0 + j * grid.step / 3;
-        const w = sampleFrame(grid, frame, lat, lon);
-        if (w.rainMm <= 2) continue;
+      const put = (lon: number, lat: number, w: { rainMm: number; low: number; mid: number }) => {
+        if (w.rainMm <= 2) return;
         const strength = Math.min(1, (w.rainMm - 2) * 0.6, 0.25 + (w.rainMm - 2) / 8);
         const shade = (0.92 - 0.42 * Math.max(w.low, w.mid * 0.85)) * (1 - 0.35 * strength);
-        cells.setXYZW(count++, lon, lat, strength, shade);
+        attr.setXYZW(count++, lon, lat, strength, shade);
+      };
+      if (cells) for (const c of cells) put(c.lon, c.lat, c);
+      else for (let j = 1; j < n; j++) for (let i = 1; i < n; i++) {
+        const lon = grid.lon0 + i * grid.step / 3, lat = grid.lat0 + j * grid.step / 3;
+        put(lon, lat, sampleFrame(grid, frame, lat, lon));
       }
       geo.instanceCount = count;
-      cells.needsUpdate = true;
+      attr.needsUpdate = true;
     }
     this.mesh.visible = geo.instanceCount > 0;
   }

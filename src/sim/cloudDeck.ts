@@ -6,11 +6,13 @@
 // stays on the sky dome (shaders.ts cloudAt). The satellite picture
 // (clouds.ts) takes over as you climb past ~40 km.
 //
-// Radar (src/data/radar.ts, US only) sharpens it to ~1 km while the timeline
-// is near now: cells where the storms are, darker under their cores.
+// Radar (src/data/radar.ts, US only) sharpens it to ~1 km for the timeline's
+// time (now, or IEM's past composites when scrubbed back): cells where the
+// storms are, darker under their cores, rain shafts under them, and towers
+// and lightning on the convective cores.
 //
 // Cost: one request per ~25 km moved (or half hour) plus two small radar
-// requests per 5 min, a 128 x 128 texture, one
+// requests per 5 min (about two a second while playing back through the past), a 128 x 128 texture, one
 // transparent sheet by default, optional volume (cloudVolume.ts). Both
 // are hidden when the sky is clear or the camera is high.
 
@@ -22,7 +24,8 @@ import { COMMON, SKY_VS } from './shaders';
 import { cloudNoise, VOLUME_FS } from './cloudVolume';
 import type { Scene } from './scene';
 import type { WeatherGrid } from '../data/weatherGrid';
-import { FIELD_N, composeField, fieldScratch, frameAt, radarWeight, sampleField, totalCover, type LocalWeather } from './weatherField';
+import { FIELD_N, composeField, fieldCells, fieldScratch, frameAt, radarFits, radarWeight, sampleField, totalCover,
+  type FieldCell, type LocalWeather } from './weatherField';
 import { RadarFeed } from '../data/radar';
 
 /** Cloud base (m above sea level, before vertical exaggeration). */
@@ -157,6 +160,14 @@ export class CloudDeck {
   private scratch = fieldScratch(FIELD_N);
   private radar = new RadarFeed(FIELD_N);
   private radarSeen = -1;
+  /** how much radar counted in the field (0..1) and over which frame's cover */
+  private radarW = 0;
+  private radarCover: Float32Array | null = null;
+  /** rain cells of the field (fieldCells) while radar counts, for the shafts */
+  private rainCells: FieldCell[] = [];
+  /** radar cores strong enough for a storm tower: lon, lat, strength */
+  private cores: { lon: number; lat: number; strength: number }[] = [];
+  private fieldV = 0;
   private frameT = NaN;
   private maxCover = 0;
   private fetchedAt = 0;
@@ -292,8 +303,21 @@ export class CloudDeck {
     this.simKey = simKey;
     frameAt(g, t, this.frame, this.storms);
     if (simKey) overrideFrame(this.frame, this.storms, cloud, rain);
-    const w = simKey ? 0 : r.frame ? radarWeight(t, r.frame.time) : 0; // sandbox weather: no live radar
-    const f = composeField(g, this.frame, r.frame, w, this.scratch, this.field);
+    const rf = r.at(t), w = !simKey && radarFits(g, rf, FIELD_N) ? radarWeight(t, rf.time) : 0; // sandbox weather: no live radar
+    const f = composeField(g, this.frame, rf, w, this.scratch, this.field);
+    this.radarW = w;
+    this.radarCover = w > 0 ? rf!.cover : null;
+    this.fieldV++;
+    // Under radar, shafts stand under its cells and towers on its convective
+    // cores (~45+ dBZ: 25 mm/h and up); elsewhere the forecast's stand.
+    this.cores.length = 0;
+    if (w > 0) {
+      fieldCells(g, FIELD_N, f, this.rainCells);
+      for (const c of this.rainCells) {
+        const strength = THREE.MathUtils.smoothstep(c.peakMm, 25, 60) * w * this.coverAt(g, c.lat, c.lon);
+        if (strength >= 0.02) this.cores.push({ lon: c.lon, lat: c.lat, strength });
+      }
+    } else this.rainCells.length = 0;
     const px = tex.image.data as Uint8Array;
     let mx = 0;
     for (let k = 0; k < f.length; k++) {
@@ -302,6 +326,16 @@ export class CloudDeck {
     }
     this.maxCover = mx;
     tex.needsUpdate = true;
+  }
+
+  /** How far the radar is trusted at a place in the grid's box (0 without radar). */
+  private coverAt(g: WeatherGrid, lat: number, lon: number) {
+    const cv = this.radarCover;
+    if (!cv) return 0;
+    const e = g.step * (g.n - 1), m = FIELD_N;
+    const x = Math.round(THREE.MathUtils.clamp((lon - g.lon0) / e, 0, 1) * (m - 1));
+    const y = Math.round(THREE.MathUtils.clamp((lat - g.lat0) / e, 0, 1) * (m - 1));
+    return cv[y * m + x];
   }
 
   /** Weather where the camera looks (null without a grid): for the light, the sky dome and the rain. */
@@ -328,14 +362,19 @@ export class CloudDeck {
     let count = 0;
     if (o > 0 && far && g) {
       const { origin, scale } = far;
-      for (let i = 0; i < this.storms.length; i++) {
-        const strength = this.storms[i] * o;
-        if (strength < 0.02) continue;
+      const add = (lon: number, lat: number, strength: number) => {
+        if (strength < 0.02) return;
         const cell = cells[count++] ??= { x: 0, z: 0, strength: 0 };
-        cell.x = origin.z + (g.lon0 + i % g.n * g.step - origin.x) * scale.x;
-        cell.z = origin.w - (g.lat0 + Math.floor(i / g.n) * g.step - origin.y) * scale.y;
+        cell.x = origin.z + (lon - origin.x) * scale.x;
+        cell.z = origin.w - (lat - origin.y) * scale.y;
         cell.strength = strength;
+      };
+      // The forecast's storm cells give way where radar sees for itself.
+      for (let i = 0; i < this.storms.length; i++) {
+        const lon = g.lon0 + i % g.n * g.step, lat = g.lat0 + Math.floor(i / g.n) * g.step;
+        add(lon, lat, this.storms[i] * o * (1 - this.radarW * this.coverAt(g, lat, lon)));
       }
+      for (const c of this.cores) add(c.lon, c.lat, c.strength * o);
     }
     cells.length = count;
     // Keep flashes on visible towers. Prefer nearby, well-developed cores.
@@ -347,7 +386,7 @@ export class CloudDeck {
       cells.length = MAX_TOWERS;
     }
     this.mesh.visible = o > 0 && (this.maxCover > 0.03 || count > 0);
-    this.shafts.update(o > 0 && rung < 6, g, this.frame, this.frameT);
+    this.shafts.update(o > 0 && rung < 6, g, this.frame, this.fieldV, this.radarW > 0 ? this.rainCells : null);
     this.towers.update(cells, !!this.noise);
     this.lightning.update(performance.now(), cells, BASE * s.exag, s.sky.night, rung < 8);
     sh.uLightning.value.copy(this.lightning.pulse);
@@ -357,7 +396,7 @@ export class CloudDeck {
     const nowS = Date.now() / 1000;
     if (g) {
       const e = g.step * (g.n - 1);
-      this.radar.want({ lon0: g.lon0, lat0: g.lat0, lon1: g.lon0 + e, lat1: g.lat0 + e }, nowS);
+      this.radar.want({ lon0: g.lon0, lat0: g.lat0, lon1: g.lon0 + e, lat1: g.lat0 + e }, nowS, this.now());
     }
     if (this.loading || nowS - this.checked < 2) return;
     this.checked = nowS;

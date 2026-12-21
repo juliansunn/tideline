@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { colourToDbz, dbzToRain, decodeRadar, radarReach, radarUrl, type RadarFrame } from '../src/data/radar';
+import { RadarFeed, RADAR_STEP_S, colourToDbz, dbzToRain, decodeRadar, radarReach, radarSpread, radarUrl, type RadarFrame } from '../src/data/radar';
 import { packGrid } from '../src/data/weatherGrid';
-import { FIELD_N, composeField, fieldScratch, frameAt, radarWeight, sampleField, sampleFrame } from '../src/sim/weatherField';
+import { FIELD_N, composeField, fieldCells, fieldScratch, frameAt, radarWeight, sampleField, sampleFrame, type FieldCell } from '../src/sim/weatherField';
 
 const pt = (low: number, rain: number) => ({ hourly: { time: [0, 3600], cloud_cover_low: [low, low], cloud_cover_mid: [20, 20], cloud_cover_high: [50, 50], precipitation: [rain, rain] } });
 // A grid off the Washington coast (in reach of the Langley Hill radar), raining 2 mm/h all over.
@@ -83,5 +83,101 @@ describe('field with radar', () => {
     const mid = radarWeight(1000 + 52.5 * 60, 1000);
     expect(mid).toBeGreaterThan(0.3);
     expect(mid).toBeLessThan(0.7);
+  });
+});
+
+describe('radar on the timeline', () => {
+  const m = 8, LATEST = 1_800_000_000 - (1_800_000_000 % 300);
+  // A cell at column x = (time - LATEST) / 300 + 4: it moves one column per 5 min.
+  const fake = () => {
+    const asked: number[] = [];
+    const fetchFrame = async (b: typeof box, w: number, h: number, t: number) => {
+      asked.push(t);
+      return { ...radarFrame(w, (x) => (x === (t - LATEST) / RADAR_STEP_S + 4 ? 20 : 0)), time: t };
+    };
+    const feed = new RadarFeed(m, 150, fetchFrame as never, async () => LATEST);
+    return { feed, asked };
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  it('holds the latest frame while the timeline is at or past now', async () => {
+    const { feed, asked } = fake();
+    feed.want(box, LATEST + 400, LATEST + 400);
+    await settle();
+    feed.want(box, LATEST + 401, LATEST + 401);
+    await settle();
+    expect(asked).toEqual([LATEST]);
+    expect(feed.at(LATEST + 3 * 3600)?.time).toBe(LATEST); // radarWeight fades it out
+  });
+
+  it('fetches past composites for a scrubbed-back timeline and cross-fades between them', async () => {
+    const { feed, asked } = fake();
+    feed.want(box, LATEST + 400, LATEST + 400);
+    await settle();
+    const t = LATEST - 3600 + 120; // an hour back, between two frames
+    feed.want(box, LATEST + 401, t); // a jump: a scrub, so paused
+    await settle();
+    expect(asked).toContain(LATEST - 3600);
+    expect(asked).toContain(LATEST - 3600 + 300);
+    for (let i = 0; i < 4; i++) { feed.want(box, LATEST + 402 + i, t); await settle(); }
+    const f = feed.at(t)!;
+    expect(f.time).toBe(t);
+    // Columns -8 and -7 are off the 8-wide frame; use frames nearer now instead.
+    const near = LATEST - 600 + 150;
+    feed.want(box, LATEST + 500, near);
+    for (let i = 0; i < 4; i++) { feed.want(box, LATEST + 501 + i, near); await settle(); }
+    const g = feed.at(near)!;
+    // Halfway between the cell at column 2 (-600 s) and column 3 (-300 s).
+    expect(g.rain[2]).toBeCloseTo(10);
+    expect(g.rain[3]).toBeCloseTo(10);
+    expect(radarSpread(g)[2]).toBeCloseTo((radarSpread(feed.at(LATEST - 600)!)[2] + radarSpread(feed.at(LATEST - 300)!)[2]) / 2);
+  });
+
+  it('prefetches ahead of playback, sparser when playing fast', async () => {
+    const { feed } = fake();
+    feed.want(box, 1000, LATEST);
+    await settle();
+    let s = LATEST - 7200;
+    feed.want(box, 1000, s);
+    for (let i = 1; i <= 20; i++) { s += 60; feed.want(box, 1000 + i, s); }
+    expect(feed.step()).toBe(RADAR_STEP_S);
+    const a = Math.floor(s / 300) * 300;
+    expect(feed.wanted(s, 1020)).toEqual([a, a + 300, a + 600, a + 900, a + 1200]);
+    for (let i = 21; i <= 40; i++) { s += 3600 / 10; feed.want(box, 1000 + i / 10 + 2, s); }
+    expect(feed.step()).toBeGreaterThanOrEqual(1500);
+    expect(feed.step()).toBeLessThanOrEqual(3600);
+  });
+
+  it('forgets everything for a new box, and leaves a missing time alone', async () => {
+    const calls: number[] = [];
+    const feed = new RadarFeed(m, 150, (async (_b: unknown, _w: number, _h: number, t: number) => { calls.push(t); return null; }) as never, async () => LATEST);
+    feed.want(box, 1000, LATEST);
+    await settle();
+    feed.want(box, 1001, LATEST);
+    await settle();
+    feed.want(box, 1002, LATEST);
+    expect(calls).toEqual([LATEST]);
+    expect(feed.at(LATEST)).toBeNull();
+    feed.want({ ...box, lon0: -124.6 }, 1003, LATEST);
+    await settle();
+    expect(calls).toEqual([LATEST, LATEST]);
+  });
+});
+
+describe('field cells', () => {
+  it('puts a cell on the rain-weighted core of each wet block', () => {
+    const g = grid(), f = frameAt(g, 0, new Float32Array(100)), m = FIELD_N;
+    const r = radarFrame(m, (x, y) => (Math.hypot(x - 21, y - 50) < 3 ? 30 : 0));
+    const out = composeField(g, f, r, 1, fieldScratch(), new Float32Array(m * m * 4));
+    const cells = fieldCells(g, m, out, [] as FieldCell[]);
+    expect(cells.length).toBeGreaterThan(0);
+    const best = cells.reduce((a, b) => (b.peakMm > a.peakMm ? b : a));
+    const d = 1 / (m - 1);
+    expect(best.lon).toBeCloseTo(g.lon0 + 21 * d, 1);
+    expect(best.lat).toBeCloseTo(g.lat0 + 50 * d, 1);
+    expect(best.peakMm).toBeCloseTo(30);
+    // The forecast's 2 mm/h is laid over by radar's dry: no other cells.
+    expect(cells.every((c) => c.peakMm > 2)).toBe(true);
+    expect(cells.length).toBeLessThanOrEqual(4);
   });
 });
