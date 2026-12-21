@@ -276,3 +276,89 @@ An earlier 16-second warmup run had a 2.72 s Auto stall and three High
 frames over 50 ms. With changing system load, neither run isolates the
 effect of the governor. A quiet machine and a physical phone are still
 needed for acceptance.
+
+## December 21, streaming stalls and Auto
+
+Chrome Metal, one browser benchmark at a time on the shared Mac.
+The reported change from 31–51 to 19–34 FPS does not identify a single
+bad merge. Two repeatable problems showed up.
+
+* #66 (`cd76dc4`) extended the time Auto could be held at High from 12 to
+  45 seconds. A background photo request was enough to block reductions.
+  With terrain complete, the engine test replayed 34 ms frames and Auto
+  never left rung 0 during the pan. Auto now counts steady frames after
+  the first view and all terrain tiles are ready. Busy frames are excluded
+  during streaming. The original settling rule still gates saving a rung.
+* #86 (`afac4b0`) first put the instanced fleet on screen. One motorboat
+  submitted all four levels for renderer setup. Three processes buffers
+  and materials before checking the instance count. The regression test
+  now sees one visible level, zero off camera, then one on return.
+
+On the production explore page a CPU profile attributed 4.12 s of an
+8.03 s sample to WebGL program status reads, mostly during reflection.
+In a separate trace, building, tree and pole programs linked in the draw
+that used them. Their first status reads took 20, 13 and 114 ms. Starting
+the links with the tile downloads gave them 2.46–3.65 s of lead time.
+The reads then took 4, 4 and 19 ms. These are individual observations
+under varying load. The pole path predates the reported drop (#19).
+
+### Controls
+
+At 1100 × 700, 2.5 seconds after the overlay cleared, production builds
+gave the following three-second samples. Each pair ran in order, with
+live tile requests. The one-minute host load average crossed 100 during
+the run. Neither build was consistently slower.
+
+| Page | #66 FPS | #91 (`318b536`) FPS |
+| --- | ---: | ---: |
+| Home | 22.3 | 29.5 |
+| Huntington | 34.1 | 15.5 |
+| Explore | 9.3 | 12.7 |
+| Inland | 14.2 | 15.1 |
+
+On the 3024 × 1890 Santa Cruz pan, #66 reached 52.2 Auto and 26.7/25.8
+High. #91 reached 58 Auto and 39.1/38.9 High. In a single uncapped #91
+session, High p50 was 23.0–24.6 ms, 14.7 without terrain, 22.6 without
+trees, 23.8 without buildings, 21.8 without shadows and 20.9 without
+MSAA. Omissions change occlusion. Removing only the exposed-bed branch
+from the ground fragment shader gave 23.3 ms between 23.0 and 23.8 ms
+controls. All features remain enabled.
+
+### After the changes
+
+With 18.5 s warmup, Auto ran at 60 FPS on rung 4 (2268 × 1417), p95
+and maximum 16.8 ms. Fixed High ran at 41.3 and 42.7 FPS with p95
+33.4 ms and three intervals over 50 ms across both pans. Host load
+fell between builds. The timing difference alone cannot isolate the fix.
+Use `NATIVE=1 LOAD_MS=18500 MODES=auto,high,high` with the production
+pan script above. Run `npm run check` for the four early samples.
+The check keeps the 30 FPS floor, reports actual elapsed frame times,
+the final rung and whether streams settled.
+
+### Huntington trace
+
+The live camera moved by fractions of a millimetre to 1.3 cm between
+samples at altitude. Exact matrix equality (#30) prevented alternate
+reflection frames even at rest. Reflection occupied 551 ms inclusive
+in a 3.87 s profile. Compare against the last reflected camera with a
+1/8 pixel tolerance, retaining the tide and projection checks.
+
+Coastal blending took 191 ms self time during that same sample. #90
+added survey-edge weighting to this existing work. The tile worker now
+blends against a copy of the cached land grid and returns the finished
+surface. These costs overlap other work and are not additive FPS gains.
+
+After the worker and camera changes, the live Huntington reflection
+cadence counter advanced 85 times in 8.4 s even while the camera failed
+the exact equality check. Before, the counter stayed at zero.
+
+The four dev checks after these changes reached 49.4 / 20.8 / 16.4 /
+37.8 FPS (Home, Huntington, Explore, Inland). The Retina pan reached
+31.5 Auto on rung 6 and 22.9 High. Other Chrome workloads overlapped
+these measurements. In the earlier emulated phone run (780 × 1688
+buffer), Auto and High reached 60 FPS, maximum 16.8 ms. Physical phone
+acceptance and the desktop 50 ms tail target remain open.
+
+For production checks run `npm run check -- --base http://localhost:3276 --production`
+against a local production server. This opts into the debug hooks after
+the Home redirect. The same warmup, sample length and FPS floor apply.

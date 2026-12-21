@@ -11,6 +11,7 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { COMMON } from './shaders';
+import { depthMaterial } from './shadows';
 import { overtureTile } from './overture';
 import { coarseTrees, treeFootprint } from './treeLod';
 import { fetchCanopy } from './canopy';
@@ -815,7 +816,20 @@ export class Detail {
   private leaving: Array<{ k: string; t: Tile; f: number }> = [];
   /** Tiles wanted now and their ring (0 = the centre tile), for download priority. */
   private wantRing = new Map<string, number>();
+  // Raw programs are shared by shader source. Keep one reference through
+  // tile churn so the last tile leaving cannot evict a linked program.
+  private readonly programs: THREE.RawShaderMaterial[];
   constructor(private scene: Scene, private url: Promise<string>) {
+    // Start both passes while the first tiles download. Linking in commit()
+    // can block the first reflection or shadow draw for an entire frame.
+    const building = this.material(BUILDING_VS, BUILDING_FS, THREE.DoubleSide, this.buildR);
+    const tree = this.material(TREE_VS, TREE_FS, THREE.FrontSide, this.treeR);
+    this.programs = [
+      building, tree, depthMaterial(building), depthMaterial(tree),
+      this.material(POLE_VS, POLE_FS, THREE.FrontSide, this.treeR),
+      this.material(LAMP_VS, LAMP_FS, THREE.DoubleSide, this.buildR),
+    ];
+    scene.warm(new THREE.Mesh(new THREE.BufferGeometry(), this.programs));
     stats.busy.detail = () => (this.enabled ? this.pending.size + this.missing + this.arrivals.length : 0);
     stats.detailParts = () => ({ pending: this.pending.size, missing: this.missing, arrivals: this.arrivals.length, pendingKeys: [...this.pending].join('|') });
   }
@@ -1499,7 +1513,6 @@ export class Detail {
       } else stats.note('detail-new');
       this.tiles.set(k, t);
       this.scene.layers.add(t.group);
-      this.scene.warmCasters(t.group);
     }
   }
 
@@ -1511,6 +1524,7 @@ export class Detail {
   }
 
   dispose() {
+    for (const program of this.programs) program.dispose();
     for (const a of this.arrivals) this.free(a.t);
     for (const l of this.leaving) { this.scene.layers.remove(l.t.group); this.free(l.t); }
     this.leaving = [];

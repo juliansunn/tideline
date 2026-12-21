@@ -28,12 +28,26 @@ export class Reflection {
     this.rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: true, depthBuffer: true });
   }
 
+  private lastRotation = new THREE.Quaternion();
+  private lastProjection = new THREE.Matrix4();
+
+  /** Compare with the last draw so drift never accumulates. Use the nearest
+   * possible water distance and allow an eighth of a drawing-buffer pixel. */
+  canReuse(view: THREE.PerspectiveCamera, planeY: number, height: number) {
+    const distance = view.position.y - planeY;
+    const pixel = 2 / (Math.max(1, height) * view.projectionMatrix.elements[5]);
+    return distance > 0 && this.lastProjection.equals(view.projectionMatrix)
+      && this.eye.distanceTo(view.position) / distance + this.lastRotation.angleTo(view.quaternion) < pixel / 8;
+  }
+
   /** Set the mirrored camera for the plane y = planeY (the plane cut a
    *  little above it, so water drawn at that height doesn't reflect itself).
    *  False when the eye isn't above the plane. */
   setup(view: THREE.PerspectiveCamera, planeY: number, cut: number) {
     this.eye.setFromMatrixPosition(view.matrixWorld);
     if (this.eye.y <= planeY + cut) return false;
+    this.lastRotation.copy(view.quaternion);
+    this.lastProjection.copy(view.projectionMatrix);
     this.p.set(this.eye.x, planeY, this.eye.z);
     const v = this.v.copy(this.p).sub(this.eye).reflect(this.n).negate().add(this.p); // eye mirrored
     this.rot.extractRotation(view.matrixWorld);
