@@ -3,6 +3,7 @@
 // baseline screenshot. Usage:
 //   npm run check                 # starts next dev on :3123 and checks it
 //   npm run check -- --base URL   # check a running dev server
+//   npm run check -- --base URL --production   # check a next start build
 //   npm run check -- --update     # rewrite the baselines in tests/visual/
 import { chromium } from 'playwright-core';
 import { spawn } from 'node:child_process';
@@ -94,6 +95,14 @@ const exists = (p) => access(p).then(() => true, () => false);
 for (const p of PAGES) {
   console.log(p.name, p.path);
   const page = await browser.newPage({ viewport: VIEW });
+  // Home redirects to the last spot and drops query parameters. Enable
+  // the production debug hooks on the final URL before the viewer mounts.
+  if (flag('--production')) await page.addInitScript(() => {
+    if (!location.pathname.startsWith('/explore/')) return;
+    const url = new URL(location.href);
+    url.searchParams.set('debug', '1');
+    history.replaceState(history.state, '', url);
+  });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => m.type() === 'error' && !/GPU stall|favicon|Failed to load resource/.test(m.text()) && errors.push(m.text().slice(0, 300)));
@@ -136,7 +145,7 @@ for (const p of PAGES) {
         e.setWaveSpeed(0);
         return true;
       }, FIXED);
-      if (!ok) fail(p.name, 'window.__tideline missing (run against next dev)');
+      if (!ok) fail(p.name, 'window.__tideline missing (use --production for next start)');
       await page.waitForTimeout(4000);
     } else {
       await page.waitForSelector(p.ready, { timeout: 60000 });

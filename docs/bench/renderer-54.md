@@ -347,3 +347,18 @@ Coastal blending took 191 ms self time during that same sample. #90
 added survey-edge weighting to this existing work. The tile worker now
 blends against a copy of the cached land grid and returns the finished
 surface. These costs overlap other work and are not additive FPS gains.
+
+After the worker and camera changes, the live Huntington reflection
+cadence counter advanced 85 times in 8.4 s even while the camera failed
+the exact equality check. Before, the counter stayed at zero.
+
+The four dev checks after these changes reached 49.4 / 20.8 / 16.4 /
+37.8 FPS (Home, Huntington, Explore, Inland). The Retina pan reached
+31.5 Auto on rung 6 and 22.9 High. Other Chrome workloads overlapped
+these measurements. In the earlier emulated phone run (780 × 1688
+buffer), Auto and High reached 60 FPS, maximum 16.8 ms. Physical phone
+acceptance and the desktop 50 ms tail target remain open.
+
+For production checks run `npm run check -- --base http://localhost:3276 --production`
+against a local production server. This opts into the debug hooks after
+the Home redirect. The same warmup, sample length and FPS floor apply.
