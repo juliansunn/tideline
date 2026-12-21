@@ -96,6 +96,8 @@ export class MooredBoats {
       if (this.disposed) return;
       this.berthed = new BoatFleet(models, scene.shared);
       this.underway = new BoatFleet(models, scene.shared);
+      // Both fleets share shader sources. Link once before the first arrivals.
+      scene.warm(new THREE.Mesh(new THREE.BufferGeometry(), [this.berthed.material, this.berthed.depth]));
       scene.layers.add(this.berthed, this.underway);
       this.sig = '';
     }).catch(err => console.warn('Boat models unavailable', err));

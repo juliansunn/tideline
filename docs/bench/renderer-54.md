@@ -362,3 +362,26 @@ acceptance and the desktop 50 ms tail target remain open.
 For production checks run `npm run check -- --base http://localhost:3276 --production`
 against a local production server. This opts into the debug hooks after
 the Home redirect. The same warmup, sample length and FPS floor apply.
+
+### Boat sun shadows
+
+Run `BASE=http://localhost:3278 BENCH=1 node scripts/boat-check.mjs`
+on a local production build. The Santa Cruz fixture checks a moving
+motorboat, its wake and the same boat at rest. For the shadow comparison
+it holds the water and camera fixed and hides the hull in both colour
+draws. Enabling just the boat in the near map added one instanced draw
+and darkened 7,071 water pixels by more than five green-channel levels.
+
+The timing fixture keeps the same 48 sailboats and motorboats visible
+on High at 1050 × 700. It toggles only their casting. Wave motion alone
+refreshes the near map about 30 times per three-second sample at normal
+speed. Moving vessels also change the pose key. No boats enter the
+coarse distant map. The first side-view run under contention measured
+60 / 57.3 / 49.1 / 55.7 FPS (off / on / on / off). The overlapping
+Chrome workload makes this an unreliable estimate of the GPU cost.
+
+The repeat measured 51.4 / 53.7 / 50.1 / 44.4 FPS in the same order
+and darkened 7,292 pixels. Across both runs mean FPS was 52.9 off and
+52.6 on. Seven intervals exceeded 50 ms with casting and one without.
+The change in mean FPS is small relative to run-to-run variation, but
+these runs do not establish a 60 FPS or worst-frame guarantee.
