@@ -3,6 +3,12 @@
 // tile. Outside that, Sentinel-2 cloudless by EOX: a global ~10 m mosaic,
 // free XYZ tiles with CORS, CC BY-NC-SA 4.0 (attribution in Viewer.tsx).
 
+/** USGS no-data exports are black JPEGs. Even a solid colour costs about
+ *  one byte per 8×8 block, plus headers (24 KB at Kona, 67 KB for roofs). */
+export function minPhotoBytes(w: number, h: number) {
+  return 1024 + Math.ceil(w * h / 50);
+}
+
 const USGS_TILE = 'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/';
 const EOX_TILE = 'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/';
 /** Every tile host whose responses the stream cache may keep (staticTiles.ts). */

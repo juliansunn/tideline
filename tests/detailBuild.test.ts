@@ -117,3 +117,28 @@ describe('house roofs', () => {
     expect(roofColour({ data: new Uint8ClampedArray(w * w * 4), w, h: w }, ring)).toBeNull(); // no photo
   });
 });
+
+it('resettles the deck, cars and collisions together when terrain drops under the approaches', () => {
+  const tile = new PbfWriter();
+  tile.writeMessage(3, (_, layer) => {
+    layer.writeVarintField(15, 2);
+    layer.writeStringField(1, 'transportation');
+    layer.writeStringField(3, 'class');
+    layer.writeStringField(3, 'brunnel');
+    for (const value of ['tertiary', 'bridge']) layer.writeMessage(4, (_, msg) => msg.writeStringField(1, value), null);
+    layer.writeMessage(2, (_, feature) => {
+      feature.writeVarintField(3, 2);
+      feature.writePackedVarint(2, [0, 0, 1, 1]);
+      feature.writePackedVarint(4, [9, 2000, 2000, 18, 80, 0, 80, 0]);
+    }, null);
+  }, null);
+  const input = { ...base, osm: tile.finish().slice().buffer, cover: null, ground: grid(() => 80) };
+  const coarse = buildTile(input);
+  expect(coarse.roads![9]).toBeCloseTo(80.3);
+  // The approaches are at 5 m, with a channel between them.
+  const samples = coarse.bridgeSamples.map(({ u, v }) => ({ u, v, h: u === 1040 / 4096 ? -2 : 5 }));
+  const refined = buildTile({ ...input, bridgeSamples: samples });
+  expect(refined.buildings!.aGround[0]).toBeCloseTo(5.3);
+  expect(refined.roads![12]).toBeCloseTo(5.3);
+  expect(refined.solids!.rec[2]).toBeCloseTo(5.3);
+});

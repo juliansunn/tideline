@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { gustRatio, moonEquatorial, moonPosition, nextSunEvent, skyState, sunEquatorial, sunPosition, toWorld, weatherAt, CLEAR } from '../src/sim/sky';
+import { advanceWaterTravel, gustRatio, moonEquatorial, moonPosition, nextSunEvent, skyState, sunEquatorial, sunPosition, toWorld, weatherAt, CLEAR } from '../src/sim/sky';
 
 const RAD = Math.PI / 180;
 const sep = (a: { ra: number; dec: number }, b: { ra: number; dec: number }) =>
@@ -112,4 +112,18 @@ describe('gusts (#71)', () => {
     expect(sky.gust).toBeCloseTo(1.6, 6);
     expect(skyState({ alt: 30, az: 180 }, { alt: -10, az: 0 }, 0.5, CLEAR).gust).toBe(1.35);
   });
+});
+
+test('surface travel follows elapsed wave time, even when the wind turns after a long gale', () => {
+  const travel = { x: 0, y: 0, z: 0 };
+  advanceWaterTravel(travel, [0, 20], 900);
+  expect(travel.y).toBeCloseTo(540);
+  advanceWaterTravel(travel, [60, 0], 1);
+  expect(travel.x).toBeGreaterThan(0);
+  expect(travel.x).toBeLessThanOrEqual(1);
+  expect(travel.y).toBeCloseTo(540);
+  expect(travel.z).toBeCloseTo(540 + travel.x);
+  const paused = { ...travel };
+  advanceWaterTravel(travel, [0, -20], 0);
+  expect(travel).toEqual(paused);
 });

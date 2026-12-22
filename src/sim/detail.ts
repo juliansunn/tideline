@@ -19,7 +19,7 @@ import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type Buil
 import { marinaTile } from './boats/placement';
 import type { Scene } from './scene';
 import { stats } from './stats';
-import { usgsTile } from '../data/imagery';
+import { minPhotoBytes, usgsTile } from '../data/imagery';
 import { Cancelled, hostOf, loads } from './loadQueue';
 import { DETAIL_MAX, GROUND_MAP_GLSL } from './groundMap';
 import { budget, lowMemory } from './budget';
@@ -113,10 +113,12 @@ function naipUrl(x: number, y: number) {
 /** A download that failed for now (network, timeout, a busy server): retried later, never remembered as "nothing here". */
 class Transient extends Error {}
 /** The image, or null when the server says there is none (a 4xx, or not an image: outside coverage). */
-const imageOrNull = (url: string, ms: number) =>
-  fetch(url, { signal: AbortSignal.timeout(ms) }).then((r) => {
+const imageOrNull = (url: string, ms: number, px: number) =>
+  fetch(url, { signal: AbortSignal.timeout(ms) }).then(async (r) => {
     if (r.status >= 500 || r.status === 429) throw new Transient(`${r.status} ${url}`);
-    return r.ok && (r.headers.get('content-type') ?? '').includes('image') ? r.arrayBuffer() : null;
+    if (!r.ok || !r.headers.get('content-type')?.includes('image')) return null;
+    const buf = await r.arrayBuffer();
+    return buf.byteLength >= minPhotoBytes(px, px) ? buf : null;
   });
 /** How long a tile waits for its aerial photos before building without them (they're added when they land). */
 const PHOTO_WAIT_MS = 900;
@@ -755,6 +757,7 @@ type Tile = {
   bldg?: { mesh: THREE.Mesh; shape: number };
   /** the ground grid it was built on, and at what exaggeration */
   ground?: Float32Array;
+  bridgeSamples?: BuildOutput['bridgeSamples'];
   exag?: number;
   /** drivable roads (detailBuild.ts roadsOf), for the traffic layer */
   roads?: Float32Array | null;
@@ -915,9 +918,9 @@ export class Detail {
         if (!usgsTile(Z, x, y)) return Promise.resolve(null); // USGS has no photo here (imagery.ts)
         const url = roofPhotoUrl(x, y);
         // Slow (a rendered export): its own slots, after the ground imagery from the same server.
-        return this.queued('photo', x, y, url, () => imageOrNull(url, 60000), 'usgs-export', -60);
+        return this.queued('photo', x, y, url, () => imageOrNull(url, 60000, ROOF_PX), 'usgs-export', -60);
       });
-      case 'naip': return this.cached('naip', x, y, () => { if (!usgsTile(Z, x, y)) return Promise.resolve(null); const url = naipUrl(x, y); return this.queued('naip', x, y, url, () => imageOrNull(url, 25000), 'naip-export', -60); });
+      case 'naip': return this.cached('naip', x, y, () => { if (!usgsTile(Z, x, y)) return Promise.resolve(null); const url = naipUrl(x, y); return this.queued('naip', x, y, url, () => imageOrNull(url, 25000, ROOF_PX_HI), 'naip-export', -60); });
     }
   }
 
@@ -972,6 +975,19 @@ export class Detail {
       sig += (this.scene.groundWithSource(lx, lz)?.src ?? '-') + ',';
     }
     return sig;
+  }
+
+  private bridgeHeight(x: number, y: number, u: number, v: number) {
+    return this.scene.groundAt(...this.scene.farField!.toLocal(lonOf(x + u), latOf(y + v)));
+  }
+
+  /** GPU ground clamping can lift a deck but cannot lower a stale one.
+   *  Refit it if the terrain has moved by more than the slab thickness. */
+  private bridgeMoved(t: Tile, x: number, y: number) {
+    return t.bridgeSamples?.some(({ u, v, h }) => {
+      const now = this.bridgeHeight(x, y, u, v);
+      return now != null && (h == null || Math.abs(now - h) * this.scene.exag > 1.4);
+    });
   }
 
   /** Ground (m) on a GROUND_N² grid over the tile, NaN where nothing draws yet. */
@@ -1061,11 +1077,16 @@ export class Detail {
     if (ground.some(Number.isNaN)) missing.push('ground');
     tile.ground = ground.slice();
     tile.exag = this.scene.exag;
-    // A copy of the photo goes (it's transferred, and kept cached here for rebuilds).
-    const out = await buildOffThread({ x, y, osm: buf, overture: extraBuf, cover, withTrees, lite, roofDetail: hi, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null, marina: await marinaP });
+    const bridgeSamples = prev?.bridgeSamples?.map(({ u, v, h }) => ({ u, v, h: this.bridgeHeight(x, y, u, v) ?? h }));
+    // The worker takes ownership of the photo buffers. Keep the originals cached.
+    const out = await buildOffThread({ x, y, bridgeSamples, osm: buf, overture: extraBuf, cover, withTrees, lite, roofDetail: hi, sx, sy, exag: this.scene.exag, ground, roofJpg: photo ? photo.slice(0) : null, atlasJpg: sharp ? sharp.slice(0) : null, marina: await marinaP });
     if (!this.scene.farField) return null;
     if (log) { log.buildMs = out.ms; log.stages = out.stages; }
-    tile.roads = out.roads;
+    tile.bridgeSamples = out.bridgeSamples;
+    // Preserve traffic on photo-only rebuilds. A refitted deck can change
+    // lane heights without changing the number of road vertices.
+    const old = prev?.roads, roads = out.roads;
+    tile.roads = old && roads && old.length === roads.length && old.every((v, i) => Object.is(v, roads[i])) ? old : roads;
     tile.boats = out.boats ?? null;
     tile.solids = out.solids;
     // Bounds for the whole tile (computing them would need the data, which is freed after upload).
@@ -1409,7 +1430,7 @@ export class Detail {
         // Near tiles built with the coarse photo get the sharp one (roofs).
         // Built without some of its data (photos not in yet, a failed download): again once it can be had.
         const fill = !t.lite && t.missing.some((kind) => (kind !== 'canopy' || trees) && this.canFill(kind, k));
-        if (t.lite || fill || (trees && !t.trees) || (hiAt(k) && !t.photoHi) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees, hiAt(k) || t.photoHi);
+        if (t.lite || fill || (trees && !t.trees) || (hiAt(k) && !t.photoHi) || this.bridgeMoved(t, x, y) || (!followsGround && this.groundSig(x, y) !== t.sig)) this.load(k, true, trees, hiAt(k) || t.photoHi);
       }
     if (this.tiles.size > MAX_TILES) {
       const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - MAX_TILES);

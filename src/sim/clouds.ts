@@ -126,13 +126,10 @@ export class Clouds {
     let p = this.cache.get(k);
     if (!p) {
       p = fetch(URL(z, x, y)).then((r) => (r.ok ? r.blob().then((b) => createImageBitmap(b)) : null)).catch(() => null);
-      this.cache.set(k, p);
-      if (this.cache.size > 120) {
-        const old = this.cache.keys().next().value!;
-        void this.cache.get(old)?.then((b) => b?.close()); // free the decoded image now, not at the next GC
-        this.cache.delete(old);
-      }
     }
+    // Keep this sheet together at the newest end, including cache hits.
+    this.cache.delete(k);
+    this.cache.set(k, p);
     return p;
   }
 
@@ -143,6 +140,12 @@ export class Clouds {
       const x = cx - h + (k % N), y = cy - h + Math.floor(k / N);
       return y < 0 || y >= n ? Promise.resolve(null) : this.tile(z, ((x % n) + n) % n, y);
     }));
+    // Eviction while collecting the sheet can close an earlier hit before drawImage.
+    while (this.cache.size > 120) {
+      const old = this.cache.keys().next().value!;
+      void this.cache.get(old)?.then((b) => b?.close());
+      this.cache.delete(old);
+    }
     const r = this.raw.getContext('2d')!;
     r.clearRect(0, 0, this.raw.width, this.raw.height);
     bms.forEach((b, k) => b && r.drawImage(b, (k % N) * T, Math.floor(k / N) * T));

@@ -1,4 +1,4 @@
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { fallbackTileUrl, inUsgsCoverage, photoTileUrl } from '../src/data/imagery';
 import { focusTile } from '../src/stream/tiles';
 
@@ -17,4 +17,19 @@ it('picks the tile source per tile and stops EOX past its detail', () => {
   const usgs = photoTileUrl(16, 10600, 25400)!;
   expect(fallbackTileUrl(usgs, 16, 10600, 25400)).toContain('eox.at');
   expect(fallbackTileUrl(nazare.photo, 14, nazare.x, nazare.y)).toBeUndefined();
+});
+
+it('falls back to the basemap for a full-sized black Kona NAIP export', async () => {
+  const { sceneImagery, gridTile } = await import('../src/data/elevation');
+  const fetch = vi.fn(async (url: string) => new Response(
+    new Uint8Array(url.includes('NAIP') ? 24256 : 525367), { headers: { 'content-type': 'image/jpeg' } },
+  ));
+  vi.stubGlobal('fetch', fetch);
+  try {
+    const photo = await sceneImagery(gridTile(20, -2713, 545), 1536);
+    expect(photo?.byteLength).toBe(525367);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
