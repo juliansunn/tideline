@@ -14,6 +14,7 @@ import { Clouds } from '@/sim/clouds';
 import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
+import { StarTrailPlay } from './StarTrailPlay';
 import { Aircraft, type FlightState } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
@@ -739,15 +740,31 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
     if (p.active) { p.stop(); setFlying(false); }
     else { ses.stopFlight(); p.start(); setFlying(true); setDrawerOpen(false); }
   };
+  /** Star Trail, the game for little pilots, is being played: it has the whole screen. */
+  const [starTrail, setStarTrail] = useState(false);
+  const playStars = (on: boolean) => {
+    const ses = sessionRef.current;
+    if (!ses) return;
+    ses.stopFlight();
+    if (ses.plane.active) ses.plane.stop();
+    // No names or plane cards in the way.
+    ses.layers.labels.enabled = !on && layerOnRef.current.labels;
+    ses.layers.traffic.enabled = !on && layerOnRef.current.traffic;
+    setStarTrail(on);
+    setFlying(on);
+    setDrawerOpen(false);
+  };
   useEffect(() => {
     if (!flying) return;
     const esc = (e: KeyboardEvent) => {
       const p = sessionRef.current?.plane;
-      if (e.code === 'Escape' && p?.active) { p.stop(); setFlying(false); }
+      if (e.code !== 'Escape') return;
+      if (starTrail) playStars(false);
+      else if (p?.active) { p.stop(); setFlying(false); }
     };
     window.addEventListener('keydown', esc);
     return () => window.removeEventListener('keydown', esc);
-  }, [flying]);
+  }, [flying, starTrail]);
   const [highlight, setHighlight] = useState(false);
   const highlightRef = useRef(highlight);
   highlightRef.current = highlight;
@@ -889,12 +906,13 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
     <>
       <canvas id="scene" ref={sceneRef} aria-label="3D view of the world" />
 
-      {!chromeHidden && (
+      {!chromeHidden && !starTrail && (
         <div className="world-top">
           {!flying && <SearchBox near={() => ({ lat: posRef.current[0], lon: posRef.current[1] })} onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); sessionRef.current?.flyTo(p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />}
           <div className="modes" role="group" aria-label="Mode">
             <button type="button" aria-pressed={!flying} title="Move around the world" onClick={() => flying && toggleFlight()}>Explore</button>
             <button type="button" aria-pressed={flying} title="Fly a small plane from here" onClick={() => !flying && toggleFlight()}>✈ Fly</button>
+            <button type="button" aria-pressed={false} disabled={!viewReady} title="Star Trail: a flying game for little kids" onClick={() => playStars(true)}>★ Play</button>
           </div>
           {!flying && <div ref={setAlertSlot} style={{ display: 'contents' }} />}
         </div>
@@ -903,15 +921,16 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         where={() => ({ lat: posRef.current[0], lon: posRef.current[1], distance: engineRef.current?.scene.camera.distance ?? 5000 })}
         goTo={(la, lo, d) => sessionRef.current?.goTo(la, lo, d)} />
 
-      {flying && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
+      {starTrail && sessionRef.current && <StarTrailPlay engineRef={engineRef} plane={sessionRef.current.plane} where={() => posRef.current} onExit={() => playStars(false)} />}
+      {flying && !starTrail && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
       <AwayPause engineRef={engineRef} flying={flying} ready={viewReady} />
 
-      <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
+      {!starTrail && <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}
         aria-label={chromeHidden ? 'Show controls' : 'Hide controls'} title={chromeHidden ? 'Show controls' : 'Hide controls'}
-        onClick={() => setChromeHidden((h) => !h)}>{chromeHidden ? '◱' : '◰'}</button>
+        onClick={() => setChromeHidden((h) => !h)}>{chromeHidden ? '◱' : '◰'}</button>}
 
       {/* While you move: only where you are (and what's still loading). Everything else is in World settings. */}
-      {!chromeHidden && (
+      {!chromeHidden && !starTrail && (
         <div className={`place-chip${flying ? ' flying' : ''}`}>
           <Compass engineRef={engineRef} flying={flying} label={headingRef} />
           <div className="place-text" aria-live="polite">
@@ -928,7 +947,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         </div>
       )}
       {/* World settings stay reachable while flying (folded when you take off). */}
-      {!chromeHidden && (debug || !early) && (
+      {!chromeHidden && !starTrail && (debug || !early) && (
         <button type="button" className={`drawer-toggle${early ? ' early' : ''}`} aria-expanded={drawerOpen} aria-controls="world-settings"
           onClick={() => { if (early) setPerfOpen(true); setDrawerOpen((o) => !o); }}>{drawerOpen ? 'Close' : 'World settings'}</button>
       )}

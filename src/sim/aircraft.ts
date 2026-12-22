@@ -169,6 +169,12 @@ export type FlightState = {
 
 const KEYS = new Set([...Array.from({ length: 10 }, (_, i) => `Digit${i}`), 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'Space', 'KeyC', 'KeyH', 'KeyT']);
 
+/** Flying for little pilots (starTrail.ts). x, y: where to go, + right and + up, -1..1. aim: the spot it drifts to with the controls let go (local metres, drawn height). */
+export type EasyFlight = { x: number; y: number; aim: { x: number; y: number; z: number } | null };
+/** Easy flight: height kept over the ground ahead, the most it can climb above that, and seconds let go before it steers itself. */
+const EASY_CLEAR = 60, EASY_TOP = 300, EASY_IDLE = 1.5;
+const EASY_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+
 export class Aircraft {
   private group = new THREE.Group();
   private body: THREE.Mesh;
@@ -197,6 +203,9 @@ export class Aircraft {
   private lastLetter = 0;
   /** Touch or on-screen input, -1..1 (pitch: + stick pulled back / down; roll: + right). */
   stick: Stick = { pitch: 0, roll: 0, yaw: 0 };
+  /** Set: anyone can fly it. Up is up, it keeps clear of the ground by itself, and nothing is a crash. */
+  easy: EasyFlight | null = null;
+  private easyIdle = 0;
   private onGround = false;
   /** Standing on a building. */
   private onRoof = false;
@@ -318,7 +327,9 @@ export class Aircraft {
     const cam = s.camera;
     [this.lon, this.lat] = far.lonLat(cam.target[0], cam.target[2]);
     this.fm.reset(cam.yaw);
-    this.y = this.clearAhead(cam.target[0], cam.target[2]);
+    // (Easy flight climbs over hills by itself: it starts down where the stars are.)
+    this.y = this.easy ? this.clearAhead(cam.target[0], cam.target[2], 300, 110) : this.clearAhead(cam.target[0], cam.target[2]);
+    this.easyIdle = 0;
     this.fm.attitude(this.q);
     this.crashT = -1;
     this.trail = [];
@@ -371,6 +382,12 @@ export class Aircraft {
     if ((e.target as HTMLElement).closest?.('input, select, textarea, [contenteditable]')) return;
     // Browser shortcuts (Cmd+R, Ctrl+W) stay the browser's.
     if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (this.easy) {
+      if (!EASY_KEYS.has(e.code)) return;
+      e.preventDefault();
+      this.keys.add(e.code);
+      return;
+    }
     // ZOOM uses no flight keys, so entering it never steers the saucer.
     if (this.craft === 'saucer' && !this.onGround && this.crashT < 0 && !e.repeat) {
       if (e.timeStamp - this.lastLetter > 1500) this.cheat = '';
@@ -430,7 +447,8 @@ export class Aircraft {
     const ex = this.scene.exag;
     if (this.exagSeen && ex !== this.exagSeen) this.y *= ex / this.exagSeen;
     this.exagSeen = ex;
-    if (this.crashT >= 0) {
+    if (this.easy) this.easyFly(dt, this.easy);
+    else if (this.crashT >= 0) {
       this.crashT += dt;
       this.climb = 0;
       if (this.crashT > CRASH_S) this.again();
@@ -446,8 +464,68 @@ export class Aircraft {
     this.follow(dt);
   }
 
+  /** Easy flight: the controls pick a bank and a climb, and the course hold flies them. */
+  private easyFly(dt: number, easy: EasyFlight) {
+    const far = this.scene.farField!, fm = this.fm, sp = fm.spec, y0 = this.y;
+    let [x, z] = far.toLocal(this.lon, this.lat);
+    const kx = clamp(this.axis(['KeyA', 'ArrowLeft'], ['KeyD', 'ArrowRight']) + easy.x, -1, 1);
+    const ky = clamp(this.axis(['KeyS', 'ArrowDown'], ['KeyW', 'ArrowUp']) + easy.y, -1, 1);
+    this.easyIdle = Math.abs(kx) > 0.1 || Math.abs(ky) > 0.1 ? 0 : this.easyIdle + dt;
+    this.crashT = -1;
+    this.onGround = this.onRoof = false;
+    fm.warp = false;
+    fm.speedT = sp.cruise;
+
+    // Which way: as steered; let go for a moment, gently round to the aim.
+    let bank = kx * 0.85 * sp.bank;
+    if (easy.aim && this.easyIdle > EASY_IDLE) {
+      const off = Math.atan2(x - easy.aim.x, z - easy.aim.z) - fm.heading;
+      bank = -clamp(Math.atan2(Math.sin(off), Math.cos(off)) * 1.2, -0.6, 0.6) * sp.bank;
+    }
+    // How high: over the ground (and any building) for the next few seconds, and level with the aim.
+    const fx = -Math.sin(fm.heading), fz = -Math.cos(fm.heading);
+    let low = -Infinity;
+    for (let i = 0; i <= 8; i++) {
+      const d = i * fm.speed;
+      low = Math.max(low, this.surface(x + fx * d, z + fz * d).h + EASY_CLEAR);
+      if (i <= 4 && this.solids?.hitAt(x + fx * d, this.y, z + fz * d)) low = Math.max(low, this.y + 50);
+    }
+    const want = Math.abs(ky) > 0.1 ? clamp(this.y + ky * 90, low, low + EASY_TOP) : Math.max(low, easy.aim?.y ?? low + 40);
+    const rise = (want - this.y) / 1.5;
+    fm.hold = { bank, gamma: clamp(rise / Math.max(1, fm.speed), -0.35, 0.6), rise: clamp(rise, -12, 20) };
+
+    const n = Math.ceil(dt / 0.0168), h = dt / n;
+    for (let i = 0; i < n; i++) {
+      fm.step(h, { pitch: 0, roll: 0, yaw: 0 }, false, null);
+      x -= Math.sin(fm.heading) * fm.along * h;
+      z -= Math.cos(fm.heading) * fm.along * h;
+      this.y += fm.rise * h;
+    }
+    // Too steep to climb over in time, or a building in the way: lifted clear.
+    const floor = this.surface(x, z).h + this.gear() + 15;
+    if (this.y < floor) this.y += (floor - this.y) * ease(dt, 0.15);
+    if (this.touching(x, this.y, z)) this.y += 40 * dt;
+    [this.lon, this.lat] = far.lonLat(x, z);
+    fm.attitude(this.q, sp.anim === 'saucer' ? Math.sin(this.spin * 0.3) * 0.02 : 0);
+    this.throttle = this.speedRange();
+    this.climb = (this.y - y0) / dt;
+  }
+
+  /** Leave easy flight: the ordinary controls again, from straight and level. */
+  endEasy() {
+    this.easy = null;
+    this.fm.hold = null;
+    this.keys.clear();
+  }
+
+  /** Where it is (local metres, drawn height), which way it's heading, and how fast. */
+  where() {
+    const [x, z] = this.scene.farField!.toLocal(this.lon, this.lat);
+    return { x, y: this.y, z, heading: this.fm.heading, speed: this.fm.speed };
+  }
+
   /** The surface under a local point: height (drawn units) and whether it's water. */
-  private surface(x: number, z: number) {
+  surface(x: number, z: number) {
     const s = this.scene;
     // The quadtree only knows the tiles in view, and from high up the ground
     // under the craft isn't: the simulation's heights there.
@@ -566,10 +644,10 @@ export class Aircraft {
   }
 
   /** A height to start at: 300 m over the highest ground in the first 5 km. */
-  private clearAhead(x: number, z: number) {
+  private clearAhead(x: number, z: number, far = 5000, over = 300) {
     let top = -Infinity;
-    for (let d = 0; d <= 5000; d += 100) top = Math.max(top, this.surface(x - Math.sin(this.fm.heading) * d, z - Math.cos(this.fm.heading) * d).h);
-    return top + 300;
+    for (let d = 0; d <= far; d += 100) top = Math.max(top, this.surface(x - Math.sin(this.fm.heading) * d, z - Math.cos(this.fm.heading) * d).h);
+    return top + over;
   }
 
   /** Back in the air after a crash: where it was some seconds before, high enough to clear what's ahead. */
