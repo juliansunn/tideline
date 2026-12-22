@@ -22,6 +22,8 @@ const STEEP = 0.8;
 const HARD = 2;
 /** Turn rate of a hovering craft at full roll (rad/s). */
 const SPIN = 0.55;
+/** Saucer cheat, in m/s. */
+export const WARP_SPEED = 5000;
 
 export const ease = (dt: number, tau: number) => 1 - Math.exp(-dt / tau);
 export const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -33,7 +35,11 @@ export type Stick = { pitch: number; roll: number; yaw: number };
 export class FlightModel {
   /** The stick as felt: keys ease in and out. */
   readonly input: Stick = { pitch: 0, roll: 0, yaw: 0 };
-  speed = 0;
+  /** Warp overrides forward speed without disturbing the normal throttle. */
+  warp = false;
+  private normalSpeed = 0;
+  get speed() { return this.warp ? WARP_SPEED : this.normalSpeed; }
+  set speed(value: number) { this.normalSpeed = value; }
   /** The speed asked for. */
   speedT = 0;
   heading = 0;
@@ -65,6 +71,7 @@ export class FlightModel {
     Object.assign(this.input, { pitch: 0, roll: 0, yaw: 0 });
     this.hold = null;
     this.heading = heading;
+    this.warp = false;
     this.speed = this.speedT = this.spec.cruise;
     this.bank = this.bankRate = this.gamma = this.gammaRate = this.rise = this.turn = this.lean = this.aoa = this.tilt = 0;
   }
@@ -78,6 +85,7 @@ export class FlightModel {
 
   /** No climb or descent left: on the ground. */
   settle() {
+    this.warp = false;
     this.gamma = this.gammaRate = this.rise = 0;
   }
 
@@ -94,7 +102,7 @@ export class FlightModel {
     else i.roll *= Math.exp((-dt / 0.15) * (1 - pull * turning())); // let go: level out, unless still pulling round
     const into = ground ? 0 : turning();
 
-    this.throttle(dt, boost, ground);
+    if (!this.warp) this.throttle(dt, boost, ground);
 
     // Roll: towards the bank asked for, no faster than the craft rolls.
     const bankT = ground ? 0 : this.hold ? this.hold.bank : Math.atan(Math.tan(sp.bank) * i.roll * (1 + (HARD - 1) * pull * into));

@@ -25,6 +25,7 @@ import { stats } from './stats';
 import { advanceWaterTravel, CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
 import { FarField } from './farField';
+import { WARP_SPEED } from './flightModel';
 import { gridMeshHeight } from './meshHeight';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 import { CameraRig } from './camera';
@@ -1544,7 +1545,8 @@ export class Scene {
         const k = Math.min(1, dts / 0.5);
         const vx = (t[0] - this.lastTarget[0]) / dts, vz = (t[2] - this.lastTarget[1]) / dts;
         // A world shift jumps the target: ignore jumps faster than any flight.
-        if (Math.hypot(vx, vz) < 2000) { this.velocity[0] += (vx - this.velocity[0]) * k; this.velocity[1] += (vz - this.velocity[1]) * k; }
+        const limit = this.flying ? WARP_SPEED * 1.2 : 2000;
+        if (Math.hypot(vx, vz) < limit) { this.velocity[0] += (vx - this.velocity[0]) * k; this.velocity[1] += (vz - this.velocity[1]) * k; }
       }
       this.lastTarget = [t[0], t[2]];
     }
