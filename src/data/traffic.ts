@@ -83,6 +83,7 @@ export async function planesCached(lat: number, lon: number, nm: number): Promis
         airCache.set(key, { t: Date.now(), planes });
         return planes;
       } catch (err) {
+        if (process.env.NODE_ENV === 'development') console.warn('Live planes request failed', err);
         // 15 s, 30 s, 60 s ... up to 5 min.
         airFails++;
         airBackoffUntil = Date.now() + Math.min(300_000, 15_000 * 2 ** (airFails - 1));
