@@ -1,4 +1,4 @@
-// The sounds of Star Trail, made in the browser: no files to load. A star rings
+// The sounds of Star Trail and the unicorn's toot, made in the browser: no files to load. A star rings
 // a note higher than the last, and a voice counts it (no reading needed).
 // Make one in a tap or click: browsers keep a page silent until then.
 
@@ -48,6 +48,32 @@ export class Chimes {
     this.bell(SCALE[n - 1] + 12, 0.07, 0.9, 0.4);
     if (n === SCALE.length) [0, 4, 7, 12, 7, 12, 16, 24].forEach((s, i) => this.bell(s, 0.35 + i * 0.13, i === 7 ? 2 : 0.7));
     this.say(COUNT[n - 1] + (n === SCALE.length ? ' Hooray! You did it!' : ''));
+  }
+
+  /** The unicorn's toot: a buzzy slide, never quite the same twice. */
+  toot() {
+    const { ctx, out } = this;
+    if (!ctx || !out || this.quiet) return;
+    const t = ctx.currentTime, long = 0.45 + Math.random() * 0.35, f = 95 + Math.random() * 60;
+    const o = ctx.createOscillator(), flutter = ctx.createOscillator(), depth = ctx.createGain(), soft = ctx.createBiquadFilter(), g = ctx.createGain();
+    o.type = 'sawtooth';
+    o.frequency.setValueAtTime(f, t);
+    o.frequency.linearRampToValueAtTime(f * 1.35, t + long * 0.3);
+    o.frequency.exponentialRampToValueAtTime(f * 0.6, t + long);
+    flutter.type = 'square';
+    flutter.frequency.setValueAtTime(34, t);
+    flutter.frequency.linearRampToValueAtTime(16, t + long);
+    depth.gain.value = 22;
+    flutter.connect(depth).connect(o.frequency);
+    soft.type = 'lowpass';
+    soft.frequency.value = 900;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.9, t + 0.02);
+    g.gain.setValueAtTime(0.9, t + long * 0.7);
+    g.gain.linearRampToValueAtTime(0, t + long);
+    o.connect(soft).connect(g).connect(out);
+    for (const n of [o, flutter]) { n.start(t); n.stop(t + long); }
+    [12, 16, 19, 24].forEach((s, i) => this.bell(s, long * 0.6 + i * 0.06, 0.5, 0.35)); // it is a rainbow
   }
 
   say(text: string) {

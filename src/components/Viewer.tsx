@@ -14,6 +14,7 @@ import { Clouds } from '@/sim/clouds';
 import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
+import { Chimes } from '@/lib/chimes';
 import { StarTrailPlay } from './StarTrailPlay';
 import { Aircraft, type FlightState } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
@@ -496,6 +497,12 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
     }, 120);
     return () => window.clearInterval(id);
   }, [plane]);
+  // The unicorn's toot is heard (the sound is made on the first one: it needs a key press or a tap).
+  useEffect(() => {
+    let sound: Chimes | null = null;
+    plane.onToot = () => (sound ??= new Chimes()).toot();
+    return () => { plane.onToot = null; sound?.dispose(); };
+  }, [plane]);
   const stick = useRef<HTMLDivElement>(null);
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
   // The keys list starts open; folding it is remembered.
@@ -570,13 +577,13 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
         try { localStorage.setItem('tl-fly-keys', open ? '1' : '0'); } catch {}
       }}>
         <summary>Keys</summary>
-        <><kbd>S</kbd>/<kbd>W</kbd> nose up/down · <kbd>A</kbd>/<kbd>D</kbd> turn (let go: straight and level) · turn + <kbd>S</kbd> turn tighter · <kbd>R</kbd>/<kbd>F</kbd> faster/slower ·{!spec.stall && <> <kbd>H</kbd> stop and hover ·</>} <kbd>T</kbd> hold course (keeps the turn or climb till you steer) · <kbd>Space</kbd> boost · drag to look around · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> stop flying</>
+        <><kbd>S</kbd>/<kbd>W</kbd> nose up/down · <kbd>A</kbd>/<kbd>D</kbd> turn (let go: straight and level) · turn + <kbd>S</kbd> turn tighter · {f.craft === 'unicorn' ? <><kbd>F</kbd> rainbow toot · <kbd>R</kbd> faster, <kbd>1</kbd>–<kbd>0</kbd> set speed ·</> : <><kbd>R</kbd>/<kbd>F</kbd> faster/slower ·</>}{!spec.stall && <> <kbd>H</kbd> stop and hover ·</>} <kbd>T</kbd> hold course (keeps the turn or climb till you steer) · <kbd>Space</kbd> boost · drag to look around · <kbd>C</kbd> rider&apos;s view · <kbd>Esc</kbd> stop flying</>
       </details>
       <div className="flight-touch">
         <div className="stick" ref={stick} onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); move(e); }} onPointerMove={(e) => e.buttons && move(e)} onPointerUp={release} onPointerCancel={release}>
           <b style={{ transform: `translate(${knob[0] * 34}px, ${knob[1] * 34}px)` }} />
         </div>
-        <div className="thr-btns"><button type="button" onClick={() => plane.nudgeSpeed(0.15)}>Faster</button><button type="button" onClick={() => plane.nudgeSpeed(-0.15)}>Slower</button></div>
+        <div className="thr-btns">{f.craft === 'unicorn' && <button type="button" aria-label="Rainbow toot" onClick={() => plane.toot()}>🌈💨</button>}<button type="button" onClick={() => plane.nudgeSpeed(0.15)}>Faster</button><button type="button" onClick={() => plane.nudgeSpeed(-0.15)}>Slower</button></div>
       </div>
     </div>
   );

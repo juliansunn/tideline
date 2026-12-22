@@ -16,11 +16,14 @@ import { COMMON } from './shaders';
 import type { Scene } from './scene';
 import { KIND, craftSpec, loadCraft, type CraftId, type CraftModel } from './craft';
 import { Cockpit } from './cockpit';
+import { Toot } from './toot';
 import type { Hit } from './solids';
 import { FlightModel, WARP_SPEED, clamp, ease, type Stick } from './flightModel';
 
 /** Hardest touchdown (m/s into the ground) that is still a landing, and the steepest bank for one. */
 const LAND = 9, LAND_HOVER = 11, LAND_BANK = 0.45;
+/** Where the unicorn's toot comes out, in its own frame (m; forward is -z). */
+const RUMP = new THREE.Vector3(0, 0.3, 1.6);
 /** Seconds from a crash to flying again. */
 const CRASH_S = 2.6;
 /** How far down the seat behind a dash looks: 9° from the nose, which itself rides ~2° high in level flight. */
@@ -206,6 +209,9 @@ export class Aircraft {
   /** Set: anyone can fly it. Up is up, it keeps clear of the ground by itself, and nothing is a crash. */
   easy: EasyFlight | null = null;
   private easyIdle = 0;
+  /** The unicorn's rainbow toot (F), and who to tell, for the sound. */
+  private puffs: Toot;
+  onToot: (() => void) | null = null;
   private onGround = false;
   /** Standing on a building. */
   private onRoof = false;
@@ -243,6 +249,9 @@ export class Aircraft {
   /** Which way the rider faces: the craft's attitude, tipped down a little behind a dash. */
   private seat = new THREE.Quaternion();
   private side = new THREE.Vector3();
+  private velocity = new THREE.Vector3();
+  private rump = new THREE.Vector3();
+  private back = new THREE.Vector3();
 
   constructor(private scene: Scene) {
     const uniforms = { ...scene.shared, uProp: { value: 0 }, uSpin: { value: 0 }, uFlap: { value: 0 }, uSway: { value: 0 }, uRotor: { value: 0 } };
@@ -266,6 +275,7 @@ export class Aircraft {
     this.group.add(this.boom);
     this.group.visible = false;
     scene.layers.add(this.group);
+    this.puffs = new Toot(scene);
     this.setCraft('skylark');
     scene.warmCasters?.(this.group); // (test scenes have none)
   }
@@ -367,6 +377,7 @@ export class Aircraft {
     this.keys.clear();
     this.cheat = '';
     this.fm.warp = false;
+    this.puffs.clear();
     this.stick = { pitch: 0, roll: 0, yaw: 0 };
     this.abort.abort();
     this.abort = new AbortController();
@@ -382,6 +393,11 @@ export class Aircraft {
     if ((e.target as HTMLElement).closest?.('input, select, textarea, [contenteditable]')) return;
     // Browser shortcuts (Cmd+R, Ctrl+W) stay the browser's.
     if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.code === 'KeyF' && this.canToot) {
+      e.preventDefault();
+      if (!e.repeat) this.toot();
+      return;
+    }
     if (this.easy) {
       if (!EASY_KEYS.has(e.code)) return;
       e.preventDefault();
@@ -432,6 +448,18 @@ export class Aircraft {
     this.holdSet = false;
   }
 
+  get canToot() {
+    return this.craft === 'unicorn';
+  }
+
+  /** A rainbow out of the back end, and a little push from it. */
+  toot() {
+    if (!this.canToot || !this.active || this.crashT >= 0) return;
+    this.puffs.start();
+    if (!this.onGround) this.fm.speed = Math.min(this.spec.max, this.fm.speed + 12);
+    this.onToot?.();
+  }
+
   /** The speed asked for, by a share of the craft's range (the on-screen buttons). */
   nudgeSpeed(d: number) {
     const lo = this.minSpeed();
@@ -462,6 +490,9 @@ export class Aircraft {
     }
     this.animate(dt);
     this.follow(dt);
+    const f = this.forward(), v = this.velocity.set(-Math.sin(this.fm.heading) * this.fm.along, this.climb, -Math.cos(this.fm.heading) * this.fm.along);
+    const [x, z] = far.toLocal(this.lon, this.lat);
+    this.puffs.update(dt, this.rump.copy(RUMP).applyQuaternion(this.q).add(this.pos.set(x, this.y, z)), this.back.copy(f).negate(), v);
   }
 
   /** Easy flight: the controls pick a bank and a climb, and the course hold flies them. */
@@ -801,6 +832,7 @@ export class Aircraft {
   dispose() {
     this.stop();
     this.cockpit?.dispose();
+    this.puffs.dispose();
     this.scene.layers.remove(this.group);
     this.mat.dispose();
     this.glassMat.dispose();

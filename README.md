@@ -26,6 +26,8 @@ npm run dev                       # http://localhost:3000
   up). Pick a ride, then touch where you want to go or use the arrow keys, and
   catch ten stars. No reading, no crashing, no way to lose. To stop, tap the
   ride's picture, then "Grown-ups: stop playing" (or **Esc**).
+- **On the unicorn, F** toots a rainbow, in Fly and in Star Trail (there's a 🌈
+  button on touch screens). The number keys set its speed.
 - **Layers:** place names, live satellite clouds, HF-radar surface currents,
   and 3D buildings and trees.
 - **What if…** sets the tide, a storm surge, sea level rise, the waves, or the

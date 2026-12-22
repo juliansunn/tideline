@@ -94,6 +94,7 @@ export function StarTrailPlay({ engineRef, plane, where, onExit }: {
   useEffect(() => () => {
     plane.stop();
     plane.endEasy();
+    plane.onToot = null;
     chimes.current?.dispose();
     chimes.current = null;
   }, [plane]);
@@ -115,6 +116,7 @@ export function StarTrailPlay({ engineRef, plane, where, onExit }: {
       setStarted(true);
       chimes.current.say('Catch the stars!');
     }
+    plane.onToot = () => chimes.current?.toot();
     setPicking(false);
   };
 
@@ -171,6 +173,9 @@ export function StarTrailPlay({ engineRef, plane, where, onExit }: {
           <button type="button" aria-label={muted ? 'Sound on' : 'Sound off'} aria-pressed={muted}
             onClick={() => { const m = !muted; setMuted(m); if (chimes.current) chimes.current.muted = m; }}>{muted ? '🔇' : '🔊'}</button>
         </div>
+      )}
+      {started && !picking && plane.canToot && (
+        <button type="button" className="st-toot" aria-label="Rainbow toot (F)" onPointerDown={() => plane.toot()} onClick={(e) => { if (!e.detail) plane.toot(); }}>🌈<i>💨</i></button>
       )}
       {picking && (
         <div className="st-pick" role="dialog" aria-modal="true" aria-label="Pick a ride">
