@@ -24,6 +24,8 @@ import { Cancelled, hostOf, loads } from './loadQueue';
 import { DETAIL_MAX, GROUND_MAP_GLSL } from './groundMap';
 import { budget, lowMemory } from './budget';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
+import { roadsWanted } from './roads';
+import { ROAD_FAR, ROAD_FS, ROAD_ORDER, ROAD_VS } from './roadSurface';
 import { hitSolids, roofOf, type Hit, type Solids } from './solids';
 
 const Z = 14;
@@ -263,6 +265,8 @@ void main() {
   float sh = vFacade.x >= 0.0 || dot(n, uSun) > 0.0 ? sunShadow(vPos, n) : 1.0;
   vec3 glowC = vec3(0.0);
   vec3 spec = vec3(0.0);
+  vec3 room = vec3(0.0); // what shows through a window near the eye, and how much of the pixel it is
+  float roomK = 0.0;
   float day = smoothstep(-0.08, 0.04, uSunDisc.y);
   float wet = uRain * day;
   albedo *= 1.0 - wet * (0.09 + 0.18 * max(n.y, 0.0));
@@ -278,8 +282,16 @@ void main() {
   // Derivatives must be evaluated before the wall/roof and floor branches.
   float kind = vStyle.x;
   float surface = vStyle.y;
-  float floorH = max(2.5, vStyle.z * 0.1);
   bool curtain = surface == 3.0;
+  bool masonry = kind == 2.0 && (surface == 1.0 || surface == 6.0 || (surface == 0.0 && vSeed < 0.28));
+  // No material mapped: what a building of its kind is most often faced with.
+  if (surface == 0.0 && vFacade.x >= 0.0) {
+    float pick = fract(vSeed * 23.7);
+    surface = kind == 0.0 ? (pick < 0.55 ? 7.0 : 5.0) : kind == 4.0 ? 4.0 : masonry ? 6.0
+      : kind == 2.0 ? 2.0 : pick < 0.3 ? 1.0 : 5.0;
+  }
+  float fine = max(footprint.x, footprint.y); // metres per pixel on the wall
+  float floorH = max(2.5, vStyle.z * 0.1);
   float bay = curtain ? 1.65 : kind == 0.0 ? 4.4 : kind == 4.0 ? 6.0 : kind == 2.0 ? 2.4 : 3.2;
   vec2 cell = vFacade / vec2(bay, floorH);
   vec2 px = footprint / vec2(bay, floorH);
@@ -301,14 +313,50 @@ void main() {
       float fade = 1.0 - smoothstep(0.25, 0.6, max(footprint.x, footprint.y));
       if (surface == 5.0) albedo *= 1.0 + (hash(floor(vFacade * 8.0)) - 0.5) * 0.06 * (1.0 - smoothstep(0.02, 0.1, max(footprint.x, footprint.y)));
       else albedo *= 1.0 + (brick ? 0.22 : -0.18) * seam * fade;
+      // No two bricks or blocks quite alike; boards in shade under each lap.
+      if (brick || surface == 6.0) albedo *= 1.0 + (hash(floor(p) + vSeed) - 0.5) * 0.34 * (1.0 - seam) * (1.0 - smoothstep(0.12, 0.5, width.y));
+      if (siding) albedo *= 1.0 - 0.2 * smoothstep(0.72, 1.0, fract(p.y)) * (1.0 - smoothstep(0.1, 0.5, width.y));
     }
+    if (fine < 0.5 && !curtain) {
+      // Weather: blotches, streaks run down from above, splashes at the foot.
+      float k = 1.0 - smoothstep(0.15, 0.5, fine);
+      float blotch = vnoise(vFacade * 0.7 + vSeed * 50.0) - 0.5;
+      float streak = vnoise(vec2(vFacade.x * 3.2 + vSeed * 90.0, vFacade.y * 0.16)) - 0.5;
+      albedo *= 1.0 + k * (0.1 * blotch + 0.11 * streak);
+      albedo *= 1.0 - 0.18 * k * smoothstep(0.9, 0.1, vFacade.y + blotch * 0.6);
+      if (fine < 0.02) albedo *= 1.0 + 0.16 * (vnoise(vFacade * 70.0) - 0.5) * (1.0 - smoothstep(0.006, 0.02, fine));
+    }
+  } else if (n.y > 0.45) {
+    // Roofs up close, where a pixel of the photo covers metres of screen.
+    float px = uPixelAngle * length(uEye - vPos) / max(0.25, dot(n, normalize(uEye - vPos)));
+    if (px < 0.3) {
+      float k = 1.0 - smoothstep(0.1, 0.3, px);
+      vec2 at = vPos.xz;
+      albedo *= 1.0 + 0.14 * k * (vnoise(at * 1.9) - 0.5);
+      if (px < 0.05) albedo *= 1.0 + 0.3 * (vnoise(at * 24.0) - 0.5) * (1.0 - smoothstep(0.012, 0.05, px));
+      if (n.y < 0.985 && vRoofUv.x >= 0.0) {
+        // Shingles or tiles in courses, each lapping the one below, half a tab along from it.
+        vec2 fall = normalize(n.xz);
+        float up = dot(vPos.xz, fall) / n.y, side = dot(vPos.xz, vec2(-fall.y, fall.x));
+        bool clay = albedo.r > albedo.g * 1.35 && albedo.r > albedo.b * 1.5;
+        vec2 tab = clay ? vec2(0.24, 0.34) : vec2(0.3, 0.17);
+        vec2 q = vec2(side, up) / tab;
+        q.x += 0.5 * mod(floor(q.y), 2.0);
+        float lap = 1.0 - smoothstep(0.12, 0.45, px / tab.y), split = 1.0 - smoothstep(0.08, 0.35, px / tab.x);
+        albedo *= 1.0 - (clay ? 0.42 : 0.3) * lap * smoothstep(0.7, 1.0, fract(q.y));
+        albedo *= 1.0 + 0.24 * split * (hash(floor(q)) - 0.5);
+        if (clay) albedo *= 1.0 + 0.4 * split * (sin(fract(q.x) * 3.14159) - 0.64);
+        else albedo *= 1.0 - 0.35 * split * (1.0 - smoothstep(0.02, 0.05 + px / tab.x, min(fract(q.x), 1.0 - fract(q.x))));
+      }
+    }
+  }
+  if (vFacade.x >= 0.0) {
   }
   if (vFacade.x >= 0.0 && cell.y >= 0.0 && (kind != 0.0 || cell.y < 2.0)) {
     vec2 f = fract(cell);
     vec2 pane = vec2(0.56, 0.55);
     float centre = 0.55;
     bool opaqueDoor = false;
-    bool masonry = kind == 2.0 && (surface == 1.0 || surface == 6.0 || (surface == 0.0 && vSeed < 0.28));
     bool balcony = kind == 1.0 && !curtain && cell.y >= 1.0 && vSeed > 0.48;
     if (curtain) {
       pane = vec2(0.95, 0.89);
@@ -350,9 +398,114 @@ void main() {
       albedo *= 1.0 + resolved.x * (0.12 - 0.32 * pier);
     }
     float win = coverage.x * coverage.y;
+    // Up close the glass stands back in the wall, and there's a room behind it.
+    float near = 1.0 - smoothstep(0.035, 0.09, fine);
+    vec2 size = vec2(bay, floorH), glassAt = vFacade;
+    vec3 ray = normalize(vPos - uEye);
+    vec2 slant = vec2(0.0);
+    vec3 way = normalize(cross(vec3(0.0, 1.0, 0.0), normalize(vN) + vec3(1e-5, 0.0, 0.0))); // along the facade
+    if (near > 0.0) {
+      slant = clamp(vec2(dot(ray, way), ray.y) / max(dot(ray, -n), 0.05), -6.0, 6.0); // metres sideways per metre in
+      glassAt += slant * (curtain ? 0.02 : opaqueDoor ? 0.1 : 0.14);
+    }
+    vec2 backEdge = (pane * 0.5 - abs(glassAt / size - floor(cell) - vec2(0.5, centre))) * size; // metres inside the opening, at the glass
+    float behind = clamp(min(backEdge.x, backEdge.y) / max(fine, 0.001) + 0.5, 0.0, 1.0);
+    if (near > 0.0 && !curtain) {
+      vec2 o = -edge * size; // metres outside the opening
+      float e = max(fine, 0.004);
+      if (kind == 0.0 || kind == 1.0 || kind == 5.0) {
+        // Painted trim round it, and a sill that sticks out with its shadow below.
+        float trim = clamp((0.09 - max(o.x, o.y)) / e + 0.5, 0.0, 1.0) * (1.0 - win);
+        albedo = mix(albedo, vec3(0.62, 0.61, 0.58), trim * near * (surface == 1.0 ? 0.45 : 0.8));
+      }
+      if (!opaqueDoor && kind != 4.0 && !(kind == 3.0 && cell.y < 1.0)) {
+        float below = (centre - pane.y * 0.5 - f.y) * floorH, across_ = step(o.x, 0.12);
+        float sill = across_ * clamp((0.045 - abs(below - 0.045)) / e + 0.5, 0.0, 1.0);
+        albedo = mix(albedo, vec3(0.56, 0.55, 0.52), sill * near * 0.85);
+        albedo *= 1.0 - 0.45 * near * across_ * smoothstep(0.24, 0.09, below) * step(0.09, below);
+      }
+      if (kind == 3.0 && cell.y < 1.0) {
+        // Shop signs: a painted board over every two or three bays.
+        float shop = floor(cell.x / 2.0), hs = hash(vec2(shop, vSeed * 53.0));
+        vec3 board = 0.06 + 0.5 * pow(0.5 + 0.5 * cos(6.283 * (hs * 3.0 + vec3(0.0, 0.33, 0.67))), vec3(2.0));
+        float in_ = clamp((0.075 - abs(f.y - 0.885)) * floorH / e + 0.5, 0.0, 1.0) * clamp((abs(fract(cell.x / 2.0 + 0.5) - 0.5) * 2.0 * bay - 0.15) / e + 0.5, 0.0, 1.0);
+        albedo = mix(albedo, board, in_ * near);
+        glowC += board * in_ * near * uNight * step(0.3, hs) * 0.8;
+      }
+    }
     if (opaqueDoor) {
-      albedo *= 1.0 - 0.52 * win * resolved.x;
+      if (near > 0.0) {
+        // A panelled front door, or a roller shutter in slats, set back in its frame.
+        vec2 q = (glassAt / size - floor(cell) - vec2(0.5, centre)) / pane + 0.5;
+        float hd = fract(vSeed * 41.3), e = max(fine, 0.003);
+        vec3 leaf;
+        if (kind == 4.0) leaf = vec3(0.42, 0.43, 0.44) * (0.82 + 0.18 * smoothstep(0.0, 0.5, fract(glassAt.y / 0.11)));
+        else {
+          leaf = hd < 0.25 ? vec3(0.28, 0.03, 0.03) : hd < 0.45 ? vec3(0.03, 0.08, 0.16) : hd < 0.6 ? vec3(0.03, 0.12, 0.08) : hd < 0.8 ? vec3(0.17, 0.08, 0.04) : vec3(0.55);
+          vec2 pq = abs(fract(q * vec2(2.0, 3.0)) - 0.5);
+          float inset = max(pq.x, pq.y);
+          leaf *= 1.0 - 0.35 * smoothstep(0.33, 0.36, inset) * (1.0 - smoothstep(0.38, 0.41, inset));
+          vec2 knob = (q - vec2(0.88, 0.45)) * pane * size;
+          leaf = mix(leaf, vec3(0.6, 0.48, 0.2), clamp((0.035 - length(knob)) / e + 0.5, 0.0, 1.0));
+        }
+        leaf = mix(albedo * 0.45, leaf, behind); // the reveal
+        albedo = mix(albedo * (1.0 - 0.52 * win * resolved.x), mix(albedo, leaf, win), near);
+      } else albedo *= 1.0 - 0.52 * win * resolved.x;
       win = 0.0;
+    }
+    if (near > 0.0 && win > 0.0) {
+      vec3 reveal = albedo * (glassAt.y < vFacade.y ? 0.75 : 0.4); // looking down on the sill, or up at the head
+      // The room: a box behind the pane, its walls found by the ray through the glass.
+      vec2 id = floor(cell);
+      float depth = kind == 3.0 && cell.y < 1.0 ? 7.0 : 4.2;
+      vec2 p = glassAt - id * size; // metres in the room's front plane
+      vec2 wallT = mix((size - p) / max(slant, vec2(1e-4)), -p / min(slant, vec2(-1e-4)), lessThan(slant, vec2(0.0)));
+      float t = min(depth, min(wallT.x, wallT.y));
+      vec2 hit = p + slant * t;
+      float hr = hash(id * 1.31 + vSeed * 57.0), hr2 = hash(id * 2.17 + vSeed * 23.0);
+      vec3 paint = mix(vec3(0.62, 0.58, 0.5), vec3(0.45, 0.52, 0.56), step(0.6, hr)) * (0.75 + 0.35 * hr2);
+      if (t == wallT.y) paint = slant.y < 0.0 ? mix(vec3(0.24, 0.15, 0.09), vec3(0.3, 0.3, 0.31), step(1.5, kind)) : vec3(0.72);
+      else if (t >= depth) {
+        // The back wall: a doorway or a picture, and something standing in front of it.
+        vec2 q = hit / size;
+        vec2 pic = abs(q - vec2(0.3 + 0.4 * hr2, 0.56)) - vec2(0.13, 0.12);
+        paint = mix(paint, vec3(hr, hr2, 0.4) * 0.5, step(max(pic.x, pic.y), 0.0) * step(0.35, hr2));
+        paint *= 1.0 - 0.7 * step(q.y, 0.18 + 0.2 * hr) * step(abs(q.x - hr2), 0.28);
+      }
+      paint *= 0.45 + 0.55 * smoothstep(0.0, 0.5, min(min(hit.x, size.x - hit.x), min(hit.y, size.y - hit.y)) + (t >= depth ? 0.0 : 0.3));
+      // Daylight falls off into the room; at night its own lamp fills it.
+      float share = uLit * mix(0.3, 1.7, fract(vSeed * 7.13)) * step(0.15, fract(vSeed * 3.71));
+      float roomW = 1.0 + floor(fract(vSeed * 5.31) * 3.0);
+      vec2 lampRoom = vec2(floor(id.x / roomW), id.y);
+      float on = step(hash(lampRoom + vSeed * 91.7), share), h2 = hash(lampRoom * 1.37 + vSeed * 13.1);
+      vec3 lampC = mix(vec3(1.0, 0.72, 0.4), vec3(0.85, 0.9, 1.0), step(0.75, h2)) * (0.8 + 0.7 * fract(h2 * 9.7));
+      // (Shops keep theirs on all day.)
+      float lamp = max(on * uNight * 1.7, kind == 3.0 && cell.y < 1.0 ? 0.55 : 0.12 * on);
+      vec3 inside = paint * (uAmbient * 1.25 * exp(-0.3 * t) + lampC * lamp);
+      // Curtains drawn part of the way across, in homes.
+      if (kind < 2.0) {
+        float side = abs(p.x / size.x - 0.5) / pane.x * 2.0, open_ = 0.35 + 0.65 * hr;
+        float cloth = clamp((side - open_) * pane.x * size.x * 0.5 / max(fine, 0.004) + 0.5, 0.0, 1.0);
+        inside = mix(inside, vec3(0.6, 0.56, 0.5) * (0.8 + 0.2 * sin(p.x * 60.0) * (1.0 - smoothstep(0.01, 0.04, fine))) * (uAmbient * 0.5 + lampC * on * uNight * 0.55), cloth);
+      }
+      // Frame, glazing bars, and the sky (or the street) in the glass.
+      float e = max(fine, 0.003), frameW = curtain ? 0.03 : 0.055;
+      vec2 mid = abs(glassAt / size - id - vec2(0.5, centre)) * size;
+      float bars = kind == 4.0 ? 1.0 : clamp((mid.x - 0.02) / e + 0.5, 0.0, 1.0);
+      if (kind < 2.0) bars *= clamp((mid.y - 0.022) / e + 0.5, 0.0, 1.0);
+      float clear_ = clamp((min(backEdge.x, backEdge.y) - frameW) / e + 0.5, 0.0, 1.0) * bars;
+      vec3 V = -ray, R = reflect(ray, n);
+      float g = 1.0 - clamp(dot(n, V), 0.0, 1.0), k = (curtain ? 0.3 : 0.1) + 0.75 * g * g * g * g * g;
+      vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
+      // The buildings and trees across the street, as a dark uneven skyline.
+      float skyline = 0.06 + 0.16 * vnoise(vec2(atan(R.z, R.x) * 9.0, 7.0)) + 0.08 * vnoise(vec2(atan(R.z, R.x) * 31.0, 2.0));
+      vec3 env = mix(uAmbient * 0.3, sky, smoothstep(skyline - 0.02, skyline + 0.03, R.y));
+      env += uSunColor * pow(max(dot(R, uSunDisc), 0.0), 600.0) * 6.0 * sh * day * (1.0 - uCloud);
+      bool white = kind < 2.0 && fract(vSeed * 17.9) < 0.7;
+      vec3 frame = litColor(white ? vec3(0.66, 0.65, 0.62) : vec3(0.07, 0.072, 0.08), n, sh) * 0.85;
+      room = mix(frame, mix(inside, env, k), clear_);
+      room = mix(litColor(reveal, n, sh * 0.35), room, behind);
+      roomK = win * near;
     }
     float aa = min(resolved.x, resolved.y);
     albedo = mix(albedo, vec3(0.22, 0.27, 0.32), win * 0.75);
@@ -412,10 +565,13 @@ void main() {
       float mask = max(slab, metal) * resolved.y;
       albedo = mix(albedo * (1.0 - 0.42 * recess), vCol * mix(0.32, 1.18, slab), mask);
       spec *= 1.0 - mask;
+      roomK *= 1.0 - mask;
       glowC *= 1.0 - mask;
     }
   }
   vec3 col = litColor(albedo, n, sh) + spec;
+  col = mix(col, room, roomK);
+  glowC *= 1.0 - roomK;
   if (vLook < 1.0) col = mix(farLook(far), col, vLook);
   fragColor = vec4(aerialPerspective(col + glowC, vPos, 0.0), 1.0);
 }`;
@@ -482,11 +638,15 @@ void main() {
   }
   float rad = abs(aLamp.w);
   w = modelMatrix * vec4(aLamp.x + position.x * rad, 0.0, aLamp.z + position.z * rad, 1.0);
-  w.y = mapGround(w.xz, g) * uExag + 0.35;
+  w.y = mapGround(w.xz, g) * uExag;
+  // Clear of the ground far off; close to, only just, or it lights the tyres and kerbs from above.
+  float off = length(w.xyz - uEye);
+  w.y += mix(0.06, 0.35, smoothstep(40.0, 150.0, off));
   vec2 d = w.xz - uEye.xz;
   w.y -= dot(d, d) / (2.0 * 6371000.0);
   vK = keep;
   vPos = w.xyz;
+  w.xyz += (uEye - w.xyz) * min(0.12, (0.12 + 0.014 * off) / max(off, 0.1)); // as the road under it (roadSurface.ts)
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
 // Streetlight poles: a grey pole set back from the road's edge (aArm, unit, from
@@ -831,6 +991,7 @@ export class Detail {
       building, tree, depthMaterial(building), depthMaterial(tree),
       this.material(POLE_VS, POLE_FS, THREE.FrontSide, this.treeR),
       this.material(LAMP_VS, LAMP_FS, THREE.DoubleSide, this.buildR),
+      this.roadMaterial(),
     ];
     scene.warm(new THREE.Mesh(new THREE.BufferGeometry(), this.programs));
     stats.busy.detail = () => (this.enabled ? this.pending.size + this.missing + this.arrivals.length : 0);
@@ -929,6 +1090,18 @@ export class Detail {
       glslVersion: THREE.GLSL3, vertexShader: vs, fragmentShader: fs, side,
       uniforms: { ...this.scene.shared, ...(this.scene.groundMap?.uniforms ?? NO_MAP), uFade: { value: 0 }, uFadeR: fadeR },
     });
+  }
+
+  /** The road surface, blended over the ground just drawn: in the opaque list, so before the cars and the water. */
+  private roadMaterial() {
+    const m = this.material(ROAD_VS, ROAD_FS, THREE.DoubleSide, this.buildR);
+    m.depthWrite = false;
+    m.blending = THREE.CustomBlending; // (three turns NormalBlending off for opaque materials)
+    m.blendSrc = THREE.SrcAlphaFactor;
+    m.blendDst = THREE.OneMinusSrcAlphaFactor;
+    m.blendSrcAlpha = THREE.ZeroFactor;
+    m.blendDstAlpha = THREE.OneFactor;
+    return m;
   }
 
   /** Distances from the eye (m) over which buildings and trees fade out
@@ -1129,6 +1302,22 @@ export class Detail {
       mesh.userData.caster = 'tile'; // sun shadows (shadows.ts); bounds about the ground
       group.add(mesh);
       tile.bldg = { mesh, shape: b.shape };
+    }
+    if (out.surface && roadsWanted()) {
+      const g = new THREE.BufferGeometry(), r = out.surface;
+      g.setIndex(new THREE.BufferAttribute(r.index, 1));
+      g.setAttribute('position', new THREE.BufferAttribute(r.position, 2));
+      g.setAttribute('aRoad', new THREE.BufferAttribute(r.aRoad, 4));
+      g.setAttribute('aKind', new THREE.BufferAttribute(r.aKind, 4));
+      g.setAttribute('aGround', new THREE.BufferAttribute(r.aGround, 1));
+      gpuOnly(g, tileSphere);
+      const m = this.roadMaterial();
+      mats.push(m);
+      const mesh = new THREE.Mesh(g, m);
+      mesh.frustumCulled = false;
+      mesh.renderOrder = ROAD_ORDER;
+      mesh.userData.surface = true;
+      group.add(mesh);
     }
     if (out.lamps && out.lampArm) {
       const shape = poleShape();
@@ -1366,6 +1555,7 @@ export class Detail {
       for (const c of t.group.children) {
         const g = (c as THREE.Mesh).geometry as THREE.InstancedBufferGeometry;
         if (c.userData.lamp) c.visible = night;
+        else if (c.userData.surface) c.visible = range < ROAD_FAR && above < ROAD_FAR;
         else if (c.userData.pole) c.visible = range < POLE_FAR && near < this.treeR.value.y;
         else if (g?.isInstancedBufferGeometry) {
           c.visible = near < this.treeR.value.y;

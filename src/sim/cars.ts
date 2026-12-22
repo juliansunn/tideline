@@ -14,9 +14,13 @@ import { COMMON } from './shaders';
 import type { Scene } from './scene';
 import type { Detail } from './detail';
 import { ROAD_CLASSES, ROAD_HEAD } from './detailBuild';
+import { ROAD_ORDER } from './roadSurface';
 import { demand, localTime, type RoadClass } from '../data/roadDemand';
 import { controlsIn, toLocal, type LocalControl } from './signals';
+import { carFar, carKind, carNear, CAR_KINDS, MAT, truck as truckModel, type CarKind } from './carModels';
 
+/** After the ground (60) and the road surface laid over it (roadSurface.ts). */
+const CAR_ORDER = ROAD_ORDER + 1;
 const MAX_CARS = 5000, MAX_TRUCKS = 1200;
 /** No cars with the camera farther than this (m): they'd be under a pixel. */
 const CAR_FAR = 6000;
@@ -49,11 +53,18 @@ const COLOURS: Array<[number, string]> = [
   [0.92, '#2c4a3a'], [0.95, '#6b4a2b'], [0.98, '#c9b27c'], [1, '#d8a21b'],
 ];
 
+/** Nearer than this (m) cars and trucks are drawn with their full shapes, wheels and glass (carModels.ts), at most this many of each. */
+const NEAR = 110, NEAR_CARS = 160, NEAR_TRUCKS = 60;
+/** Half width, half length and height (m) of the shadow each throws. */
+const SHADE: Record<CarKind | 'truck', [number, number, number]> = {
+  sedan: [0.9, 2.3, 1.45], suv: [0.94, 2.3, 1.74], pickup: [0.97, 2.7, 1.86], hatch: [0.86, 2.0, 1.5], truck: [1.27, 7.95, 3.9],
+};
+
 const VS = /* glsl */ `${COMMON}
 in vec3 position;
 in vec3 normal;
 in vec3 color;
-in float paint;
+in float mat;
 in mat4 instanceMatrix;
 in vec3 instanceColor;
 uniform mat4 projectionMatrix;
@@ -61,28 +72,146 @@ uniform mat4 viewMatrix;
 out vec3 vPos;
 out vec3 vN;
 out vec3 vCol;
+out vec3 vObj;
+flat out float vMat;
 void main() {
   vec4 w = instanceMatrix * vec4(position, 1.0);
   vec2 dc = w.xz - uEye.xz;
   w.y -= dot(dc, dc) / (2.0 * 6371000.0);
   vPos = w.xyz;
   vN = mat3(instanceMatrix) * normal;
-  vCol = mix(color, instanceColor, paint);
+  vObj = position;
+  vMat = mat;
+  vCol = mat == ${MAT.PAINT.toFixed(1)} || mat == ${MAT.PANEL.toFixed(1)} ? instanceColor : color;
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
 
+// Paint is a coloured base under a clear coat: the coat mirrors the sky (and
+// the darker street below the horizon), more at grazing angles. Glass is the
+// same mirror over a dark cabin.
 const FS = /* glsl */ `${COMMON}
 in vec3 vPos;
 in vec3 vN;
 in vec3 vCol;
+in vec3 vObj;
+flat in float vMat;
 out highp vec4 fragColor;
+bool isMat(float code) { return abs(vMat - code) < 0.5; }
 void main() {
   vec3 n = normalize(vN);
-  float lambert = max(dot(n, uSun), 0.0);
   vec3 V = normalize(uEye - vPos);
-  float spec = pow(max(dot(reflect(-uSun, n), V), 0.0), 40.0) * 0.5;
-  vec3 col = vCol * (uAmbient * (0.75 + 0.35 * n.y) + uSunColor * lambert) + uSunColor * spec;
+  float foot = uPixelAngle * length(uEye - vPos); // metres per pixel
+  bool paint = isMat(${MAT.PAINT.toFixed(1)}), glass = isMat(${MAT.GLASS.toFixed(1)}), metal = isMat(${MAT.METAL.toFixed(1)});
+  bool coat = paint || isMat(${MAT.PANEL.toFixed(1)});
+  // Colours are linear; what's drawn is close to display values (as the ground's are).
+  vec3 base = pow(vCol, vec3(coat ? 0.6 : 0.8)) * 0.88;
+  if (paint && foot < 0.04) {
+    // Shut lines round the doors, bonnet and boot, and the door handles.
+    float fine = 1.0 - smoothstep(0.012, 0.04, foot), w = max(0.006, foot * 0.7);
+    float side = smoothstep(0.6, 0.8, length(n.xz)) * step(0.55, abs(vObj.x));
+    float z = vObj.z;
+    float dz = min(abs(z + 0.74), min(abs(z - 0.27), abs(z - 1.14)));
+    float seam = side * step(0.42, vObj.y) * (1.0 - smoothstep(w * 0.5, w * 1.5, dz));
+    seam = max(seam, side * step(-0.74, z) * step(z, 1.14) * (1.0 - smoothstep(w * 0.5, w * 1.5, abs(vObj.y - 0.42))));
+    seam = max(seam, step(0.7, n.y) * step(abs(vObj.x), 0.74) * (1.0 - smoothstep(w * 0.5, w * 1.5, min(abs(z + 1.98), abs(z - 1.86)))));
+    vec2 h = abs(vec2(min(abs(z - 0.12), abs(z - 1.0)), vObj.y - 0.84)) - vec2(0.09, 0.012);
+    seam = max(seam, side * (1.0 - smoothstep(0.0, w, max(h.x, h.y))));
+    base *= 1.0 - 0.8 * seam * fine;
+  }
+  float sh = dot(n, uSun) > 0.0 ? sunShadow(vPos, n) : 1.0;
+  float lambert = max(dot(n, uSun), 0.0) * sh;
+  // Darker towards the road, which the car itself keeps the light off.
+  float ao = 0.45 + 0.55 * smoothstep(0.05, 0.75, vObj.y);
+  vec3 col = base * (uAmbient * (0.75 + 0.35 * n.y) * ao + uSunColor * lambert);
+  if (coat || glass || metal) {
+    vec3 R = reflect(-V, n);
+    vec3 sky = mix(uHorizon, uZenith, sqrt(max(R.y, 0.0)));
+    vec3 street = uAmbient * (0.16 + 0.1 * smoothstep(-0.5, 0.0, R.y));
+    // Houses and trees along the street stand up into the mirrored sky a little.
+    vec3 env = mix(street, sky, smoothstep(-0.02, 0.1, R.y - 0.1 * vnoise(vec2(atan(R.z, R.x) * 5.0, 3.0))));
+    float g = 1.0 - clamp(dot(n, V), 0.0, 1.0), f5 = g * g * g * g * g;
+    float k = metal ? 0.45 : glass ? 0.2 + 0.75 * f5 : 0.06 + 0.7 * f5;
+    float glint = max(dot(R, uSunDisc), 0.0);
+    float day = smoothstep(-0.06, 0.04, uSunDisc.y);
+    col = mix(col, env * ao, k);
+    col += uSunColor * sh * day * (1.0 - uCloud) * (pow(glint, 350.0) * (glass ? 1.6 : 1.3) + (coat ? 0.05 * pow(glint, 24.0) : 0.0));
+  }
+  if (isMat(${MAT.HEAD.toFixed(1)})) {
+    // Bright reflectors in a darker housing.
+    float cup = 1.0 - smoothstep(0.18, 0.4, abs(fract(abs(vObj.x) * 5.5) - 0.5));
+    col = col * mix(0.35, 0.95, cup) + vec3(1.0, 0.95, 0.82) * (0.12 + 1.2 * uNight) * mix(0.4, 1.0, cup);
+  }
+  if (isMat(${MAT.TAIL.toFixed(1)})) col += vec3(0.75, 0.03, 0.02) * (0.1 + 0.7 * uNight);
   fragColor = vec4(aerialPerspective(col, vPos, 0.0), 1.0);
+}`;
+
+// The shade a car near the eye throws on the road: a soft dark patch under it
+// and, in sunshine, its shadow, worked out from two boxes (body and cabin) swept
+// along the sun. The shadow maps are too coarse for something this small, and
+// redrawing them for every moving car would cost far more.
+const UNDER_VS = /* glsl */ `${COMMON}
+in vec3 position;
+in mat4 instanceMatrix;
+in vec3 instanceColor; // half width, half length, height
+uniform mat4 projectionMatrix;
+uniform mat4 viewMatrix;
+out vec2 vP;
+out vec3 vPos;
+flat out vec3 vBox;
+flat out vec2 vSweep;
+void main() {
+  vBox = instanceColor;
+  vec2 s = -uSun.xz / max(uSun.y, 0.12) * vBox.z;
+  vSweep = uShadowOn > 0.01 ? vec2(dot(s, instanceMatrix[0].xz), dot(s, instanceMatrix[2].xz)) : vec2(0.0);
+  vec2 lo = min(vec2(0.0), vSweep) - vBox.xy - 0.5, hi = max(vec2(0.0), vSweep) + vBox.xy + 0.5;
+  if (uNight > 0.05) { lo -= vec2(2.0, 16.0); hi.x += 2.0; } // room for the headlights ahead (-z)
+  vP = mix(lo, hi, position.xz * 0.5 + 0.5);
+  vec4 w = instanceMatrix * vec4(vP.x, 0.03, vP.y, 1.0);
+  vec2 dc = w.xz - uEye.xz;
+  w.y -= dot(dc, dc) / (2.0 * 6371000.0);
+  vPos = w.xyz;
+  // A little towards the eye, so ground that isn't quite flat doesn't cut it.
+  vec3 to = uEye - w.xyz;
+  w.xyz += to * min(0.04, 0.3 / length(to));
+  gl_Position = projectionMatrix * viewMatrix * w;
+}`;
+const UNDER_FS = /* glsl */ `${COMMON}
+in vec2 vP;
+in vec3 vPos;
+flat in vec3 vBox;
+flat in vec2 vSweep;
+out highp vec4 fragColor;
+float soft(vec2 p, vec2 b, float r) {
+  vec2 d = abs(p) - b + r;
+  return 1.0 - smoothstep(-r, r, length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r);
+}
+void main() {
+  float under = 0.62 * soft(vP, vBox.xy, 0.34);
+  float sun = 0.0;
+  if (uShadowOn > 0.01) {
+    for (int i = 0; i < 10; i++) {
+      float t = float(i) / 9.0;
+      // Up to the waist the whole body, above it the narrower cabin.
+      vec2 b = t < 0.62 ? vBox.xy : vBox.xy * vec2(0.76, vBox.y > 5.0 ? 0.95 : 0.5);
+      sun = max(sun, soft(vP - vSweep * t, b, 0.05 + 0.12 * t));
+    }
+    sun *= 0.58 * uShadowOn * sunShadow(vPos, vec3(0.0, 1.0, 0.0));
+  }
+  float a = (1.0 - (1.0 - under) * (1.0 - sun)) * (1.0 - smoothstep(${(NEAR * 0.7).toFixed(1)}, ${NEAR.toFixed(1)}, length(uEye - vPos)));
+  vec3 c = uAmbient * 0.05;
+  // Dipped headlights on the road ahead: two pools that run together, cut off sharply on top.
+  float d = -vBox.y - vP.y;
+  if (uNight > 0.05 && d > 0.0) {
+    float wide = 0.45 + 0.2 * d;
+    vec2 q = (vec2(vP.x) - vec2(-0.62, 0.62) * vBox.x) / wide;
+    float beam = dot(exp(-q * q * 2.5), vec2(0.5)) * smoothstep(0.2, 2.5, d) * smoothstep(16.0, 5.0, d);
+    float fade = uNight * (1.0 - smoothstep(${(NEAR * 0.6).toFixed(1)}, ${NEAR.toFixed(1)}, length(uEye - vPos)));
+    float l = 0.5 * beam * fade;
+    c = mix(c, vec3(1.0, 0.94, 0.8), l / max(l + a, 1e-4));
+    a = l + a * (1.0 - l);
+  }
+  if (a < 0.004) discard;
+  fragColor = vec4(c, a);
 }`;
 
 const LVS = /* glsl */ `${COMMON}
@@ -117,37 +246,6 @@ void main() {
   if (a < 0.01) discard;
   fragColor = vec4(min(vC, vec3(1.0)) + vec3(exp(-r * r * 25.0) * 0.4), min(1.0, a * max(1.0, vC.g)));
 }`;
-
-/** Boxes into one geometry: [w, h, l, x, y, z, colour or null (painted)]. Nose toward -z, wheels on y = 0. */
-function boxes(parts: Array<[number, number, number, number, number, number, [number, number, number] | null]>) {
-  const pos: number[] = [], nrm: number[] = [], col: number[] = [], paint: number[] = [];
-  for (const [w, h, l, x, y, z, c] of parts) {
-    const g = new THREE.BoxGeometry(w, h, l).translate(x, y + h / 2, z).toNonIndexed();
-    pos.push(...(g.attributes.position.array as Float32Array));
-    nrm.push(...(g.attributes.normal.array as Float32Array));
-    for (let k = 0; k < g.attributes.position.count; k++) { col.push(...(c ?? [1, 1, 1])); paint.push(c ? 0 : 1); }
-  }
-  const out = new THREE.BufferGeometry();
-  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  out.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
-  out.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  out.setAttribute('paint', new THREE.Float32BufferAttribute(paint, 1));
-  return out;
-}
-const GLASS: [number, number, number] = [0.05, 0.06, 0.08], TYRE: [number, number, number] = [0.04, 0.04, 0.04];
-const carGeometry = () => boxes([
-  [1.8, 0.75, 4.5, 0, 0.3, 0, null],            // body
-  [1.62, 0.5, 2.3, 0, 1.05, 0.25, GLASS],       // cabin glass
-  [1.58, 0.06, 2.0, 0, 1.55, 0.3, null],        // roof
-  [1.9, 0.5, 0.75, 0, 0.0, -1.35, TYRE],        // front wheels
-  [1.9, 0.5, 0.75, 0, 0.0, 1.35, TYRE],         // rear wheels
-]);
-const truckGeometry = () => boxes([
-  [2.5, 2.2, 2.4, 0, 0.9, -6.6, null],           // cab
-  [2.3, 0.7, 0.4, 0, 2.0, -7.62, GLASS],         // windscreen
-  [2.6, 3.0, 12.8, 0, 1.1, 1.4, [0.86, 0.87, 0.88]], // trailer
-  [2.6, 0.9, 15.6, 0, 0.0, 0.0, TYRE],           // wheels and chassis
-]);
 
 const hash = (n: number) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
 
@@ -423,6 +521,10 @@ export class Cars {
   private tiles = new Map<string, RoadTile>();
   private carMesh: THREE.InstancedMesh;
   private truckMesh: THREE.InstancedMesh;
+  /** near the eye: one mesh per body, the trucks', and the shade under them all */
+  private near: Record<CarKind | 'truck', THREE.InstancedMesh>;
+  private under: THREE.InstancedMesh;
+  private underMat: THREE.RawShaderMaterial;
   private mat: THREE.RawShaderMaterial;
   private lights: THREE.Points;
   private lightMat: THREE.RawShaderMaterial;
@@ -445,8 +547,12 @@ export class Cars {
 
   constructor(private scene: Scene, private detail: Detail, private clock: () => { t: number; tz: string }) {
     this.mat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS, uniforms: { ...scene.shared } });
-    this.carMesh = this.mesh(carGeometry(), MAX_CARS);
-    this.truckMesh = this.mesh(truckGeometry(), MAX_TRUCKS);
+    this.carMesh = this.mesh(carFar(), MAX_CARS);
+    this.truckMesh = this.mesh(truckModel(false), MAX_TRUCKS);
+    this.near = Object.fromEntries([...CAR_KINDS.map((k) => [k, this.mesh(carNear(k), NEAR_CARS)]), ['truck', this.mesh(truckModel(true), NEAR_TRUCKS)]]) as typeof this.near;
+    this.underMat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: UNDER_VS, fragmentShader: UNDER_FS, transparent: true, depthWrite: false, side: THREE.DoubleSide, uniforms: { ...scene.shared } });
+    this.under = this.mesh(new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2), NEAR_CARS * CAR_KINDS.length + NEAR_TRUCKS, this.underMat);
+    this.under.renderOrder = 2; // after the water, which a bridge's deck covers
     const nL = (MAX_CARS + MAX_TRUCKS) * 4;
     const lg = new THREE.BufferGeometry();
     lg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(nL * 3), 3).setUsage(THREE.DynamicDrawUsage));
@@ -460,8 +566,9 @@ export class Cars {
     scene.layers.add(this.lights);
   }
 
-  private mesh(g: THREE.BufferGeometry, n: number) {
-    const m = new THREE.InstancedMesh(g, this.mat, n);
+  private mesh(g: THREE.BufferGeometry, n: number, mat = this.mat) {
+    const m = new THREE.InstancedMesh(g, mat, n);
+    m.renderOrder = CAR_ORDER;
     m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     m.setColorAt(0, new THREE.Color(1, 1, 1));
     m.instanceColor!.setUsage(THREE.DynamicDrawUsage);
@@ -591,7 +698,8 @@ export class Cars {
     this.prev = nowMs;
     this.T += dt;
     const on = this.enabled && !!far && sc.camera.distance < CAR_FAR;
-    this.carMesh.visible = this.truckMesh.visible = this.lights.visible = on;
+    for (const m of this.meshes()) m.visible = on;
+    this.lights.visible = on;
     if (!on) return;
     const list = this.detail.roadTiles();
     this.sync(list);
@@ -605,7 +713,9 @@ export class Cars {
     const cm = this.carMesh.instanceMatrix.array as Float32Array, tm = this.truckMesh.instanceMatrix.array as Float32Array;
     const cc = this.carMesh.instanceColor!.array as Float32Array, tc = this.truckMesh.instanceColor!.array as Float32Array;
     const LP = this.lights.geometry.attributes.position.array as Float32Array, LC = this.lights.geometry.attributes.color.array as Float32Array;
-    let nc = 0, nt = 0, nl = 0;
+    let nc = 0, nt = 0, nl = 0, nu = 0;
+    for (const m of Object.values(this.near)) m.count = 0;
+    const uM = this.under.instanceMatrix.array as Float32Array, uB = this.under.instanceColor!.array as Float32Array;
     const light = (x: number, y: number, z: number, r: number, g: number, b: number) => {
       LP[nl * 3] = x; LP[nl * 3 + 1] = y; LP[nl * 3 + 2] = z; LC[nl * 3] = r; LC[nl * 3 + 1] = g; LC[nl * 3 + 2] = b; nl++;
     };
@@ -652,26 +762,33 @@ export class Cars {
           const d = Math.hypot(x - eye.x, y - eye.y, z - eye.z);
           const len = truck ? TRUCK_LEN : CAR_LEN;
           const sz = Math.max(1, (d * MIN_CAR) / len);
-          // Nose (-z) along the lane: a turn about y with sin = -hx, cos = -hz, scaled.
-          const sn = -hx * sz, cs = -hz * sz, M = truck ? tm : cm, o = (truck ? nt : nc) * 16;
-          M[o] = cs; M[o + 1] = 0; M[o + 2] = -sn; M[o + 3] = 0;
-          M[o + 4] = 0; M[o + 5] = sz; M[o + 6] = 0; M[o + 7] = 0;
-          M[o + 8] = sn; M[o + 9] = 0; M[o + 10] = cs; M[o + 11] = 0;
+          const close = d < NEAR ? this.near[truck ? 'truck' : carKind(hash(hk * 9.7))] : null;
+          const near = close && close.count < (truck ? NEAR_TRUCKS : NEAR_CARS) ? close : null;
+          // Nose (-z) along the lane and up its slope: columns are right, up and tail, scaled.
+          const rise = ((P[seg * 3 + 4] - P[seg * 3 + 1]) * exag) / (hl || 1), cp = 1 / Math.hypot(1, rise), sp = rise * cp;
+          const M = near ? near.instanceMatrix.array as Float32Array : truck ? tm : cm, o = (near ? near.count : truck ? nt : nc) * 16;
+          M[o] = -hz * sz; M[o + 1] = 0; M[o + 2] = hx * sz; M[o + 3] = 0;
+          M[o + 4] = -hx * sp * sz; M[o + 5] = cp * sz; M[o + 6] = -hz * sp * sz; M[o + 7] = 0;
+          M[o + 8] = -hx * cp * sz; M[o + 9] = -sp * sz; M[o + 10] = -hz * cp * sz; M[o + 11] = 0;
           M[o + 12] = x; M[o + 13] = y + 0.05; M[o + 14] = z; M[o + 15] = 1;
+          let col: THREE.Color;
           if (truck) {
             const cab = hash(hk * 3.1);
-            const col = this.cabs[cab < 0.4 ? 0 : cab < 0.6 ? 1 : cab < 0.8 ? 2 : 3];
-            tc[nt * 3] = col.r; tc[nt * 3 + 1] = col.g; tc[nt * 3 + 2] = col.b;
-            nt++;
+            col = this.cabs[cab < 0.4 ? 0 : cab < 0.6 ? 1 : cab < 0.8 ? 2 : 3];
           } else {
             const p = hash(hk * 5.3);
             const pal = this.palette;
             let ci = 0;
             while (ci < pal.length - 1 && p > pal[ci][0]) ci++;
-            const col = pal[ci][1];
-            cc[nc * 3] = col.r; cc[nc * 3 + 1] = col.g; cc[nc * 3 + 2] = col.b;
-            nc++;
+            col = pal[ci][1];
           }
+          col.toArray(near ? near.instanceColor!.array : truck ? tc : cc, (o / 16) * 3);
+          if (near) {
+            near.count++;
+            for (let q = 0; q < 16; q++) uM[nu * 16 + q] = M[o + q];
+            uB.set(SHADE[truck ? 'truck' : carKind(hash(hk * 9.7))], nu * 3);
+            nu++;
+          } else if (truck) nt++; else nc++;
           if (night) {
             // A pair each end: headlights (brighter, drawn bigger) and tail lights.
             const h = (len / 2) * sz, ly = y + 0.7 * sz, sx = -hz * 0.7 * sz, sz2 = hx * 0.7 * sz;
@@ -684,8 +801,11 @@ export class Cars {
         }
       }
     }
-    for (const [m, n] of [[this.carMesh, nc], [this.truckMesh, nt]] as const) {
-      m.count = n;
+    this.carMesh.count = nc;
+    this.truckMesh.count = nt;
+    this.under.count = nu;
+    for (const m of this.meshes()) {
+      const n = m.count;
       m.instanceMatrix.clearUpdateRanges(); m.instanceMatrix.addUpdateRange(0, n * 16); m.instanceMatrix.needsUpdate = true;
       m.instanceColor!.clearUpdateRanges(); m.instanceColor!.addUpdateRange(0, n * 3); m.instanceColor!.needsUpdate = true;
     }
@@ -699,15 +819,21 @@ export class Cars {
 
   /** Vehicles drawn now. */
   get counts() {
-    return { cars: this.carMesh.count, trucks: this.truckMesh.count };
+    const near = CAR_KINDS.reduce((n, k) => n + this.near[k].count, 0);
+    return { cars: this.carMesh.count + near, trucks: this.truckMesh.count + this.near.truck.count };
+  }
+
+  private meshes() {
+    return [this.carMesh, this.truckMesh, ...Object.values(this.near), this.under];
   }
 
   dispose() {
     this.tiles.clear();
-    for (const m of [this.carMesh, this.truckMesh]) { this.scene.layers.remove(m); m.geometry.dispose(); m.dispose(); }
+    for (const m of this.meshes()) { this.scene.layers.remove(m); m.geometry.dispose(); m.dispose(); }
     this.scene.layers.remove(this.lights);
     this.lights.geometry.dispose();
     this.lightMat.dispose();
     this.mat.dispose();
+    this.underMat.dispose();
   }
 }

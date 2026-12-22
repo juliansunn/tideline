@@ -20,6 +20,8 @@ import { insetRing } from './sports';
 import { RoofAtlas, type Atlas } from './roofAtlas';
 import { addBigBridges, laidIn, nearBigTower, onBigBridge, type Laid } from './bigBridges';
 import { boatsOf, type MarinaData } from './boats/placement';
+import { surfaceOf, type RoadSurface } from './roadSurface';
+import { trimOf, type TrimBudget } from './buildingTrim';
 export { minRect, type Rect } from './geom';
 
 const Z = 14;
@@ -304,7 +306,7 @@ export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32A
  *  lampArm: per lamp, the unit direction (x, z) from the road out to its pole. */
 /** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
 /** roads: drivable roads for the traffic layer (roadsOf), packed. */
-export type BuildOutput = { bridgeSamples: BridgeSample[]; buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** moored boats and floating pontoons (boats/placement.ts) */ boats?: { boats: Float32Array; pontoons: Float32Array } | null; /** what can be flown into */ solids: Solids | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
+export type BuildOutput = { bridgeSamples: BridgeSample[]; buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** the roads' surface near the eye (roadSurface.ts), with roofDetail only */ surface?: RoadSurface | null; /** moored boats and floating pontoons (boats/placement.ts) */ boats?: { boats: Float32Array; pontoons: Float32Array } | null; /** what can be flown into */ solids: Solids | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
@@ -313,6 +315,7 @@ export const transferables = (o: BuildOutput) => [
   ...(o.lamps ? [o.lamps] : []),
   ...(o.lampArm ? [o.lampArm] : []),
   ...(o.roads ? [o.roads] : []),
+  ...(o.surface ? Object.values(o.surface) : []),
   ...(o.boats ? [o.boats.boats, o.boats.pontoons] : []),
   ...(o.roofAtlas ? [o.roofAtlas.data] : []),
   ...(o.solids ? (Object.values(o.solids).filter((v) => ArrayBuffer.isView(v)) as ArrayBufferView[]) : []),
@@ -795,6 +798,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
     }
   }
   let nb = 0;
+  const trims: TrimBudget = { left: 150_000 };
   /** known: the height was mapped (not a default) */
   type Pick = { top: number; minH: number; colour?: unknown; known: boolean };
   const img = inp.roofImg ?? null;
@@ -971,6 +975,15 @@ export function buildTile(inp: BuildInput): BuildOutput {
         const ridge = pitched ? pitched.roof.reduce((m, v, k) => (k % 3 === 1 ? Math.max(m, v) : m), y1) : y1;
         solids.push({ ring: M, bottom: minH ? y0 : -50, top: y1 + (ridge - y1) * 0.6, ground: base, ax: ax0, az: az0, flags: (onDeck ? ABS : 0) | (pitched || slope || tags.pyramid ? 0 : FLAT) });
         const vStart = pos.length / 3;
+        // What stands out from the walls and roof (buildingTrim.ts). After the photo's
+        // vertices are counted: awnings and chimneys have colours of their own.
+        const trim = (eaves: number, ridge: number) => {
+          if (inp.lite || !inp.roofDetail || minH || onDeck || poly.holes.length) return;
+          trimOf({ M, area, type, material, floor: floor / 10, eaves, ridge, pitched: !!pitched, wall, seed }, trims, (vertices, c) => {
+            for (let i = 0; i < vertices.length; i += 12) quads.push((pos.length + i) / 3);
+            push(vertices, c, base, ax0, az0, size);
+          });
+        };
         if (tags.pyramid && M.length === 5) {
           // Windowed taper below a solid pale spire. Project the bays in metres
           // so their width stays constant as the floor plates shrink.
@@ -1005,6 +1018,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
           push(pitched.roof, roof, base, ax0, az0, size);
           push(pitched.gable, wall, base, ax0, az0, size);
           if (aImg) atlas!.add(x0, y0b, x1, y1b, vStart, pos.length / 3, aImg);
+          trim(eave, ridge);
           continue;
         }
         const contour = ring.map((p) => new Vector2(p.x, p.y));
@@ -1034,6 +1048,7 @@ export function buildTile(inp: BuildInput): BuildOutput {
           });
         }
         if (aImg) atlas!.add(x0, y0b, x1, y1b, vStart, pos.length / 3, aImg);
+        if (!slope && !profile) trim(y1, y1);
       }
     }
   };
@@ -1081,6 +1096,9 @@ export function buildTile(inp: BuildInput): BuildOutput {
   out.lamps = lamps?.lamps ?? null;
   out.lampArm = lamps?.arm ?? null;
   out.roads = inp.lite ? null : roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6), bridgeGround);
+  // (Not by default, unlike the roofs' detail: only the tiles next to the eye are ever close enough.)
+  out.surface = inp.lite || !inp.roofDetail ? null
+    : surfaceOf(vt, mx, mz, ground, (line, M, ext) => deckOf(line, M, ext, bridgeGround, laid).deck, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6) > 0.4);
   out.bridgeSamples = [...samples.values()];
   lap('roads');
   if (pos.length) {
