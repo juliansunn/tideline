@@ -236,17 +236,56 @@ export const RADAR_STEP_S = 300;
 export const RADAR_PAST_S = 14 * 86400;
 /** Two frames further apart than this aren't blended (a storm moves too far): the nearer stands. */
 export const RADAR_BLEND_MAX_S = 3600;
-/** Frames kept (each ~130 kB at 128²), requests in flight, and how long a missing time is left alone (s). */
-const CACHE = 24, IN_FLIGHT = 2, RETRY_S = 600;
+/** Frames kept (each ~130 kB at 128²), and how long a time IEM had no picture for is left alone (s). */
+const CACHE = 24, RETRY_S = 600;
+/** Politeness towards IEM (a free service; Overpass banned us once): at most
+ *  one request every RADAR_GAP_S, one at a time, and after failures back off
+ *  RADAR_BACKOFF_S[0] doubling up to RADAR_BACKOFF_S[1]. */
+export const RADAR_GAP_S = 2;
+export const RADAR_BACKOFF_S: [number, number] = [60, 900];
+
+/** One shared budget for every IEM request (live polls, scrubbing, playback). */
+export class RequestGate {
+  private busy = false;
+  private nextAt = -Infinity;
+  private fails = 0;
+  constructor(private gapS = RADAR_GAP_S, private backoff = RADAR_BACKOFF_S) {}
+  /** May a request start now (wall s)? */
+  ready(nowS: number) { return !this.busy && nowS >= this.nextAt; }
+  /** Run one request through the gate (call only when ready). ok(result) says whether it worked. */
+  async run<T>(nowS: number, req: () => Promise<T>, ok: (r: T) => boolean = (r) => r !== null): Promise<T | null> {
+    this.busy = true;
+    this.nextAt = nowS + this.gapS;
+    let good = false, r: T | null = null;
+    try {
+      r = await req();
+      good = ok(r);
+    } catch {
+      r = null;
+    } finally {
+      this.busy = false;
+      if (good) this.fails = 0;
+      else {
+        this.fails++;
+        const [b0, b1] = this.backoff;
+        this.nextAt = Math.max(this.nextAt, nowS + Math.min(b1, b0 * 2 ** (this.fails - 1)));
+      }
+    }
+    return r;
+  }
+  /** Failures in a row (0 after a success). */
+  get failures() { return this.fails; }
+}
 
 /** Radar for the timeline: the latest composite while the timeline is at (or
  *  past) now, and IEM's past composites (its WMS takes any 5 min time) when
- *  it's scrubbed or played back, cached, a few frames ahead of playback
+ *  it's scrubbed or played back, cached, one frame ahead of playback
  *  prefetched. Between two frames it cross-fades their rain, so cells glide
  *  rather than jump. Polls IEM for the latest time every couple of minutes
- *  (two small requests per 5 min while you stay at now); quiet on failure
- *  (that time is left alone for a while and the forecast stands); nothing at
- *  all outside the radar's reach. */
+ *  (two small requests per 5 min while you stay at now). Every request goes
+ *  through one RequestGate (one at a time, one per 2 s, backing off on
+ *  failure); meanwhile the forecast stands. Nothing at all outside the
+ *  radar's reach. */
 export class RadarFeed {
   /** bumped on each new frame (or when they're dropped) */
   version = 0;
@@ -257,16 +296,19 @@ export class RadarFeed {
   private frames = new Map<number, RadarFrame>();
   private missing = new Map<number, number>();
   private pending = new Set<number>();
+  readonly gate: RequestGate;
   private box: Box | null = null;
   private reach = false;
   private cover: Float32Array | null = null;
   private checkedAt = -Infinity;
-  private polling = false;
   private last: [sim: number, wall: number] | null = null;
   private mix: RadarFrame | null = null;
 
   constructor(private size = 128, private pollS = 150,
-    private fetchFrame: typeof fetchRadar = fetchRadar, private latestTime: typeof latestRadarTime = latestRadarTime) {}
+    private fetchFrame: typeof fetchRadar = fetchRadar, private latestTime: typeof latestRadarTime = latestRadarTime,
+    gate?: RequestGate) {
+    this.gate = gate ?? new RequestGate();
+  }
 
   /** Call often (cheap): the box the field covers, wall-clock unix seconds, and the timeline's time. */
   want(box: Box, nowS: number, simT = nowS) {
@@ -286,23 +328,26 @@ export class RadarFeed {
       else if (dw > 0) this.rate += ((simT - s) / dw - this.rate) * Math.min(1, dw * 2);
     }
     this.last = [simT, nowS];
-    if (!this.reach) return;
-    if (!this.polling && nowS - this.checkedAt >= this.pollS) {
+    if (!this.reach || !this.gate.ready(nowS)) return;
+    if (nowS - this.checkedAt >= this.pollS) {
       this.checkedAt = nowS;
-      void this.poll();
+      void this.poll(nowS);
+      return;
     }
     for (const t of this.wanted(simT, nowS)) {
-      if (this.pending.size >= IN_FLIGHT) break;
       if (this.frames.has(t) || this.pending.has(t) || (this.missing.get(t) ?? -Infinity) > nowS) continue;
       void this.load(this.box!, t, nowS);
+      return;
     }
   }
 
   /** Spacing of the frames asked for: every 5 min while slow, sparser while
-   *  playing fast (about two requests a second), at most an hour. */
+   *  playing fast so playback needs no more than the gate allows (one frame
+   *  per RADAR_GAP_S of wall time), at most 6 h. Past RADAR_BLEND_MAX_S apart
+   *  frames aren't blended: the nearer stands and fades. */
   step() {
-    const s = Math.ceil((Math.abs(this.rate) * 0.5) / RADAR_STEP_S) * RADAR_STEP_S;
-    return Math.min(RADAR_BLEND_MAX_S, Math.max(RADAR_STEP_S, s));
+    const s = Math.ceil((Math.abs(this.rate) * RADAR_GAP_S) / RADAR_STEP_S) * RADAR_STEP_S;
+    return Math.min(6 * 3600, Math.max(RADAR_STEP_S, s));
   }
 
   /** Frame times to have for the timeline at simT, most needed first. */
@@ -314,9 +359,9 @@ export class RadarFeed {
     if (simT < nowS - RADAR_PAST_S) return [];
     const step = this.step(), a = Math.floor(simT / step) * step, b = Math.min(L, a + step);
     const out = [a, b], dir = Math.sign(this.rate);
-    // Prefetch ahead of playback (both ways a little when paused).
-    if (dir >= 0) for (let k = 1; k <= (dir ? 3 : 1); k++) if (b + k * step <= L) out.push(b + k * step);
-    if (dir <= 0) for (let k = 1; k <= (dir ? 3 : 1); k++) out.push(a - k * step);
+    // One frame ahead of playback; none when paused.
+    if (dir > 0 && b + step <= L) out.push(b + step);
+    if (dir < 0) out.push(a - step);
     return out;
   }
 
@@ -347,31 +392,23 @@ export class RadarFeed {
   /** Times held (for tests and the debug overlay). */
   held() { return [...this.frames.keys()].sort((a, b) => a - b); }
 
-  private async poll() {
-    this.polling = true;
-    try {
-      const t = await this.latestTime();
-      if (t !== null) this.latest = t;
-    } catch {
-      // Offline, blocked or slow: try again next poll.
-    } finally {
-      this.polling = false;
-    }
+  private async poll(nowS: number) {
+    // Offline, blocked or slow: the gate backs off, and the poll comes round again.
+    const t = await this.gate.run(nowS, () => this.latestTime());
+    if (t !== null) this.latest = t;
   }
 
   private async load(box: Box, t: number, nowS: number) {
     const pending = this.pending;
     pending.add(t);
     try {
-      const f = await this.fetchFrame(box, this.size, this.size, t, this.cover ?? undefined);
+      const f = await this.gate.run(nowS, () => this.fetchFrame(box, this.size, this.size, t, this.cover ?? undefined));
       if (this.box !== box) return;
       if (!f) { this.missing.set(t, nowS + RETRY_S); return; }
       this.cover ??= f.cover;
       this.frames.set(t, f);
       this.evict();
       this.version++;
-    } catch {
-      if (this.box === box) this.missing.set(t, nowS + RETRY_S / 4);
     } finally {
       pending.delete(t);
     }
