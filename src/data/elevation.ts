@@ -6,7 +6,7 @@
 
 import { HALO, coverage, mergeSurveys } from './bathymetry';
 import { FetchError, USER_AGENT } from './net';
-import { eoxMosaic, inUsgsCoverage } from './imagery';
+import { eoxMosaic, inUsgsCoverage, minPhotoBytes } from './imagery';
 import { GRID_DLAT, M_PER_DEG, SCENE, gridDLon } from './grid';
 
 const DEM = 'https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage';
@@ -173,7 +173,7 @@ export async function sceneImagery(tile: Tile, w = 2048, preferBasemap = false):
       const res = await exportBytes(service, tile.bbox, w, h, extra);
       if (!(res.headers.get('content-type') ?? '').includes('image')) continue;
       const buf = await res.arrayBuffer();
-      if (buf.byteLength > 20_000) return buf;
+      if (buf.byteLength >= minPhotoBytes(w, h)) return buf;
     } catch {
       // try the next source
     }
@@ -189,4 +189,4 @@ export function naipTileUrl(z: number, x: number, y: number) {
   return `${NAIP}?${new URLSearchParams({ bbox, bboxSR: '3857', imageSR: '3857', size: '512,512', format: 'jpg', compressionQuality: '80', f: 'image' })}`;
 }
 /** Outside NAIP's coverage the service returns a tiny blank image. */
-export const NAIP_BLANK_BYTES = 3000;
+export const NAIP_BLANK_BYTES = minPhotoBytes(512, 512);

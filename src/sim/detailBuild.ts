@@ -238,7 +238,11 @@ function buildingFaces(pos: Float32Array, quads: number[], curves: number[], gnd
   return { normal: packSnorm8(n), index };
 }
 
+/** Ground at bridge vertices and supports, in tile fractions and metres. */
+type BridgeSample = { u: number; v: number; h: number | null };
+
 export type BuildInput = {
+  bridgeSamples?: BridgeSample[];
   x: number; y: number;
   /** OpenFreeMap and Overture z14 vector tiles */
   osm: ArrayBuffer | null; overture: ArrayBuffer | null;
@@ -300,7 +304,7 @@ export type Trees = { aInst: Float32Array; aShape: Float32Array; aTint: Float32A
  *  lampArm: per lamp, the unit direction (x, z) from the road out to its pole. */
 /** roofAtlas: the roofs cut out of the aerial photo and packed (roofAtlas.ts), RGBA rows from the top */
 /** roads: drivable roads for the traffic layer (roadsOf), packed. */
-export type BuildOutput = { buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** moored boats and floating pontoons (boats/placement.ts) */ boats?: { boats: Float32Array; pontoons: Float32Array } | null; /** what can be flown into */ solids: Solids | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
+export type BuildOutput = { bridgeSamples: BridgeSample[]; buildings: Buildings | null; trees: (Trees | null)[]; lamps: Float32Array | null; lampArm: Float32Array | null; roofAtlas: Atlas | null; roads: Float32Array | null; /** moored boats and floating pontoons (boats/placement.ts) */ boats?: { boats: Float32Array; pontoons: Float32Array } | null; /** what can be flown into */ solids: Solids | null; /** worker time to decode and build (ms), and per stage */ ms?: number; stages?: Record<string, number> };
 
 /** Every typed array in an output, for transfer. */
 export const transferables = (o: BuildOutput) => [
@@ -615,7 +619,7 @@ export function builtUp(buildings: number, km2: number) {
  *  urban: builtUp() of the tile. A trunk or primary road mapped as one two-way
  *  line is undivided: one lane each way out of town (Highway 1 up the coast),
  *  unless it is tagged an expressway. */
-export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground'], laid: Laid[] = [], urban = 1): Float32Array | null {
+export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], ground: Sink['ground'], laid: Laid[] = [], urban = 1, bridgeGround = ground): Float32Array | null {
   const tl = vt?.layers.transportation;
   if (!tl) return null;
   const ext = tl.extent, tw = mx(ext, ext), th = mz(ext, ext);
@@ -643,7 +647,7 @@ export function roadsOf(vt: VectorTile | null, mx: Sink['mx'], mz: Sink['mz'], g
     for (const line of f.loadGeometry() as Pt[][]) {
       const M = line.map((q) => ({ x: mx(q.x, ext), y: mz(q.y, ext) }));
       // On a bridge: the drawn deck's heights (addBridges), not the ground or water under it.
-      const deck = bridge && line.length >= 2 ? deckOf(line, M, ext, ground, laid).deck : null;
+      const deck = bridge && line.length >= 2 ? deckOf(line, M, ext, bridgeGround, laid).deck : null;
       // Runs of segments whose middles are in this tile (the buffer is the neighbour's), as point indices.
       let run: number[] = [];
       const flush = () => {
@@ -723,7 +727,7 @@ export function flatRoofDetail(M: { x: number; z: number }[], area: number, top:
 
 export function buildTile(inp: BuildInput): BuildOutput {
   const { x, y, sx, sy, ground: G } = inp;
-  const out: BuildOutput = { buildings: null, trees: [], lamps: null, lampArm: null, roofAtlas: null, roads: null, solids: null };
+  const out: BuildOutput = { bridgeSamples: [], buildings: null, trees: [], lamps: null, lampArm: null, roofAtlas: null, roads: null, solids: null };
   const solids: SolidsInput['solids'] = [], treeSolids: number[] = [];
   // Where the time goes (ms per stage: town-load bench).
   const stages: Record<string, number> = {};
@@ -1044,7 +1048,20 @@ export function buildTile(inp: BuildInput): BuildOutput {
   const structureStart = pos.length / 3; // buildings already share a single anchor per footprint
   styles.push(structureStart); // sentinel before nonbuilding geometry
   onDeck = false;
-  addBridges(vt, { ext: vt?.layers.transportation?.extent ?? 4096, mx, mz, ground, exag: inp.exag, pos, col, fac, gnd, anc, siz,
+  // A small bridge can fit between samples of the tile's 65×65 grid.
+  // Remember its actual sampling points so later builds can use the drawn
+  // terrain there, shared by the mesh, its collision solids and the lanes.
+  const samples = new Map(inp.bridgeSamples?.map(p => [p.u + ',' + p.v, p]));
+  const bridgeGround: Sink['ground'] = (x, y, ext) => {
+    const u = x / ext, v = y / ext, key = u + ',' + v;
+    let sample = samples.get(key);
+    if (!sample) {
+      sample = { u, v, h: ground(x, y, ext) };
+      samples.set(key, sample);
+    }
+    return sample.h;
+  };
+  addBridges(vt, { ext: pierExt, mx, mz, ground: bridgeGround, exag: inp.exag, pos, col, fac, gnd, anc, siz,
     solid: (ring, g, bottom, top) => solids.push({ ring, bottom, top, ground: g, ax: ring[0].x, az: ring[0].z, flags: ABS | BRIDGE }) }, laid);
   addBigBridges(laid, { lon0, lat0, sx, sy, w: mx(1, 1), h: mz(1, 1) }, (px, pz, h, c, size) => {
     pos.push(px, 0, pz); col.push(c[0], c[1], c[2]); fac.push(-1, -1); gnd.push(h); anc.push(px, pz); siz.push(-size);
@@ -1063,7 +1080,8 @@ export function buildTile(inp: BuildInput): BuildOutput {
   lap('lamps');
   out.lamps = lamps?.lamps ?? null;
   out.lampArm = lamps?.arm ?? null;
-  out.roads = inp.lite ? null : roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6));
+  out.roads = inp.lite ? null : roadsOf(vt, mx, mz, ground, laid, builtUp(nb, (mx(1, 1) * mz(1, 1)) / 1e6), bridgeGround);
+  out.bridgeSamples = [...samples.values()];
   lap('roads');
   if (pos.length) {
     // Absolute-height pieces (bridges, decks, cables) are anchored per vertex, and

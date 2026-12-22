@@ -60,6 +60,7 @@ uniform float uCloudHi;  // high cloud cover (forecast grid), for the dome while
 uniform float uDeckOn;
 uniform float uRain;
 uniform vec2 uWind;      // m/s, toward
+uniform vec3 uWaterTravel; // integrated surface drift (m): world xz, distance downwind
 uniform vec2 uOceanOffset;
 uniform vec4 uHaze; // strength, Rayleigh share, coastal mist, Mie glow
 uniform float uFogNear;
@@ -512,16 +513,19 @@ mat2 windBasis(vec2 wind, float speed) {
 // 2 axes * E[du^2] (6/5) * Var(c1-c0) (1/6) * E[u^2+(1-u)^2] (26/35).
 // Normalize it so the squared amplitude is the resolved variance share.
 const float UNIT_SLOPE = inversesqrt(52.0 / 175.0);
-vec2 rippleNormal(vec2 xz, float foot, vec2 wind, out float resolved) {
+// Common to near and distant water. Apply the drift in metres before
+// scaling to noise cells, so changing wavelength never multiplies speed.
+vec2 chopTravel() { return uWaterTravel.xy + vec2(0.22, 0.14) * uTime; }
+vec2 rippleNormal(vec2 xz, float foot, out float resolved) {
   vec3 fade = 1.0 - smoothstep(vec3(0.5, 1.4, 38.0), vec3(1.6, 4.0, 120.0), vec3(foot));
   vec3 share = vec3(0.16, 0.48, 0.006);
   resolved = dot(share, fade * fade);
   vec3 a = sqrt(share) * fade;
   vec2 g = vec2(0.0);
-  vec2 drift = wind * 0.03 + vec2(0.12, 0.08);
-  if (a.x > 0.0) g += a.x * vnoiseSlope(xz * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3);
-  if (a.y > 0.0) g += a.y * vnoiseSlope(xz * 0.11 - drift * uTime * 0.9);
-  if (a.z > 0.0) g += a.z * vnoiseSlope(xz * 0.004 + uTime * vec2(0.01, 0.006));
+  vec2 drift = chopTravel();
+  if (a.x > 0.0) g += a.x * vnoiseSlope((xz - drift.yx * vec2(1.0, -1.0)) * 0.29);
+  if (a.y > 0.0) g += a.y * vnoiseSlope((xz - drift) * 0.11);
+  if (a.z > 0.0) g += a.z * vnoiseSlope((xz + uTime * vec2(0.6, 0.36)) * 0.004);
 
   // Two scrolling bands between chop and swell. Each gradient takes one
   // uNoise fetch. Fade by the short axis before its cells span < 2 pixels.
@@ -529,10 +533,10 @@ vec2 rippleNormal(vec2 xz, float foot, vec2 wind, out float resolved) {
   vec2 weights = vec2(0.14, 0.05);
   resolved += dot(weights, detail * detail);
   if (detail.y > 0.0) {
-    float speed = length(wind);
-    mat2 basis = windBasis(wind, speed);
+    mat2 basis = windBasis(uWind, length(uWind));
     vec2 p = (xz * basis) * vec2(0.5, 1.0);
-    vec2 scroll = vec2(uTime * (0.6 + 0.12 * speed), 0.0);
+    // The along-wind coordinate above is half scale.
+    vec2 scroll = vec2(0.5 * (0.45 * uTime + uWaterTravel.z), 0.0);
     vec2 amp = sqrt(weights) * detail;
     vec2 d = amp.y * vnoiseSlope((p - 1.7 * scroll) / 72.0 + 31.7);
     if (detail.x > 0.0) d += amp.x * vnoiseSlope((p - scroll) / 23.0);
@@ -555,7 +559,7 @@ float whitecapCover(float speed) { return min(3.84e-6 * pow(max(speed, 0.0), 3.4
 float gustAt(vec2 xz, vec2 wind) {
   float speed = length(wind);
   if (speed < 1.0) return 0.0;
-  vec2 p = xz * windBasis(wind, speed) - vec2(0.9 * speed * uTime, 0.0);
+  vec2 p = xz * windBasis(wind, speed) - vec2(30.0 * uWaterTravel.z, 0.0);
   float n = 0.65 * vnoise(p / vec2(420.0, 260.0)) + 0.35 * vnoise(p / vec2(140.0, 110.0) + 7.3);
   // Squalls come and go over a minute or two as well as passing by.
   n += 0.12 * sin(uTime * 0.09 + 6.0 * n);
@@ -575,7 +579,7 @@ float galeStreaks(vec2 xz, vec2 wind, float foot) {
   float gale = galeAmount(speed);
   if (gale <= 0.0 || foot > 150.0) return 0.0;
   // Old foam drifts with the surface, a few percent of the wind's speed.
-  vec2 p = xz * windBasis(wind, speed) - vec2(0.04 * speed * uTime, 0.0);
+  vec2 p = xz * windBasis(wind, speed) - vec2(uWaterTravel.z, 0.0);
   float fFine = 1.0 - smoothstep(0.5, 1.8, foot);
   float fBroad = 1.0 - smoothstep(2.0, 6.0, foot);
   float fine = 0.13;
@@ -633,7 +637,7 @@ vec3 stormFar(vec3 col, vec2 xz, vec2 wind, float gust, float foot) {
 vec4 farWater(vec2 xz, float foot, vec2 wind) {
   float total = windSlope2(wind);
   float resolved;
-  vec2 slope = rippleNormal(xz, foot, wind, resolved) * sqrt(total);
+  vec2 slope = rippleNormal(xz, foot, resolved) * sqrt(total);
   return vec4(normalize(vec3(slope.x, 1.0, slope.y)), total * (1.0 - resolved));
 }
 // A pixel's footprint (m) on level ground at pos.
@@ -666,7 +670,7 @@ vec3 aerialOcean(vec3 pos, vec3 V, float h, float shallows) {
   float slick = smoothstep(0.0, 1.5, speed) * (1.0 - smoothstep(2.5, 5.0, speed))
     * (1.0 - smoothstep(50.0, 150.0, foot));
   if (slick > 0.0) {
-    vec2 p = xz * windBasis(uWind, speed) - vec2(speed * uTime, 0.0);
+    vec2 p = xz * windBasis(uWind, speed) - vec2(uWaterTravel.z, 0.0);
     body *= 1.0 + 0.08 * slick * (vnoise(p / vec2(3600.0, 320.0)) - 0.5);
   }
   body *= uAmbient * 1.1 + uSunColor * 0.48;
@@ -1456,7 +1460,7 @@ void main() {
   float nv = dot(n, V);
   if (nv < 0.0) n = s.lip > 0.3 ? -n : normalize(n + V * (0.08 - nv));
 
-  vec2 drift = uWind * 0.03 + vec2(0.12, 0.08);
+  vec2 drift = chopTravel();
   // Fade chop once a pixel spans metres. At grazing angles a pixel's
   // footprint is long in the view direction; noise finer than that aliases
   // into streaks pointing at the eye.
@@ -1480,10 +1484,10 @@ void main() {
   chopAmp *= 1.0 + 0.5 * gust * smoothstep(3.0, 12.0, length(uWind));
   vec2 chop = vec2(0.0);
   if (chop1 > 0.0) {
-    vec2 p1 = ocean * 0.11 - drift * uTime * 0.9;
+    vec2 p1 = (ocean - drift) * 0.11;
     vec2 g = vnoiseSlope(p1) * CHOP * chop1;
     if (chop2 > 0.0) {
-      vec2 p2 = ocean * 0.29 - drift.yx * vec2(1.0, -1.0) * uTime * 1.3;
+      vec2 p2 = (ocean - drift.yx * vec2(1.0, -1.0)) * 0.29;
       g += 0.5 * vnoiseSlope(p2) * CHOP * chop2;
     }
     chop = g * chopAmp;
@@ -1549,9 +1553,9 @@ void main() {
     // Foam is a net of thin bubble lines: a ridged pattern (where two drifting
     // noises cross) rather than thresholded blobs. Far off, where a pixel
     // spans the net, it averages to a uniform grey-white.
-    vec2 fq = xz * 0.22 + drift * uTime * 0.6;
+    vec2 fq = (xz - drift) * 0.22;
     float web = 0.45; // its lines are ~0.3 m: gone before they alias
-    if (foot < 1.0) web = mix(pow(1.0 - abs(vnoise(fq) - vnoise(fq * 1.7 + vec2(4.1, 1.3) - drift.yx * uTime * 0.4)), 5.0), web, smoothstep(0.2, 1.0, foot));
+    if (foot < 1.0) web = mix(pow(1.0 - abs(vnoise(fq) - vnoise(fq * 1.7 + vec2(4.1, 1.3) - drift.yx * 0.16)), 5.0), web, smoothstep(0.2, 1.0, foot));
     float body_ = smoothstep(0.2, 0.65, s.foam * (0.55 + 0.6 * tex));
     float solid = smoothstep(0.55, 0.95, s.foam);
     float whitewater = body_ * mix(0.25 + 0.75 * web, 1.0, solid);
@@ -1579,7 +1583,7 @@ void main() {
     if (s.spray > 0.0) veil = s.spray * smoothstep(0.25, 0.75, 0.6 * fine + 0.5 * vnoise(xz * 0.6 + uWind * uTime * 0.25)) * 0.7;
     // Spindrift: spray torn off the crests in a gale, racing downwind.
     if (gale > 0.0 && foot < 30.0) {
-      vec2 sq = vec2(dot(ocean, wd), dot(ocean, vec2(-wd.y, wd.x))) - vec2(0.6 * speed * uTime, 0.0);
+      vec2 sq = vec2(dot(ocean, wd), dot(ocean, vec2(-wd.y, wd.x))) - vec2(20.0 * uWaterTravel.z, 0.0);
       float drift_ = mix(vnoise(sq / vec2(9.0, 0.9)), 0.5, smoothstep(0.4, 1.5, foot));
       float drift2 = vnoise(sq / vec2(30.0, 6.0) + 2.3);
       float sd = gale * smoothstep(0.45 - 0.15 * gust, 0.85, crest) * smoothstep(0.35, 0.75, 0.55 * drift_ + 0.45 * drift2);

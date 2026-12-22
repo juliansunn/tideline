@@ -173,7 +173,7 @@ type Lane = {
   stops: Stop[]; cars: Car[];
 };
 type RoadTile = {
-  key: string; size: number; lanes: Lane[]; /** middle of its lanes (tile-local) */ mx: number; mz: number;
+  key: string; roads: Float32Array; lanes: Lane[]; /** middle of its lanes (tile-local) */ mx: number; mz: number;
   /** mapped controls (tile-local), once fetched; next retry time after failure */
   ctl: LocalControl[] | null; retryAt: number; slot: string;
 };
@@ -511,13 +511,13 @@ export class Cars {
     for (const r of list) {
       seen.add(r.key);
       const had = this.tiles.get(r.key);
-      if (built || (had && had.size === r.roads.length)) continue;
+      if (built || had?.roads === r.roads) continue;
       built = true;
       const ctl = had?.ctl ?? null;
       const lanes = lanesOf(r.roads, this.leftHand(), ctl);
       let mx = 0, mz = 0;
       for (const l of lanes) { mx += (l.x0 + l.x1) / 2; mz += (l.z0 + l.z1) / 2; }
-      this.tiles.set(r.key, { key: r.key, size: r.roads.length, lanes, mx: mx / Math.max(1, lanes.length), mz: mz / Math.max(1, lanes.length), slot: '', ctl, retryAt: had?.retryAt ?? 0 });
+      this.tiles.set(r.key, { key: r.key, roads: r.roads, lanes, mx: mx / Math.max(1, lanes.length), mz: mz / Math.max(1, lanes.length), slot: '', ctl, retryAt: had?.retryAt ?? 0 });
     }
     for (const k of this.tiles.keys()) if (!seen.has(k)) this.tiles.delete(k);
   }

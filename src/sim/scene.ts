@@ -22,7 +22,7 @@ import { loads } from './loadQueue';
 import type { LightMap } from './lighting';
 import { shiftGrid } from './shift';
 import { stats } from './stats';
-import { CLEAR, skyState, type SkyState } from './sky';
+import { advanceWaterTravel, CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
 import { FarField } from './farField';
 import { gridMeshHeight } from './meshHeight';
@@ -636,6 +636,7 @@ export class Scene {
       uDeckOn: { value: 0 },
       uRain: { value: 0 },
       uWind: { value: new THREE.Vector2() },
+      uWaterTravel: { value: new THREE.Vector3() },
       uGust: { value: 1.35 },
       uHaze: { value: new THREE.Vector4(1, 0, 0, 0.75) },
       uFogNear: { value: 5000 },
@@ -926,8 +927,15 @@ export class Scene {
       // The rings carry on where the window ends: no haze wall at its edge.
       this.uniforms.uEdgeFade.value = 0;
     }
-    // Keep offshore patterns fixed to the first window when local coordinates rebase.
-    this.oceanAnchor ??= [bbox[0], bbox[3]];
+    // Keep patterns fixed across overlapping windows. After a distant jump
+    // re-anchor for sub-metre float precision (compare consecutive centres,
+    // so a continuous flight never resets the pattern).
+    const [west, south, east, north] = bbox;
+    const prev = this.far.origin;
+    if (!this.oceanAnchor || Math.abs(prev.x - (west + east) / 2) > east - west ||
+        Math.abs(prev.y - (south + north) / 2) > north - south) {
+      this.oceanAnchor = [west, north];
+    }
     this.far.setWindow(bbox, this.extent);
     const [ox, oz] = this.far.toLocal(...this.oceanAnchor);
     (this.uniforms.uOceanOffset.value as THREE.Vector2).set(-ox, -oz);
@@ -1550,6 +1558,7 @@ export class Scene {
     u.uLevel.value = this.level;
     u.uRise.value = this.rise;
     u.uBedDatum.value = this.datum;
+    advanceWaterTravel(u.uWaterTravel.value as THREE.Vector3, this.sky.wind, time - (u.uTime.value as number));
     u.uTime.value = time;
     (u.uEye.value as THREE.Vector3).set(...eye);
     const sk = this.sky;

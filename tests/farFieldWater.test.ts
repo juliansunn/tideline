@@ -1,4 +1,6 @@
 import { expect, test } from 'vitest';
+import { Vector2, Vector4 } from 'three';
+import { Scene } from '../src/sim/scene';
 import { bakeWater, FarField } from '../src/sim/farField';
 
 test('majority ocean coverage removes even high DEM returns and preserves bathymetry', () => {
@@ -26,4 +28,19 @@ test('new ocean replaces a raised coarse surface immediately during the loading 
   const fine = { ...ring(0), morph: 0.25, par: ring(18) };
   const field = Object.assign(Object.create(FarField.prototype), { rise: 0, rings: [fine] }) as FarField;
   expect(field.heightAt(0, 0)).toBe(0);
+});
+
+test('keeps water continuous across successive window shifts and local after a distant jump', () => {
+  const far = Object.assign(Object.create(FarField.prototype), { origin: new Vector4(), scale: new Vector2() });
+  const offset = new Vector2();
+  const scene = Object.assign(Object.create(Scene.prototype), {
+    far, extent: [18000, 12000], uniforms: { uOceanOffset: { value: offset } },
+  }) as Scene;
+  for (let i = 0; i <= 40; i++) {
+    const west = -122 + i * 0.06;
+    scene.setGeo([west, 37, west + 0.18, 37.108]);
+    expect(offset.x).toBeCloseTo(6000 * i);
+  }
+  scene.setGeo([-156, 19.6, -155.82, 19.708]);
+  expect(offset.length()).toBeCloseTo(0);
 });

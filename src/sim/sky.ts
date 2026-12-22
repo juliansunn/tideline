@@ -84,6 +84,17 @@ export function toWorld({ alt, az }: AltAz): [number, number, number] {
   return [sin(az) * cos(alt), sin(alt), -cos(az) * cos(alt)];
 }
 
+/** Wind-driven surface travel in metres. xy is displacement in world space,
+ *  z is distance for the wind-aligned bands. Integrate the mean wind so a
+ *  gust or forecast update never moves the whole history of the surface. */
+export function advanceWaterTravel(travel: { x: number; y: number; z: number }, wind: [number, number], dt: number) {
+  const speed = Math.hypot(...wind);
+  const scale = Math.min(0.03, 1 / Math.max(1, speed)) * dt;
+  travel.x += wind[0] * scale;
+  travel.y += wind[1] * scale;
+  travel.z += speed * scale;
+}
+
 /** Gust factor (peak gust over mean wind, 1..2). A gust under the wind (a
  *  sandbox wind over the forecast's gusts) or none: a typical 1.35. */
 export function gustRatio(windMs: number, gustMs?: number | null) {
