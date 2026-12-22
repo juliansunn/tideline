@@ -437,7 +437,7 @@ function attachWorld(engine: Engine, world: World, on: {
 function instruments(plane: Aircraft) {
   const f = plane.state();
   return {
-    craft: f.craft, onGround: f.onGround, crashed: f.crashed, throttle: Math.round(f.throttle * 100),
+    craft: f.craft, warp: f.warp, onGround: f.onGround, crashed: f.crashed, throttle: Math.round(f.throttle * 100),
     knots: Math.round(f.knots), alt: Math.round(f.altFt), agl: Math.round(f.aglFt),
     climb: Math.round(f.climbFpm / 50) * 50, view: f.view, holding: f.holding, struck: f.struck,
   };
@@ -489,7 +489,7 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
   useEffect(() => {
     const id = window.setInterval(() => {
       const next = instruments(plane);
-      setFlight(prev => prev.craft === next.craft && prev.onGround === next.onGround && prev.crashed === next.crashed &&
+      setFlight(prev => prev.craft === next.craft && prev.warp === next.warp && prev.onGround === next.onGround && prev.crashed === next.crashed &&
         prev.throttle === next.throttle && prev.knots === next.knots && prev.alt === next.alt &&
         prev.agl === next.agl && prev.climb === next.climb && prev.view === next.view && prev.holding === next.holding && prev.struck === next.struck ? prev : next);
     }, 120);
@@ -531,7 +531,8 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
     document.body.classList.toggle('in-cockpit', dash && !f.crashed);
     return () => document.body.classList.remove('in-cockpit');
   }, [dash, f.crashed]);
-  const status = f.crashed ? (f.struck ? `CRASHED INTO A ${f.struck.toUpperCase()}` : 'CRASHED') : f.onGround ? 'LANDED' : null;
+  const status = f.crashed ? (f.struck ? `CRASHED INTO A ${f.struck.toUpperCase()}` : 'CRASHED')
+    : f.onGround ? 'LANDED' : f.warp ? 'WARP · ZOOM to exit · H to stop' : null;
   return (
     <div className={`flight-hud${dash ? ' dash' : ''}`} role="region" aria-label="Flight">
       {picking && (

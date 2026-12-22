@@ -325,6 +325,66 @@ describe('flight', () => {
     expect(s.camera.target[1]).toBe(100);
   });
 
+  function type(a: Aircraft, letters: string, options = {}) {
+    for (const key of letters) {
+      const event = { key, code: 'Key' + key.toUpperCase(), target: {}, timeStamp: 100, preventDefault() {}, ...options };
+      a['down'](event as KeyboardEvent);
+      a['up'](event as KeyboardEvent);
+    }
+  }
+
+  it('ZOOM takes the saucer 5 km in a second, then restores cruise or stops with H', () => {
+    const a = airborne('saucer');
+    const cruise = a.state().knots;
+    type(a, 'ZOOM');
+    for (let i = 0; i < 10; i++) a.update(0.1);
+    expect(a.state().lat).toBeCloseTo(-5000);
+    expect(a.state().knots).toBeCloseTo(5000 * 1.944);
+    type(a, 'zoom');
+    expect(a.state().knots).toBe(cruise);
+    type(a, 'zoomh');
+    fly(a, 1);
+    expect(a.state().warp).toBe(false);
+    expect(a.state().lat).toBeCloseTo(-5000);
+  });
+
+  it('requires deliberate typing in the saucer and clears warp when changing rides or leaving flight', () => {
+    const a = airborne('swift');
+    type(a, 'zoom');
+    expect(a.state().warp).toBe(false);
+    a.setCraft('saucer');
+    type(a, 'zoom', { metaKey: true });
+    expect(a.state().warp).toBe(false);
+    type(a, 'zo');
+    type(a, 'o', { repeat: true });
+    type(a, 'm');
+    expect(a.state().warp).toBe(false);
+    type(a, 'zoo');
+    type(a, 'm', { timeStamp: 3000 });
+    expect(a.state().warp).toBe(false);
+    type(a, 'zoom');
+    expect(a.state().warp).toBe(true);
+    a.setCraft('skylark');
+    expect(a.state().warp).toBe(false);
+    a.setCraft('saucer');
+    type(a, 'zoom');
+    a.stop();
+    a.start();
+    expect(a.state().warp).toBe(false);
+  });
+
+  it('warp still hits narrow ridges and switches off on impact', () => {
+    const s = world(0);
+    const a = new Aircraft(s);
+    a.setCraft('saucer');
+    a.start();
+    s.groundAt = (_x, z) => z < -115 && z > -135 ? 900 : 0;
+    type(a, 'zoom');
+    a.update(0.1);
+    expect(a.state().crashed).toBe(true);
+    expect(a.state().warp).toBe(false);
+  });
+
   it('browser shortcuts are left alone, and Cmd let go lets go of every key', () => {
     const a = airborne() as unknown as { down(e: unknown): void; up(e: unknown): void; keys: Set<string> };
     let stopped = 0;

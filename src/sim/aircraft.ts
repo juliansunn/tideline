@@ -17,7 +17,7 @@ import type { Scene } from './scene';
 import { KIND, craftSpec, loadCraft, type CraftId, type CraftModel } from './craft';
 import { Cockpit } from './cockpit';
 import type { Hit } from './solids';
-import { FlightModel, clamp, ease, type Stick } from './flightModel';
+import { FlightModel, WARP_SPEED, clamp, ease, type Stick } from './flightModel';
 
 /** Hardest touchdown (m/s into the ground) that is still a landing, and the steepest bank for one. */
 const LAND = 9, LAND_HOVER = 11, LAND_BANK = 0.45;
@@ -154,6 +154,7 @@ void main() {
 
 export type FlightState = {
   craft: CraftId;
+  warp: boolean;
   knots: number; altFt: number; aglFt: number; climbFpm: number;
   /** the speed asked for, 0..1 of the craft's range */
   throttle: number;
@@ -192,6 +193,8 @@ export class Aircraft {
   /** The speed asked for, 0..1 of the craft's range (for the HUD). */
   throttle = 0.6;
   private keys = new Set<string>();
+  private cheat = '';
+  private lastLetter = 0;
   /** Touch or on-screen input, -1..1 (pitch: + stick pulled back / down; roll: + right). */
   stick: Stick = { pitch: 0, roll: 0, yaw: 0 };
   private onGround = false;
@@ -275,6 +278,8 @@ export class Aircraft {
     const fm = this.fm;
     fm.spec = craftSpec(id);
     fm.hold = null;
+    fm.warp = false;
+    this.cheat = '';
     const ticket = ++this.loading;
     loadCraft(this.spec.id).then((m) => {
       if (ticket !== this.loading) return;
@@ -339,7 +344,7 @@ export class Aircraft {
     const opts = { signal: this.abort.signal };
     window.addEventListener('keydown', this.down, opts);
     window.addEventListener('keyup', this.up, opts);
-    window.addEventListener('blur', () => this.keys.clear(), opts);
+    window.addEventListener('blur', () => { this.keys.clear(); this.cheat = ''; }, opts);
   }
 
   /** Back to the orbit camera, looking down at where the plane was. */
@@ -349,6 +354,8 @@ export class Aircraft {
     s.flying = false;
     this.group.visible = false;
     this.keys.clear();
+    this.cheat = '';
+    this.fm.warp = false;
     this.stick = { pitch: 0, roll: 0, yaw: 0 };
     this.abort.abort();
     this.abort = new AbortController();
@@ -361,14 +368,28 @@ export class Aircraft {
   }
 
   private down = (e: KeyboardEvent) => {
-    if ((e.target as HTMLElement).closest?.('input, select, textarea')) return;
+    if ((e.target as HTMLElement).closest?.('input, select, textarea, [contenteditable]')) return;
     // Browser shortcuts (Cmd+R, Ctrl+W) stay the browser's.
-    if (!KEYS.has(e.code) || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    // ZOOM uses no flight keys, so entering it never steers the saucer.
+    if (this.craft === 'saucer' && !this.onGround && this.crashT < 0 && !e.repeat) {
+      if (e.timeStamp - this.lastLetter > 1500) this.cheat = '';
+      this.lastLetter = e.timeStamp;
+      this.cheat = (this.cheat + e.key.toLowerCase()).slice(-4);
+      if (this.cheat === 'zoom') this.fm.warp = !this.fm.warp;
+    }
+    if (!KEYS.has(e.code)) return;
     e.preventDefault();
     if (e.code === 'KeyC' && !e.repeat) this.view = this.view === 'chase' ? 'cockpit' : 'chase';
     if (e.code === 'KeyT' && !e.repeat) this.toggleHold();
     // H: as slow as it goes (hovering craft stop and hover).
-    if (e.code === 'KeyH') this.fm.speedT = this.minSpeed();
+    if (e.code === 'KeyH') {
+      if (this.fm.warp) {
+        this.fm.warp = false;
+        this.fm.speed = 0;
+      }
+      this.fm.speedT = this.minSpeed();
+    }
     // 1-9, 0: 10-90 %, 100 % of the speed range.
     const digit = /^Digit(\d)$/.exec(e.code);
     if (digit) {
@@ -416,7 +437,8 @@ export class Aircraft {
     } else {
       const prevY = this.y;
       // Small steps, so it flies the same at any frame rate.
-      const n = Math.ceil(dt / 0.0168);
+      // At warp, sample terrain at least every 10 m to catch narrow ridges.
+      const n = Math.ceil(this.fm.warp ? dt * WARP_SPEED / 10 : dt / 0.0168);
       for (let i = 0; i < n && this.crashT < 0; i++) this.step(dt / n);
       this.climb = (this.y - prevY) / dt;
     }
@@ -534,7 +556,7 @@ export class Aircraft {
       if (this.trail.length > 8) this.trail.shift();
     }
     fm.attitude(this.q, sp.anim === 'saucer' ? Math.sin(this.spin * 0.3) * 0.02 : 0);
-    this.throttle = this.speedRange();
+    this.throttle = fm.warp ? 1 : this.speedRange();
   }
 
   private crash(into: Hit | null = null) {
@@ -569,7 +591,7 @@ export class Aircraft {
   /** Propellers turn, the saucer spins, wings flap harder when climbing or speeding up. */
   private animate(dt: number) {
     const fm = this.fm, sp = fm.spec;
-    const effort = clamp(0.3 + (fm.gamma / Math.max(0.05, sp.gamma)) * 0.7 + (fm.speedT - fm.speed) / 8 + (this.keys.has('Space') ? 0.6 : 0), 0, 1)
+    const effort = fm.warp ? 1 : clamp(0.3 + (fm.gamma / Math.max(0.05, sp.gamma)) * 0.7 + (fm.speedT - fm.speed) / 8 + (this.keys.has('Space') ? 0.6 : 0), 0, 1);
     this.prop = (this.prop + dt * (10 + effort * 55)) % (Math.PI * 2);
     // Rotors: a helicopter's always turn (fast enough to read as a blur); an air
     // taxi's lift rotors spin down to a stop once its wing carries it.
@@ -690,7 +712,7 @@ export class Aircraft {
     }
     const v = this.fm.speed;
     return {
-      craft: this.spec.id,
+      craft: this.spec.id, warp: this.fm.warp,
       knots: v * 1.944, altFt: (this.y / s.exag) * 3.281, aglFt: (Math.max(0, agl) / s.exag) * 3.281,
       throttle: this.throttle, stick: this.fm.input, climbFpm: (this.climb / s.exag) * 196.85,
       onGround: this.onGround, crashed: this.crashT >= 0, view: this.view,
