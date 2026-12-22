@@ -94,6 +94,8 @@ export class Clouds {
   private loading = false;
   private ready = false;
   enabled = true;
+  /** Hidden while sandbox weather sets the cloud (the satellite shows today's real sky). */
+  hidden = false;
 
   constructor(private scene: Scene) {
     this.canvas.width = this.canvas.height = this.raw.width = this.raw.height = N * T;
@@ -164,7 +166,7 @@ export class Clouds {
   update() {
     const s = this.scene, far = s.farField;
     const d = s.viewRange;
-    const o = this.enabled && far ? THREE.MathUtils.smoothstep(d, CLOUD_FADE[0], CLOUD_FADE[1]) : 0;
+    const o = this.enabled && !this.hidden && far ? THREE.MathUtils.smoothstep(d, CLOUD_FADE[0], CLOUD_FADE[1]) : 0;
     this.mat.uniforms.uOpacity.value = o;
     this.mat.uniforms.uAlt.value = ALT * s.exag;
     this.mesh.visible = o > 0 && this.ready;

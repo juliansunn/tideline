@@ -125,6 +125,19 @@ function grid(n: number) {
   return g;
 }
 
+/** Sandbox weather over a grid frame (frameAt layout): uniform cover split
+ *  across low, mid and high so their total (totalCover) is exactly cloud,
+ *  uniform rain, and no live storm cells. */
+export function overrideFrame(frame: Float32Array, storms: Float32Array, cloud?: number, rainMm?: number) {
+  const c = cloud === undefined ? null : Math.min(1, Math.max(0, cloud));
+  const lo = c === null ? 0 : 1 - (1 - c) ** 0.6, mid = c === null ? 0 : 1 - (1 - c) ** 0.25, hi = c === null ? 0 : 1 - (1 - c) ** 0.15;
+  for (let o = 0; o < frame.length; o += 4) {
+    if (c !== null) { frame[o] = lo; frame[o + 1] = mid; frame[o + 2] = hi; }
+    if (rainMm !== undefined) frame[o + 3] = Math.max(0, rainMm);
+  }
+  storms.fill(0);
+}
+
 export class CloudDeck {
   private mesh: THREE.Mesh;
   private mat: THREE.RawShaderMaterial;
@@ -151,6 +164,10 @@ export class CloudDeck {
   private loading = false;
   private checked = 0;
   enabled = true;
+  /** Sandbox weather (engine.sim.weather): its cloud and rain replace the
+   *  forecast and radar everywhere, so "Clear skies" clears the deck too. */
+  sim: { cloud?: number; rainMm?: number } | null = null;
+  private simKey = '';
 
   constructor(private scene: Scene, private now: () => number) {
     const far = scene.farField!;
@@ -267,11 +284,16 @@ export class CloudDeck {
    * (only when the time has moved a minute or a radar frame arrived). */
   private refresh(t: number) {
     const g = this.grid, tex = this.tex, r = this.radar;
-    if (!g || !this.frame || !tex || (Math.abs(t - this.frameT) < 60 && r.version === this.radarSeen)) return;
+    const sim = this.sim, cloud = sim?.cloud, rain = sim?.rainMm;
+    const simKey = cloud === undefined && rain === undefined ? '' : `${cloud}|${rain}`;
+    if (!g || !this.frame || !tex || (Math.abs(t - this.frameT) < 60 && r.version === this.radarSeen && simKey === this.simKey)) return;
     this.frameT = t;
     this.radarSeen = r.version;
+    this.simKey = simKey;
     frameAt(g, t, this.frame, this.storms);
-    const f = composeField(g, this.frame, r.frame, r.frame ? radarWeight(t, r.frame.time) : 0, this.scratch, this.field);
+    if (simKey) overrideFrame(this.frame, this.storms, cloud, rain);
+    const w = simKey ? 0 : r.frame ? radarWeight(t, r.frame.time) : 0; // sandbox weather: no live radar
+    const f = composeField(g, this.frame, r.frame, w, this.scratch, this.field);
     const px = tex.image.data as Uint8Array;
     let mx = 0;
     for (let k = 0; k < f.length; k++) {
