@@ -20,6 +20,14 @@ it('tracks wet grid cells, skips dry frames and hides on low rungs', () => {
   expect(mesh.visible).toBe(false);
   shafts.update(true, grid, frame, 60);
   expect(mesh.visible).toBe(true);
+  // Radar cells: one shaft each, where the cell is.
+  const cells = [{ lon: 0.37, lat: 0.81, rainMm: 12, peakMm: 30, low: 0.9, mid: 0.4 }, { lon: 0.5, lat: 0.5, rainMm: 1, peakMm: 3, low: 0, mid: 0 }];
+  shafts.update(true, grid, frame, 61, cells);
+  expect(mesh.geometry.instanceCount).toBe(1);
+  expect(mesh.geometry.getAttribute('aCell').getX(0)).toBeCloseTo(0.37);
+  expect(mesh.geometry.getAttribute('aCell').getZ(0)).toBe(1);
+  shafts.update(true, grid, frame, 62, null);
+  expect(mesh.geometry.getAttribute('aCell').getX(0)).toBe(0.5);
   shafts.dispose();
   expect(layers.children).toHaveLength(0);
 });

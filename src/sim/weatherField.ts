@@ -6,11 +6,15 @@
 // With radar (src/data/radar.ts) the field is FIELD_N² samples over the same
 // box instead of the grid's 5²: rain (channel 3) is the radar's where it
 // reaches and the forecast's elsewhere, and the low and mid cover close up
-// over the echoes and open between them, so storm cells stand apart. Radar is
-// "now" only: it fades out as the timeline moves away from its time.
+// over the echoes and open between them, so storm cells stand apart. The feed
+// follows the timeline (IEM keeps past composites); past the latest frame, or
+// where no frame came, radar fades out away from its time (radarWeight).
+//
+// fieldCells picks the rain cells out of a composed field, for the rain
+// shafts and, where radar shows convective cores, the storm towers.
 
 import type { WeatherGrid } from '../data/weatherGrid';
-import type { RadarFrame } from '../data/radar';
+import { radarSpread, type RadarFrame } from '../data/radar';
 
 export type LocalWeather = { low: number; mid: number; high: number; rainMm: number };
 
@@ -65,29 +69,16 @@ const sstep = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
-/** A separable box blur (radius r) of an m*m field, into out. */
-function blur(src: Float32Array, m: number, r: number, tmp: Float32Array, out: Float32Array) {
-  for (let pass = 0; pass < 2; pass++) {
-    const a = pass ? tmp : src, b = pass ? out : tmp;
-    for (let j = 0; j < m; j++) {
-      for (let i = 0; i < m; i++) {
-        let s = 0, n = 0;
-        for (let d = -r; d <= r; d++) {
-          const q = i + d;
-          if (q < 0 || q >= m) continue;
-          s += pass ? a[q * m + j] : a[j * m + q];
-          n++;
-        }
-        b[pass ? i * m + j : j * m + i] = s / n;
-      }
-    }
-  }
-  return out;
-}
-
 /** Scratch for composeField (reused frame to frame). */
-export type FieldScratch = { spread: Float32Array; tmp: Float32Array; m: number; of: RadarFrame | null };
-export const fieldScratch = (m = FIELD_N): FieldScratch => ({ spread: new Float32Array(m * m), tmp: new Float32Array(m * m), m, of: null });
+export type FieldScratch = { m: number };
+export const fieldScratch = (m = FIELD_N): FieldScratch => ({ m });
+
+/** Does a radar frame cover the grid's box at m*m (as RadarFeed asks)? */
+export function radarFits(g: WeatherGrid, radar: RadarFrame | null, m: number): radar is RadarFrame {
+  const e = g.step * (g.n - 1);
+  return !!radar && radar.w === m && radar.h === m && Math.abs(radar.lon0 - g.lon0) < 1e-6 && Math.abs(radar.lat0 - g.lat0) < 1e-6
+    && Math.abs(radar.lon1 - (g.lon0 + e)) < 1e-6 && Math.abs(radar.lat1 - (g.lat0 + e)) < 1e-6;
+}
 
 /**
  * The grid frame (frameAt) resampled to m*m points over the grid's box, with
@@ -97,18 +88,10 @@ export const fieldScratch = (m = FIELD_N): FieldScratch => ({ spread: new Float3
  */
 export function composeField(g: WeatherGrid, gridFrame: Float32Array, radar: RadarFrame | null, w: number,
   s: FieldScratch, out: Float32Array) {
-  const m = s.m, e = g.step * (g.n - 1);
-  const fits = !!radar && radar.w === m && radar.h === m && Math.abs(radar.lon0 - g.lon0) < 1e-6 && Math.abs(radar.lat0 - g.lat0) < 1e-6
-    && Math.abs(radar.lon1 - (g.lon0 + e)) < 1e-6 && Math.abs(radar.lat1 - (g.lat0 + e)) < 1e-6;
-  const use = fits && w > 0;
-  // Cloud reaches a little past the rain it drops (anvils, ragged edges): ~4 km,
-  // blurred twice (near Gaussian) so ~1 km radar pixels don't show as steps.
-  // Once per radar frame (the field recomposes each minute of timeline).
-  if (use && s.of !== radar) {
-    blur(blur(radar!.rain, m, 3, s.tmp, s.spread), m, 2, s.tmp, s.spread);
-    s.of = radar;
-  }
-  const spread = use ? s.spread : null;
+  const m = s.m;
+  const use = radarFits(g, radar, m) && w > 0;
+  // Cloud reaches a little past the rain (radarSpread: once per radar frame).
+  const spread = use ? radarSpread(radar!) : null;
   const n = g.n, f = gridFrame;
   for (let y = 0; y < m; y++) {
     const fy = (y / (m - 1)) * (n - 1), y0 = Math.min(n - 2, Math.floor(fy)), ty = fy - y0;
@@ -143,6 +126,38 @@ export function composeField(g: WeatherGrid, gridFrame: Float32Array, radar: Rad
 export function sampleField(g: WeatherGrid, m: number, field: Float32Array, lat: number, lon: number): LocalWeather {
   const span = g.step * (g.n - 1);
   return sampleFrame({ ...g, n: m, step: span / (m - 1) }, field, lat, lon);
+}
+
+export type FieldCell = { lon: number; lat: number; rainMm: number; peakMm: number; low: number; mid: number };
+
+/**
+ * Rain cells of a composed m*m field (composeField): one per block of
+ * `block`² samples (~7 km at 8) with any sample over minMm, placed at the
+ * rain-weighted (rain²) centre of the block, so a shaft stands under the core
+ * rather than on a lattice point. rainMm is the weighted mean there (close to
+ * the core's), peakMm the block's heaviest sample. Into out (reused).
+ */
+export function fieldCells(g: WeatherGrid, m: number, field: Float32Array, out: FieldCell[], block = 8, minMm = 2) {
+  const span = g.step * (g.n - 1), d = span / (m - 1);
+  let count = 0;
+  for (let by = 0; by < m; by += block) for (let bx = 0; bx < m; bx += block) {
+    let sw = 0, sx = 0, sy = 0, sr = 0, peak = 0;
+    for (let y = by; y < Math.min(m, by + block); y++) for (let x = bx; x < Math.min(m, bx + block); x++) {
+      const r = field[(y * m + x) * 4 + 3];
+      if (r <= 0) continue;
+      const w = r * r;
+      sw += w; sx += w * x; sy += w * y; sr += w * r;
+      if (r > peak) peak = r;
+    }
+    if (peak <= minMm) continue;
+    const cx = sx / sw, cy = sy / sw, k = (Math.round(cy) * m + Math.round(cx)) * 4;
+    const c = out[count++] ??= { lon: 0, lat: 0, rainMm: 0, peakMm: 0, low: 0, mid: 0 };
+    c.lon = g.lon0 + cx * d; c.lat = g.lat0 + cy * d;
+    c.rainMm = sr / sw; c.peakMm = peak;
+    c.low = field[k]; c.mid = field[k + 1];
+  }
+  out.length = count;
+  return out;
 }
 
 /** Total cover from the layers (random overlap, as forecast models combine them). */

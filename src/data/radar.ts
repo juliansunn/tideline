@@ -9,7 +9,9 @@
 // the colours are its fixed N0Q palette (index = (dBZ + 32) * 2), so they
 // decode exactly. RainViewer (also CORS-open, global) now serves only zoom <= 7
 // tiles in one blended colour scheme with snow mixed in, rate-limited per IP.
-// Coverage is the lower 48: outside it, or within no radar's range, or when a
+// Its WMS is time-enabled: any 5 min time back to 2010 (N0Q), the same
+// request with an earlier TIME, so the timeline can scrub through past radar
+// (RadarFeed). Coverage is the lower 48: outside it, or within no radar's range, or when a
 // fetch fails, there is no radar and the forecast stands.
 
 const WMS = 'https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q-t.cgi';
@@ -32,6 +34,8 @@ export type RadarFrame = {
   rain: Float32Array;
   /** how far each sample can be trusted (0..1): 0 out of radar range */
   cover: Float32Array;
+  /** rain spread out to the cloud around it (radarSpread), filled on first use */
+  spread?: Float32Array;
 };
 
 // The N0Q palette (256 RGB triples), from the composite's own PNG.
@@ -125,16 +129,18 @@ export function boxHasRadar(lon0: number, lat0: number, lon1: number, lat1: numb
   return pts.some(([la, lo]) => radarReach(la, lo) > 0);
 }
 
-/** RGBA pixels of a WMS answer (rows from the north, w*h) → a RadarFrame (rows from the south). */
+/** RGBA pixels of a WMS answer (rows from the north, w*h) → a RadarFrame (rows from the south).
+ *  `cover` from an earlier frame of the same box is shared rather than worked out again. */
 export function decodeRadar(px: Uint8ClampedArray | Uint8Array, w: number, h: number,
-  box: { lon0: number; lat0: number; lon1: number; lat1: number }, time: number): RadarFrame {
-  const rain = new Float32Array(w * h), cover = new Float32Array(w * h);
-  const near = sitesNear(box);
+  box: { lon0: number; lat0: number; lon1: number; lat1: number }, time: number, reuse?: Float32Array): RadarFrame {
+  const rain = new Float32Array(w * h), have = reuse?.length === w * h;
+  const cover = have ? reuse! : new Float32Array(w * h);
+  const near = have ? [] : sitesNear(box);
   for (let y = 0; y < h; y++) {
     const lat = box.lat0 + (y / (h - 1)) * (box.lat1 - box.lat0);
     for (let x = 0; x < w; x++) {
       const k = y * w + x, p = ((h - 1 - y) * w + x) * 4;
-      cover[k] = radarReach(lat, box.lon0 + (x / (w - 1)) * (box.lon1 - box.lon0), near);
+      if (!have) cover[k] = radarReach(lat, box.lon0 + (x / (w - 1)) * (box.lon1 - box.lon0), near);
       if (px[p + 3] < 128) continue;
       const dbz = colourToDbz(px[p], px[p + 1], px[p + 2]);
       if (dbz === dbz) rain[k] = dbzToRain(dbz);
@@ -170,7 +176,8 @@ let scratch: OffscreenCanvas | null = null;
 /** The composite over a box at a time, w*h samples; null on failure. The PNG
  *  decodes off the main thread (createImageBitmap); reading back a 128² canvas
  *  and decoding it is about a millisecond. */
-export async function fetchRadar(box: { lon0: number; lat0: number; lon1: number; lat1: number }, w: number, h: number, time: number): Promise<RadarFrame | null> {
+export async function fetchRadar(box: { lon0: number; lat0: number; lon1: number; lat1: number }, w: number, h: number, time: number,
+  cover?: Float32Array): Promise<RadarFrame | null> {
   const r = await fetch(radarUrl(box, w, h, time), { signal: AbortSignal.timeout(15000) });
   if (!r.ok || !(r.headers.get('content-type') ?? '').startsWith('image/')) return null;
   const bm = await createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
@@ -179,7 +186,7 @@ export async function fetchRadar(box: { lon0: number; lat0: number; lon1: number
     const g = scratch.getContext('2d', { willReadFrequently: true, colorSpace: 'srgb' })!;
     g.clearRect(0, 0, w, h);
     g.drawImage(bm, 0, 0, w, h);
-    return decodeRadar(g.getImageData(0, 0, w, h).data, w, h, box, time);
+    return decodeRadar(g.getImageData(0, 0, w, h).data, w, h, box, time, cover);
   } finally {
     bm.close();
   }
@@ -187,46 +194,231 @@ export async function fetchRadar(box: { lon0: number; lat0: number; lon1: number
 
 type Box = { lon0: number; lat0: number; lon1: number; lat1: number };
 
-/** Keeps the latest composite over a box: asks IEM for its valid time every
- *  couple of minutes and refetches the picture when it or the box changes.
- *  Quiet on failure (retries in a few minutes); nothing at all outside the
- *  radar's reach. Two small requests per 5 min while you stay put. */
+/** A separable box blur (radius r) of an m*m field, into out. */
+function blur(src: Float32Array, m: number, r: number, tmp: Float32Array, out: Float32Array) {
+  for (let pass = 0; pass < 2; pass++) {
+    const a = pass ? tmp : src, b = pass ? out : tmp;
+    for (let j = 0; j < m; j++) {
+      for (let i = 0; i < m; i++) {
+        let s = 0, n = 0;
+        for (let d = -r; d <= r; d++) {
+          const q = i + d;
+          if (q < 0 || q >= m) continue;
+          s += pass ? a[q * m + j] : a[j * m + q];
+          n++;
+        }
+        b[pass ? i * m + j : j * m + i] = s / n;
+      }
+    }
+  }
+  return out;
+}
+let blurTmp = new Float32Array(0);
+
+/** The frame's rain spread to the cloud around it (cloud reaches a little past
+ *  the rain it drops: anvils, ragged edges): ~4 km, blurred twice (near
+ *  Gaussian) so ~1 km radar pixels don't show as steps. Worked out once per
+ *  frame and kept on it. Linear in the rain, so a blend of two frames' spreads
+ *  is the spread of their blend. */
+export function radarSpread(f: RadarFrame) {
+  if (f.spread) return f.spread;
+  const m = f.w;
+  if (blurTmp.length !== m * m) blurTmp = new Float32Array(m * m);
+  const out = new Float32Array(m * m);
+  blur(blur(f.rain, m, 3, blurTmp, out), m, 2, blurTmp, out);
+  return (f.spread = out);
+}
+
+/** IEM composites come every 5 min (on the 5 min). */
+export const RADAR_STEP_S = 300;
+/** How far back the timeline asks for past composites. IEM keeps N0Q since
+ *  2010; the timeline (the forecast's window) goes back only days. */
+export const RADAR_PAST_S = 14 * 86400;
+/** Two frames further apart than this aren't blended (a storm moves too far): the nearer stands. */
+export const RADAR_BLEND_MAX_S = 3600;
+/** Frames kept (each ~130 kB at 128²), and how long a time IEM had no picture for is left alone (s). */
+const CACHE = 24, RETRY_S = 600;
+/** Politeness towards IEM (a free service; Overpass banned us once): at most
+ *  one request every RADAR_GAP_S, one at a time, and after failures back off
+ *  RADAR_BACKOFF_S[0] doubling up to RADAR_BACKOFF_S[1]. */
+export const RADAR_GAP_S = 2;
+export const RADAR_BACKOFF_S: [number, number] = [60, 900];
+
+/** One shared budget for every IEM request (live polls, scrubbing, playback). */
+export class RequestGate {
+  private busy = false;
+  private nextAt = -Infinity;
+  private fails = 0;
+  constructor(private gapS = RADAR_GAP_S, private backoff = RADAR_BACKOFF_S) {}
+  /** May a request start now (wall s)? */
+  ready(nowS: number) { return !this.busy && nowS >= this.nextAt; }
+  /** Run one request through the gate (call only when ready). ok(result) says whether it worked. */
+  async run<T>(nowS: number, req: () => Promise<T>, ok: (r: T) => boolean = (r) => r !== null): Promise<T | null> {
+    this.busy = true;
+    this.nextAt = nowS + this.gapS;
+    let good = false, r: T | null = null;
+    try {
+      r = await req();
+      good = ok(r);
+    } catch {
+      r = null;
+    } finally {
+      this.busy = false;
+      if (good) this.fails = 0;
+      else {
+        this.fails++;
+        const [b0, b1] = this.backoff;
+        this.nextAt = Math.max(this.nextAt, nowS + Math.min(b1, b0 * 2 ** (this.fails - 1)));
+      }
+    }
+    return r;
+  }
+  /** Failures in a row (0 after a success). */
+  get failures() { return this.fails; }
+}
+
+/** Radar for the timeline: the latest composite while the timeline is at (or
+ *  past) now, and IEM's past composites (its WMS takes any 5 min time) when
+ *  it's scrubbed or played back, cached, one frame ahead of playback
+ *  prefetched. Between two frames it cross-fades their rain, so cells glide
+ *  rather than jump. Polls IEM for the latest time every couple of minutes
+ *  (two small requests per 5 min while you stay at now). Every request goes
+ *  through one RequestGate (one at a time, one per 2 s, backing off on
+ *  failure); meanwhile the forecast stands. Nothing at all outside the
+ *  radar's reach. */
 export class RadarFeed {
-  frame: RadarFrame | null = null;
-  /** bumped on each new frame (or when it's dropped) */
+  /** bumped on each new frame (or when they're dropped) */
   version = 0;
+  /** when the latest composite is valid (unix s), null until known */
+  latest: number | null = null;
+  /** playback rate (sim s per wall s), smoothed */
+  rate = 0;
+  private frames = new Map<number, RadarFrame>();
+  private missing = new Map<number, number>();
+  private pending = new Set<number>();
+  readonly gate: RequestGate;
   private box: Box | null = null;
   private reach = false;
+  private cover: Float32Array | null = null;
   private checkedAt = -Infinity;
-  private busy = false;
+  private last: [sim: number, wall: number] | null = null;
+  private mix: RadarFrame | null = null;
 
-  constructor(private size = 128, private pollS = 150) {}
+  constructor(private size = 128, private pollS = 150,
+    private fetchFrame: typeof fetchRadar = fetchRadar, private latestTime: typeof latestRadarTime = latestRadarTime,
+    gate?: RequestGate) {
+    this.gate = gate ?? new RequestGate();
+  }
 
-  /** Call often (cheap): the box the field covers, and wall-clock unix seconds. */
-  want(box: Box, nowS: number) {
+  /** Call often (cheap): the box the field covers, wall-clock unix seconds, and the timeline's time. */
+  want(box: Box, nowS: number, simT = nowS) {
     const b = this.box;
     if (!b || b.lon0 !== box.lon0 || b.lat0 !== box.lat0 || b.lon1 !== box.lon1 || b.lat1 !== box.lat1) {
       this.box = { ...box };
       this.reach = boxHasRadar(box.lon0, box.lat0, box.lon1, box.lat1);
-      this.checkedAt = -Infinity;
-      if (this.frame) { this.frame = null; this.version++; }
+      this.cover = null;
+      this.missing.clear();
+      this.pending = new Set();
+      if (this.frames.size) { this.frames.clear(); this.version++; }
     }
-    if (!this.reach || this.busy || nowS - this.checkedAt < this.pollS) return;
-    this.checkedAt = nowS;
-    void this.load(this.box!);
+    if (this.last) {
+      const [s, w] = this.last, dw = nowS - w;
+      // A jump of over an hour in one call is a scrub, not playback.
+      if (Math.abs(simT - s) > 3600) this.rate = 0;
+      else if (dw > 0) this.rate += ((simT - s) / dw - this.rate) * Math.min(1, dw * 2);
+    }
+    this.last = [simT, nowS];
+    if (!this.reach || !this.gate.ready(nowS)) return;
+    if (nowS - this.checkedAt >= this.pollS) {
+      this.checkedAt = nowS;
+      void this.poll(nowS);
+      return;
+    }
+    for (const t of this.wanted(simT, nowS)) {
+      if (this.frames.has(t) || this.pending.has(t) || (this.missing.get(t) ?? -Infinity) > nowS) continue;
+      void this.load(this.box!, t, nowS);
+      return;
+    }
   }
 
-  private async load(box: Box) {
-    this.busy = true;
-    try {
-      const t = await latestRadarTime();
-      if (t === null || (this.frame?.time === t && this.box === box)) return;
-      const f = await fetchRadar(box, this.size, this.size, t);
-      if (f && this.box === box) { this.frame = f; this.version++; }
-    } catch {
-      // Offline, blocked or slow: the forecast stands; try again next poll.
-    } finally {
-      this.busy = false;
+  /** Spacing of the frames asked for: every 5 min while slow, sparser while
+   *  playing fast so playback needs no more than the gate allows (one frame
+   *  per RADAR_GAP_S of wall time), at most 6 h. Past RADAR_BLEND_MAX_S apart
+   *  frames aren't blended: the nearer stands and fades. */
+  step() {
+    const s = Math.ceil((Math.abs(this.rate) * RADAR_GAP_S) / RADAR_STEP_S) * RADAR_STEP_S;
+    return Math.min(6 * 3600, Math.max(RADAR_STEP_S, s));
+  }
+
+  /** Frame times to have for the timeline at simT, most needed first. */
+  wanted(simT: number, nowS: number): number[] {
+    const L = this.latest;
+    if (L === null) return [];
+    // At or past the latest: it stands (radarWeight fades it into the forecast).
+    if (simT >= L) return [L];
+    if (simT < nowS - RADAR_PAST_S) return [];
+    const step = this.step(), a = Math.floor(simT / step) * step, b = Math.min(L, a + step);
+    const out = [a, b], dir = Math.sign(this.rate);
+    // One frame ahead of playback; none when paused.
+    if (dir > 0 && b + step <= L) out.push(b + step);
+    if (dir < 0) out.push(a - step);
+    return out;
+  }
+
+  /** The radar for the timeline at t: the frames either side cross-faded,
+   *  or the nearest (radarWeight fades it by its distance from t). The
+   *  returned frame is reused by the next call. */
+  at(t: number): RadarFrame | null {
+    let lo: RadarFrame | null = null, hi: RadarFrame | null = null;
+    for (const f of this.frames.values()) {
+      if (f.time <= t && (!lo || f.time > lo.time)) lo = f;
+      if (f.time >= t && (!hi || f.time < hi.time)) hi = f;
     }
+    if (!lo || !hi || lo === hi) return lo ?? hi;
+    const gap = hi.time - lo.time, k = (t - lo.time) / gap;
+    if (gap > RADAR_BLEND_MAX_S) return k <= 0.5 ? lo : hi;
+    const n = lo.rain.length;
+    const mix = this.mix?.rain.length === n ? this.mix : (this.mix = { ...lo, rain: new Float32Array(n), spread: new Float32Array(n) });
+    const sl = radarSpread(lo), sh = radarSpread(hi), ms = mix.spread!;
+    for (let i = 0; i < n; i++) {
+      mix.rain[i] = lo.rain[i] + (hi.rain[i] - lo.rain[i]) * k;
+      ms[i] = sl[i] + (sh[i] - sl[i]) * k;
+    }
+    mix.lon0 = lo.lon0; mix.lat0 = lo.lat0; mix.lon1 = lo.lon1; mix.lat1 = lo.lat1;
+    mix.w = lo.w; mix.h = lo.h; mix.cover = lo.cover; mix.time = t;
+    return mix;
+  }
+
+  /** Times held (for tests and the debug overlay). */
+  held() { return [...this.frames.keys()].sort((a, b) => a - b); }
+
+  private async poll(nowS: number) {
+    // Offline, blocked or slow: the gate backs off, and the poll comes round again.
+    const t = await this.gate.run(nowS, () => this.latestTime());
+    if (t !== null) this.latest = t;
+  }
+
+  private async load(box: Box, t: number, nowS: number) {
+    const pending = this.pending;
+    pending.add(t);
+    try {
+      const f = await this.gate.run(nowS, () => this.fetchFrame(box, this.size, this.size, t, this.cover ?? undefined));
+      if (this.box !== box) return;
+      if (!f) { this.missing.set(t, nowS + RETRY_S); return; }
+      this.cover ??= f.cover;
+      this.frames.set(t, f);
+      this.evict();
+      this.version++;
+    } finally {
+      pending.delete(t);
+    }
+  }
+
+  /** Over the cache size: drop the frames furthest from the timeline (never the latest). */
+  private evict() {
+    if (this.frames.size <= CACHE) return;
+    const t = this.last?.[0] ?? 0;
+    const order = [...this.frames.keys()].filter((k) => k !== this.latest).sort((a, b) => Math.abs(b - t) - Math.abs(a - t));
+    for (const k of order.slice(0, this.frames.size - CACHE)) this.frames.delete(k);
   }
 }
