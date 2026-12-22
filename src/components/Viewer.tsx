@@ -283,6 +283,9 @@ function attachWorld(engine: Engine, world: World, on: {
   scene.onRender = () => {
     labels.place();
     deck.enabled = clouds.enabled;
+    // Sandbox weather (Clear skies, Storm…) overrides the live clouds too.
+    deck.sim = engine.sim.weather;
+    clouds.hidden = engine.sim.weather?.cloud !== undefined;
     clouds.update();
     deck.update(engine.qualityRung);
     detail.update();
@@ -899,9 +902,9 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
     { label: 'King tide', apply: () => engine()?.setSim({ tide: s.datums.mhhw + 0.45 }) },
   ] : [];
   const weatherPresets = [
-    { label: 'Clear skies', apply: () => engine()?.setSimWeather({ cloud: 0, rainMm: 0, visKm: 40 }) },
-    { label: 'Sea fog', apply: () => engine()?.setSimWeather({ cloud: 0.9, rainMm: 0, windMs: 2, visKm: 1.5 }) },
-    { label: 'Storm', apply: () => engine()?.setSimWeather({ cloud: 1, rainMm: 8, windMs: 20, visKm: 4 }) },
+    { label: 'Clear skies', apply: () => engine()?.setSimWeather({ cloud: 0, rainMm: 0, visKm: 40, humidityPct: 40 }) },
+    { label: 'Sea fog', apply: () => engine()?.setSimWeather({ cloud: 0.9, rainMm: 0, windMs: 2, visKm: 1.5, humidityPct: 97 }) },
+    { label: 'Storm', apply: () => engine()?.setSimWeather({ cloud: 1, rainMm: 8, windMs: 20, visKm: 4, humidityPct: 95 }) },
   ];
   // While flying, only the mode switch and the flight instruments show.
   const chrome = !chromeHidden && !flying;
