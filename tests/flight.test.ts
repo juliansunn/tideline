@@ -59,6 +59,31 @@ describe('flight', () => {
     }
   });
 
+  it('F on the unicorn toots: a sound, a push, and puffs that clear; other craft just slow down', () => {
+    const keys: Record<string, (e: unknown) => void> = {};
+    const add = vi.spyOn(window, 'addEventListener').mockImplementation(((k: string, f: (e: unknown) => void) => { keys[k] = f; }) as never);
+    const press = () => keys.keydown({ code: 'KeyF', key: 'f', timeStamp: 0, target: {}, preventDefault() {} });
+    for (const id of ['unicorn', 'dragon'] as const) {
+      const a = new Aircraft(world()), puffs = (a as unknown as { puffs: { count: number } }).puffs;
+      const heard = vi.fn();
+      a.onToot = heard;
+      a.setCraft(id);
+      a.start();
+      const v = a.state().knots;
+      press();
+      a.update(1 / 60);
+      const toots = id === 'unicorn';
+      expect(heard, id).toHaveBeenCalledTimes(toots ? 1 : 0);
+      expect(a.state().knots > v + 5, id).toBe(toots);
+      fly(a, 0.5);
+      expect(puffs.count > 10, id).toBe(toots);
+      fly(a, 3);
+      expect(puffs.count, id).toBe(0);
+      if (!toots) expect(a.state().knots).toBeLessThan(v);
+    }
+    add.mockRestore();
+  });
+
   it('a level, gentle touchdown lands, rolls to a stop, and takes off again', () => {
     const a = new Aircraft(world());
     a.start();
