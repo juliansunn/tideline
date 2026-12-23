@@ -15,7 +15,7 @@ import { CloudDeck } from '@/sim/cloudDeck';
 import { Detail } from '@/sim/detail';
 import { CloseUp } from '@/sim/closeup';
 import { Chimes } from '@/lib/chimes';
-import { StarTrailPlay } from './StarTrailPlay';
+import { PlayMenu } from './PlayMenu';
 import { Aircraft, type FlightState } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
 import { Traffic } from '@/sim/traffic';
@@ -750,7 +750,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
     if (p.active) { p.stop(); setFlying(false); }
     else { ses.stopFlight(); p.start(); setFlying(true); setDrawerOpen(false); }
   };
-  /** Star Trail, the game for little pilots, is being played: it has the whole screen. */
+  /** A game is being picked or played (PlayMenu): it has the whole screen. */
   const [starTrail, setStarTrail] = useState(false);
   const playStars = (on: boolean) => {
     const ses = sessionRef.current;
@@ -922,7 +922,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
           <div className="modes" role="group" aria-label="Mode">
             <button type="button" aria-pressed={!flying} title="Move around the world" onClick={() => flying && toggleFlight()}>Explore</button>
             <button type="button" aria-pressed={flying} title="Fly a small plane from here" onClick={() => !flying && toggleFlight()}>✈ Fly</button>
-            <button type="button" aria-pressed={false} disabled={!viewReady} title="Star Trail: a flying game for little kids" onClick={() => playStars(true)}>★ Play</button>
+            <button type="button" aria-pressed={false} disabled={!viewReady} title="Flying games, for all ages" onClick={() => playStars(true)}>★ Play</button>
           </div>
           {!flying && <div ref={setAlertSlot} style={{ display: 'contents' }} />}
         </div>
@@ -931,7 +931,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         where={() => ({ lat: posRef.current[0], lon: posRef.current[1], distance: engineRef.current?.scene.camera.distance ?? 5000 })}
         goTo={(la, lo, d) => sessionRef.current?.goTo(la, lo, d)} />
 
-      {starTrail && sessionRef.current && <StarTrailPlay engineRef={engineRef} plane={sessionRef.current.plane} where={() => posRef.current} onExit={() => playStars(false)} />}
+      {starTrail && sessionRef.current && <PlayMenu engineRef={engineRef} plane={sessionRef.current.plane} where={() => posRef.current} onExit={() => playStars(false)} />}
       {flying && !starTrail && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
       <AwayPause engineRef={engineRef} flying={flying} ready={viewReady} />
 

@@ -4,24 +4,12 @@ import { useEffect, useRef, useState } from 'react';
 import type { Aircraft } from '@/sim/aircraft';
 import { craftSpec, type CraftId } from '@/sim/craft';
 import type { Engine } from '@/sim/engine';
-import { sunPosition } from '@/sim/sky';
 import { ROUND, StarTrail } from '@/sim/starTrail';
 import { Chimes } from '@/lib/chimes';
+import { usePlayWorld } from './playWorld';
 
 /** The rides offered: few, and friendly. */
 const RIDES: CraftId[] = ['unicorn', 'dragon', 'roc', 'saucer'];
-/** Sun height (degrees) that's bright enough to play in. */
-const BRIGHT = 12;
-
-/** The nearest bright moment: now if it's day, else when the sun is highest within half a day. */
-function daylight(t: number, lat: number, lon: number) {
-  const alt = (at: number) => sunPosition(at, lat, lon).alt;
-  if (alt(t) >= BRIGHT) return t;
-  let best = t;
-  for (let h = -12; h <= 12; h += 0.5) if (alt(t + h * 3600) > alt(best)) best = t + h * 3600;
-  return best;
-}
-
 /**
  * Star Trail (sim/starTrail.ts) for a small child: pick a picture, then touch
  * where you want to go, or use the arrow keys. Nothing on screen needs
@@ -43,27 +31,7 @@ export function StarTrailPlay({ engineRef, plane, where, onExit }: {
   const trail = useRef<StarTrail | null>(null);
   const hold = useRef<number | null>(null);
 
-  // A sunny day to play in, and afterwards the time, weather, ride and view there were.
-  useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const was = { t: engine.t, mode: engine.mode, weather: engine.sim.weather, craft: plane.craft, view: plane.view };
-    engine.setTime(daylight(engine.t, ...where()));
-    engine.setSimWeather({ cloud: 0.15, rainMm: 0, windMs: 3, visKm: 40 });
-    plane.view = 'chase';
-    return () => {
-      if (engineRef.current !== engine) return; // the world has gone
-      plane.setCraft(was.craft);
-      plane.view = was.view;
-      engine.setSim({ weather: was.weather });
-      if (was.mode === 'live') engine.goLive();
-      else {
-        engine.setTime(was.t);
-        if (was.mode === 'playing') engine.togglePlay();
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  usePlayWorld(engineRef, plane, where);
 
   // The game itself, from the first ride picked.
   useEffect(() => {

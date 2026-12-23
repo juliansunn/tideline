@@ -14,7 +14,7 @@
 import * as THREE from 'three';
 import { COMMON } from './shaders';
 import type { Scene } from './scene';
-import { KIND, craftSpec, loadCraft, type CraftId, type CraftModel } from './craft';
+import { KIND, craftSpec, loadCraft, type CraftId, type CraftModel, type CraftSpec } from './craft';
 import { Cockpit } from './cockpit';
 import { Toot } from './toot';
 import type { Hit } from './solids';
@@ -176,6 +176,10 @@ const KEYS = new Set([...Array.from({ length: 10 }, (_, i) => `Digit${i}`), 'Key
 export type EasyFlight = { x: number; y: number; aim: { x: number; y: number; z: number } | null };
 /** Easy flight: height kept over the ground ahead, the most it can climb above that, and seconds let go before it steers itself. */
 const EASY_CLEAR = 60, EASY_TOP = 300, EASY_IDLE = 1.5;
+/** Somewhere to put the craft: y is the drawn height. */
+export type Spot = { lon: number; lat: number; y: number; heading: number };
+/** Boost that runs out (the games): a full tank lasts this long (s). */
+const BOOST_S = 5;
 const EASY_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 
 export class Aircraft {
@@ -209,6 +213,13 @@ export class Aircraft {
   /** Set: anyone can fly it. Up is up, it keeps clear of the ground by itself, and nothing is a crash. */
   easy: EasyFlight | null = null;
   private easyIdle = 0;
+  /** For the games (sim/games): a craft's numbers changed, so every ride is a fair pick; boost from a tank (0..1) instead of for free;
+   *  where a crash puts it back, and how soon (s); and who to tell of one. All off outside them (endGame). */
+  tune: ((s: CraftSpec) => CraftSpec) | null = null;
+  boost: { fuel: number; on: boolean } | null = null;
+  respawn: (() => Spot) | null = null;
+  crashS = CRASH_S;
+  onCrash: (() => void) | null = null;
   /** The unicorn's rainbow toot (F), and who to tell, for the sound. */
   private puffs: Toot;
   onToot: (() => void) | null = null;
@@ -295,7 +306,7 @@ export class Aircraft {
   /** Swap the ride (mid-flight too: it carries on at the new one's cruise). */
   setCraft(id: CraftId) {
     const fm = this.fm;
-    fm.spec = craftSpec(id);
+    fm.spec = this.tune ? this.tune(craftSpec(id)) : craftSpec(id);
     fm.hold = null;
     fm.warp = false;
     this.cheat = '';
@@ -405,7 +416,7 @@ export class Aircraft {
       return;
     }
     // ZOOM uses no flight keys, so entering it never steers the saucer.
-    if (this.craft === 'saucer' && !this.onGround && this.crashT < 0 && !e.repeat) {
+    if (this.craft === 'saucer' && !this.boost && !this.onGround && this.crashT < 0 && !e.repeat) {
       if (e.timeStamp - this.lastLetter > 1500) this.cheat = '';
       this.lastLetter = e.timeStamp;
       this.cheat = (this.cheat + e.key.toLowerCase()).slice(-4);
@@ -448,6 +459,42 @@ export class Aircraft {
     this.holdSet = false;
   }
 
+  /** Boost asked for, and some to be had. */
+  get boosting() {
+    return this.boost ? this.boost.on && this.boost.fuel > 0 : !this.easy && this.keys.has('Space');
+  }
+
+  private burn(dt: number) {
+    const on = this.boosting;
+    if (on && this.boost) this.boost.fuel = Math.max(0, this.boost.fuel - dt / BOOST_S);
+    return on;
+  }
+
+  /** Put it somewhere, flying straight and level. */
+  place(p: Spot) {
+    const s = this.scene;
+    this.lon = p.lon;
+    this.lat = p.lat;
+    this.y = p.y;
+    this.fm.reset(p.heading);
+    this.crashT = -1;
+    this.struck = null;
+    this.trail = [];
+    this.onGround = this.onRoof = false;
+    this.exagSeen = s.exag;
+    this.fm.attitude(this.q);
+    this.camYaw = p.heading;
+    s.camera.distance = this.spec.cam;
+  }
+
+  /** A game is over: the ordinary rules again. */
+  endGame() {
+    this.endEasy();
+    this.boost = this.respawn = this.onCrash = this.onToot = null;
+    this.crashS = CRASH_S;
+    if (this.tune) { this.tune = null; this.setCraft(this.craft); }
+  }
+
   get canToot() {
     return this.craft === 'unicorn';
   }
@@ -479,7 +526,7 @@ export class Aircraft {
     else if (this.crashT >= 0) {
       this.crashT += dt;
       this.climb = 0;
-      if (this.crashT > CRASH_S) this.again();
+      if (this.crashT > this.crashS) this.again();
     } else {
       const prevY = this.y;
       // Small steps, so it flies the same at any frame rate.
@@ -527,7 +574,7 @@ export class Aircraft {
 
     const n = Math.ceil(dt / 0.0168), h = dt / n;
     for (let i = 0; i < n; i++) {
-      fm.step(h, { pitch: 0, roll: 0, yaw: 0 }, false, null);
+      fm.step(h, { pitch: 0, roll: 0, yaw: 0 }, this.burn(h), null);
       x -= Math.sin(fm.heading) * fm.along * h;
       z -= Math.cos(fm.heading) * fm.along * h;
       this.y += fm.rise * h;
@@ -552,7 +599,7 @@ export class Aircraft {
   /** Where it is (local metres, drawn height), which way it's heading, and how fast. */
   where() {
     const [x, z] = this.scene.farField!.toLocal(this.lon, this.lat);
-    return { x, y: this.y, z, heading: this.fm.heading, speed: this.fm.speed };
+    return { x, y: this.y, z, heading: this.fm.heading, speed: this.fm.speed, gamma: this.fm.gamma, bank: this.fm.bank, down: this.crashT >= 0, onGround: this.onGround };
   }
 
   /** The surface under a local point: height (drawn units) and whether it's water. */
@@ -606,7 +653,9 @@ export class Aircraft {
   private step(dt: number) {
     const far = this.scene.farField!, fm = this.fm, sp = fm.spec, hover = fm.hovers;
     const lo = this.minSpeed();
-    fm.speedT = clamp(fm.speedT + this.axis(['KeyF'], ['ShiftLeft', 'ShiftRight', 'KeyR']) * dt * (sp.max - lo) / 3, lo, sp.max);
+    // (In a game speed is what boost is for.)
+    if (this.boost) fm.speedT = sp.cruise;
+    else fm.speedT = clamp(fm.speedT + this.axis(['KeyF'], ['ShiftLeft', 'ShiftRight', 'KeyR']) * dt * (sp.max - lo) / 3, lo, sp.max);
     const [x, z] = far.toLocal(this.lon, this.lat);
     // W / ↑ push the nose down, S / ↓ pull it up (as does the touch stick, pulled back).
     const stick = {
@@ -619,7 +668,7 @@ export class Aircraft {
       if (!touched) this.holdSet = true;
       else if (this.holdSet) fm.hold = null;
     }
-    fm.step(dt, stick, this.keys.has('Space'), this.onGround ? this.slope : null);
+    fm.step(dt, stick, this.burn(dt), this.onGround ? this.slope : null);
     const h = fm.along, fx = -Math.sin(fm.heading), fz = -Math.cos(fm.heading);
     const nx = x + fx * h * dt, nz = z + fz * h * dt, gear = this.gear();
     // Sharper ground loaded in above us: not something we flew into.
@@ -644,7 +693,8 @@ export class Aircraft {
       if (this.y <= ground) {
         const face = Math.max(slope, (below.h - this.floor(nx - fx * 30, nz - fz * 30, wheels).h) / 30);
         const into = face * h - fm.rise; // how fast the ground and the craft meet
-        if ((below.water && !sp.water) || into > (hover ? LAND_HOVER : LAND) || Math.abs(fm.bank) > LAND_BANK) { this.crash(); return; }
+        // (No landing in the middle of a game: it's a crash, and straight back in.)
+        if (this.respawn || (below.water && !sp.water) || into > (hover ? LAND_HOVER : LAND) || Math.abs(fm.bank) > LAND_BANK) { this.crash(); return; }
         this.y = ground;
         this.onGround = true;
         fm.settle();
@@ -672,6 +722,7 @@ export class Aircraft {
     this.struck = into;
     this.crashT = 0;
     this.fm.halt();
+    this.onCrash?.();
   }
 
   /** A height to start at: 300 m over the highest ground in the first 5 km. */
@@ -684,6 +735,11 @@ export class Aircraft {
   /** Back in the air after a crash: where it was some seconds before, high enough to clear what's ahead. */
   private again() {
     const s = this.scene, far = s.farField!, p = this.trail[0];
+    if (this.respawn) {
+      this.place(this.respawn());
+      s.rig.easeFromHere(500);
+      return;
+    }
     if (p) { this.lon = p.lon; this.lat = p.lat; }
     this.fm.reset(p?.heading ?? this.fm.heading);
     const [x, z] = far.toLocal(this.lon, this.lat);
@@ -700,7 +756,7 @@ export class Aircraft {
   /** Propellers turn, the saucer spins, wings flap harder when climbing or speeding up. */
   private animate(dt: number) {
     const fm = this.fm, sp = fm.spec;
-    const effort = fm.warp ? 1 : clamp(0.3 + (fm.gamma / Math.max(0.05, sp.gamma)) * 0.7 + (fm.speedT - fm.speed) / 8 + (this.keys.has('Space') ? 0.6 : 0), 0, 1);
+    const effort = fm.warp ? 1 : clamp(0.3 + (fm.gamma / Math.max(0.05, sp.gamma)) * 0.7 + (fm.speedT - fm.speed) / 8 + (this.boosting ? 0.6 : 0), 0, 1);
     this.prop = (this.prop + dt * (10 + effort * 55)) % (Math.PI * 2);
     // Rotors: a helicopter's always turn (fast enough to read as a blur); an air
     // taxi's lift rotors spin down to a stop once its wing carries it.
@@ -778,7 +834,7 @@ export class Aircraft {
       if (dash && !s.rig.easing) {
         this.cockpit?.update(dt, eye, this.seat, {
           ...this.state(), bank: fm.bank, pitch: Math.asin(clamp(fwd.y, -1, 1)), turn: fm.turn,
-          shake: this.onGround ? clamp(fm.speed / 20, 0, 1) : this.keys.has('Space') ? 0.6 : 0.12,
+          shake: this.onGround ? clamp(fm.speed / 20, 0, 1) : this.boosting ? 0.6 : 0.12,
         });
       } else this.cockpit?.hide();
     } else {
