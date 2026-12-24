@@ -11,7 +11,7 @@ npm install
 npm run dev                       # http://localhost:3000
 ```
 
-Needs Node 22.18 or later. No API keys.
+Needs Node 22.18 or later. No API keys needed.
 
 `/` opens the world where you last were (Santa Cruz the first time).
 `/explore/<lat>,<lon>` opens it anywhere in the US: coast or inland.
@@ -143,6 +143,23 @@ errors, blank screens or under 30 fps.
   the bay outside it. First-arrival fast marching approximates diffraction.
 - No storm surge, river flow or sand movement. Not for navigation or safety
   decisions.
+
+## Live planes and their limit
+
+[adsb.lol](https://www.adsb.lol/docs/open-data/api/) allows 500 requests a day per
+IP address. Tideline asks about every 30 seconds, sooner when you travel, so one
+person gets around four hours. At the limit the planes rest until it resets.
+Running it locally counts against your own address, not anyone else's.
+
+A public site's visitors share its server's addresses, so get a
+[free key](https://www.adsb.lol/mmb) (1,000 a day through the request form; more if
+you feed them data) and set it on the server, or in `.env.local`:
+
+```
+ADSB_LOL_KEY=your-key
+```
+
+It is optional, and never sent to the browser.
 
 ## Deploy
 

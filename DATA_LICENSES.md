@@ -55,7 +55,7 @@ should run its own copies or pay for a plan.
 | [Nominatim](https://operations.osmfoundation.org/policies/nominatim/) | Search when Photon is down | At most 1 request a second, no autocomplete, identify your app, cache results |
 | [Open-Meteo](https://open-meteo.com/en/terms) | Forecasts | CC BY 4.0 with a visible link; free API is **non-commercial**, under 10,000 calls a day |
 | [EOX](https://cloudless.eox.at/documentation/license) | Satellite imagery | CC BY-NC-SA 4.0: **non-commercial** |
-| [adsb.lol](https://www.adsb.lol/docs/open-data/api/) | Live aircraft | ODbL; 500 requests a day per IP address without a key |
+| [adsb.lol](https://www.adsb.lol/docs/open-data/api/) | Live aircraft | ODbL; 500 requests a day per IP address, or per key (`ADSB_LOL_KEY`) at its own limit |
 | [adsbdb](https://github.com/mrjackwills/adsbdb) | Aircraft and route details | Its route data may not be copied into other databases without permission |
 | USGS, NOAA, NWS, NASA GIBS, USFS/MRLC | Imagery, elevation, tides, buoys, alerts, clouds, tree cover | US government data; please credit |
 | [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/) | Rain radar | Shared service: keep the request limits in `src/data/radar.ts` |

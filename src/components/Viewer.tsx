@@ -209,7 +209,7 @@ const LAYER_NAMES: Array<[LayerKey, string, string]> = [
   ['clouds', 'Live clouds', 'Clouds and rain from the forecast around you (Open-Meteo); satellite clouds (GOES-West) from high up'],
   ['detail', 'Buildings and trees', '3D buildings and trees, close up'],
   ['roads', 'Road traffic', 'Cars and trucks on the mapped roads, and ferries, boats and ships in harbour, as busy as they usually are at this hour, weekday and weather (a prediction from typical patterns and timetables, not live data); follows the timeline'],
-  ['traffic', 'Live planes', 'Aircraft from ADS-B (adsb.lol, ODbL), a few seconds behind real time'],
+  ['traffic', 'Live planes', 'Aircraft from ADS-B (adsb.lol, ODbL), updated about every 30 seconds and carried on in between'],
 ];
 /** What road traffic is drawn like now: the typical level for the local hour. */
 function roadNote(t: number, tz: string | undefined) {
@@ -220,6 +220,8 @@ function roadNote(t: number, tz: string | undefined) {
   const say = (cls: 'motorway' | 'primary') => { const d = demand(cls, hour, day); return d.volume === 'almost none' ? 'almost empty' : `${d.volume}, ${SPEED[d.level]}`; };
   return `Typical for ${when}: freeways ${say('motorway')}; main roads ${say('primary')}`;
 }
+const planesRestNote = (until: number) =>
+  `Live planes are resting: their free data source has reached its request limit. Back around ${new Date(until).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}, your time.`;
 /** What the UI drives in a running world: its layers, the aircraft and camera flights. */
 type Session = {
   deck: CloudDeck;
@@ -776,6 +778,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
     window.addEventListener('keydown', esc);
     return () => window.removeEventListener('keydown', esc);
   }, [flying, starTrail]);
+  /** Live planes have used up adsb.lol's limit: when it resets (unix ms). */
+  const [planesRest, setPlanesRest] = useState<number | null>(null);
   const [highlight, setHighlight] = useState(false);
   const highlightRef = useRef(highlight);
   highlightRef.current = highlight;
@@ -840,6 +844,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       engine.onVolumetric = (on) => sessionRef.current?.deck.setVolumetric(on);
       sessionRef.current.deck.setVolumetric(engine.volumetric);
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
+      // A wait under a minute passes before anyone would notice.
+      sessionRef.current.layers.traffic.onRest = (until) => setPlanesRest(until && until - Date.now() > 60_000 ? until : null);
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads, __tlDeck: sessionRef.current.deck, __tlPresence: pagePresence() });
       // Everything below is optional and arrives after first paint.
       void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
@@ -951,6 +957,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
               <span ref={headingRef} className="compass-deg" />
               {s?.simulated && <span className="badge sim">WHAT-IF</span>}
               {stream && conditions && !s?.simulated && <span className="loading">{conditions}</span>}
+              {planesRest && layerOn.traffic && <span className="planes-rest" title={planesRestNote(planesRest)}>Planes resting</span>}
               {loading && <span className="loading" title="Loading map detail">{tiles}</span>}
             </span>
           </div>
@@ -1060,6 +1067,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
                   <input type="checkbox" checked={layerOn[k]} onChange={() => toggleLayer(k)} /> {label}
                 </label>
                 {k === 'roads' && layerOn.roads && s && <p className="check-note">{roadNote(s.t, engine()?.timeZone)}</p>}
+                {k === 'traffic' && layerOn.traffic && planesRest && <p className="check-note">{planesRestNote(planesRest)}</p>}
                 {k === 'traffic' && layerOn.traffic && (
                   <label className="check sub" title="Draw planes larger, each in a ring, so they're easy to spot">
                     <input type="checkbox" checked={highlight} onChange={toggleHighlight} /> Highlight planes
