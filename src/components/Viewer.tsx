@@ -362,7 +362,7 @@ function attachWorld(engine: Engine, world: World, on: {
   offs.push(engine.every(250, () => {
     // High up the window stays put (the horizon rings carry the view); once
     // back down it jumps to wherever the camera is now, however far.
-    if (scene.camera.distance > Scene.STREAM_MAX) return;
+    if (scene.camera.distance > Scene.STREAM_MAX) { scene.readyToShift(0, 0); return; }
     const t = scene.camera.target;
     const ext = scene.extent;
     const fx = t[0] / ext[0], fz = t[2] / ext[1];
@@ -370,6 +370,7 @@ function attachWorld(engine: Engine, world: World, on: {
     const tiles = (f: number) => (f < 1 / 3 - m || f > 2 / 3 + m ? Math.floor(f * 3) - 1 : 0);
     const di = tiles(fx);
     const dj = -tiles(fz);
+    if (!scene.readyToShift(di, dj)) return; // the tiles left behind fade out first
     if (!world.shift(di, dj)) return;
     engine.shiftWorld(di, dj, world.tileM, world.bbox());
     scene.setTileReady(world.tileReady(), true, [di, dj]);
