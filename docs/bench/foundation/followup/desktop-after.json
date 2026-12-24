@@ -1,0 +1,1447 @@
+{
+  "mode": "default",
+  "version": "159.0.8154.113",
+  "viewport": {
+    "width": 960,
+    "height": 600
+  },
+  "route": [
+    [
+      "west",
+      36.9517,
+      -122.0368,
+      52,
+      110,
+      40
+    ],
+    [
+      "point",
+      36.9497,
+      -122.0304,
+      38,
+      113,
+      55
+    ],
+    [
+      "ocean",
+      36.947,
+      -122.023,
+      13,
+      54,
+      80
+    ],
+    [
+      "wharf",
+      36.9549,
+      -122.0169,
+      36,
+      346,
+      40
+    ],
+    [
+      "downtown",
+      36.9702,
+      -122.0258,
+      84,
+      345,
+      55
+    ],
+    [
+      "forest",
+      36.9968,
+      -122.057,
+      355,
+      330,
+      80
+    ],
+    [
+      "return",
+      36.9517,
+      -122.0368,
+      52,
+      110,
+      40
+    ]
+  ],
+  "errors": [],
+  "failures": {
+    "127.0.0.1 404": 2,
+    "api.weather.gov 404": 1,
+    "127.0.0.1 net::ERR_ABORTED": 8,
+    "overpass-api.de net::ERR_ABORTED": 1,
+    "overpass-api.de 502": 2
+  },
+  "samples": [
+    {
+      "name": "explore",
+      "start": {
+        "loaded": 0,
+        "refining": 0,
+        "detail": 0,
+        "solidTiles": 0,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 7,
+        "refining": 7,
+        "detail": 0,
+        "solidTiles": 0,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 150,
+          "ms": 117,
+          "cpu": 10.6,
+          "detailCommits": 0,
+          "triangles": 482520
+        },
+        {
+          "at": 217,
+          "ms": 50,
+          "cpu": 11.3,
+          "detailCommits": 0,
+          "triangles": 482520
+        },
+        {
+          "at": 600,
+          "ms": 200,
+          "cpu": 19.5,
+          "detailCommits": 0,
+          "triangles": 487004
+        },
+        {
+          "at": 700,
+          "ms": 100,
+          "cpu": 9.3,
+          "detailCommits": 0,
+          "triangles": 487004
+        },
+        {
+          "at": 1133,
+          "ms": 67,
+          "cpu": 6.2,
+          "detailCommits": 0,
+          "triangles": 487082
+        },
+        {
+          "at": 1400,
+          "ms": 183,
+          "cpu": 44.2,
+          "detailCommits": 0,
+          "triangles": 487082
+        },
+        {
+          "at": 1617,
+          "ms": 217,
+          "cpu": 4.8,
+          "detailCommits": 0,
+          "triangles": 402747
+        },
+        {
+          "at": 1800,
+          "ms": 83,
+          "cpu": 3.9,
+          "detailCommits": 0,
+          "triangles": 402747
+        },
+        {
+          "at": 2783,
+          "ms": 967,
+          "cpu": 129.3,
+          "detailCommits": 0,
+          "triangles": 628801
+        },
+        {
+          "at": 3167,
+          "ms": 383,
+          "cpu": 30.4,
+          "detailCommits": 0,
+          "triangles": 1086851
+        },
+        {
+          "at": 3483,
+          "ms": 317,
+          "cpu": 7.1,
+          "detailCommits": 0,
+          "triangles": 628762
+        },
+        {
+          "at": 3567,
+          "ms": 83,
+          "cpu": 8,
+          "detailCommits": 0,
+          "triangles": 1086851
+        },
+        {
+          "at": 3617,
+          "ms": 50,
+          "cpu": 22.1,
+          "detailCommits": 0,
+          "triangles": 628762
+        },
+        {
+          "at": 3900,
+          "ms": 167,
+          "cpu": 669,
+          "detailCommits": 0,
+          "triangles": 1104453
+        },
+        {
+          "at": 4733,
+          "ms": 833,
+          "cpu": 12.5,
+          "detailCommits": 0,
+          "triangles": 646362
+        },
+        {
+          "at": 4883,
+          "ms": 150,
+          "cpu": 38.5,
+          "detailCommits": 0,
+          "triangles": 940476
+        },
+        {
+          "at": 5066,
+          "ms": 183,
+          "cpu": 230,
+          "detailCommits": 0,
+          "triangles": 646364
+        },
+        {
+          "at": 5466,
+          "ms": 400,
+          "cpu": 6,
+          "detailCommits": 0,
+          "triangles": 1104451
+        },
+        {
+          "at": 5567,
+          "ms": 100,
+          "cpu": 4.7,
+          "detailCommits": 0,
+          "triangles": 482387
+        },
+        {
+          "at": 5650,
+          "ms": 83,
+          "cpu": 6,
+          "detailCommits": 0,
+          "triangles": 1104451
+        },
+        {
+          "at": 5783,
+          "ms": 100,
+          "cpu": 5.2,
+          "detailCommits": 0,
+          "triangles": 1104451
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.4,
+      "cappedMs": 2917,
+      "n": 73,
+      "ms": [
+        33.2,
+        383.3,
+        966.6,
+        966.6
+      ],
+      "stalls": [
+        21,
+        13
+      ],
+      "calls": 207,
+      "tris": 487004,
+      "geometries": 93,
+      "textures": 36,
+      "heapMB": 248.047934,
+      "exag": 2,
+      "crashed": false
+    },
+    {
+      "name": "west",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 23,
+        "solidTiles": 16,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 25,
+        "solidTiles": 17,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 1483,
+          "ms": 1483,
+          "cpu": 255.9,
+          "detailCommits": 1,
+          "triangles": 5856202
+        },
+        {
+          "at": 2183,
+          "ms": 700,
+          "cpu": 77.1,
+          "detailCommits": 1,
+          "triangles": 5725857
+        },
+        {
+          "at": 2517,
+          "ms": 333,
+          "cpu": 1109.2,
+          "detailCommits": 1,
+          "triangles": 5729059
+        },
+        {
+          "at": 3683,
+          "ms": 1167,
+          "cpu": 59,
+          "detailCommits": 1,
+          "triangles": 5727457
+        },
+        {
+          "at": 3850,
+          "ms": 167,
+          "cpu": 163.5,
+          "detailCommits": 1,
+          "triangles": 5725857
+        },
+        {
+          "at": 4600,
+          "ms": 750,
+          "cpu": 82.3,
+          "detailCommits": 1,
+          "triangles": 5727457
+        },
+        {
+          "at": 4983,
+          "ms": 383,
+          "cpu": 92.1,
+          "detailCommits": 0,
+          "triangles": 5727457
+        },
+        {
+          "at": 5633,
+          "ms": 650,
+          "cpu": 147.4,
+          "detailCommits": 0,
+          "triangles": 5727577
+        },
+        {
+          "at": 6016,
+          "ms": 383,
+          "cpu": 116.7,
+          "detailCommits": 0,
+          "triangles": 5727457
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.299999999999,
+      "cappedMs": 5116,
+      "n": 9,
+      "ms": [
+        649.9,
+        1483.2,
+        1483.2,
+        1483.2
+      ],
+      "stalls": [
+        9,
+        9
+      ],
+      "calls": 357,
+      "tris": 5727457,
+      "geometries": 220,
+      "textures": 47,
+      "heapMB": 630.696814,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 77.75999999999999,
+        "altFt": 170.612,
+        "aglFt": 163.48337130000002,
+        "throttle": 0.18032786885245897,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.95158914856752,
+        "lon": -122.03641894394391,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    },
+    {
+      "name": "point",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 27,
+        "solidTiles": 18,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 1050,
+          "ms": 1050,
+          "cpu": 181.9,
+          "detailCommits": 0,
+          "triangles": 4285452
+        },
+        {
+          "at": 1550,
+          "ms": 500,
+          "cpu": 71.8,
+          "detailCommits": 1,
+          "triangles": 4414197
+        },
+        {
+          "at": 1717,
+          "ms": 167,
+          "cpu": 17.8,
+          "detailCommits": 0,
+          "triangles": 4287052
+        },
+        {
+          "at": 2167,
+          "ms": 150,
+          "cpu": 73,
+          "detailCommits": 1,
+          "triangles": 3727842
+        },
+        {
+          "at": 2267,
+          "ms": 100,
+          "cpu": 11.8,
+          "detailCommits": 1,
+          "triangles": 3856635
+        },
+        {
+          "at": 2383,
+          "ms": 67,
+          "cpu": 11.9,
+          "detailCommits": 1,
+          "triangles": 3856635
+        },
+        {
+          "at": 2583,
+          "ms": 83,
+          "cpu": 8.8,
+          "detailCommits": 0,
+          "triangles": 3854795
+        },
+        {
+          "at": 2817,
+          "ms": 83,
+          "cpu": 14.5,
+          "detailCommits": 0,
+          "triangles": 3743882
+        },
+        {
+          "at": 3017,
+          "ms": 67,
+          "cpu": 33.7,
+          "detailCommits": 0,
+          "triangles": 3872627
+        },
+        {
+          "at": 3217,
+          "ms": 67,
+          "cpu": 57,
+          "detailCommits": 0,
+          "triangles": 3745362
+        },
+        {
+          "at": 3283,
+          "ms": 67,
+          "cpu": 106.9,
+          "detailCommits": 0,
+          "triangles": 3874107
+        },
+        {
+          "at": 3600,
+          "ms": 317,
+          "cpu": 26.6,
+          "detailCommits": 0,
+          "triangles": 3745362
+        },
+        {
+          "at": 3667,
+          "ms": 67,
+          "cpu": 12.2,
+          "detailCommits": 0,
+          "triangles": 3874155
+        },
+        {
+          "at": 3967,
+          "ms": 283,
+          "cpu": 86.2,
+          "detailCommits": 0,
+          "triangles": 3874287
+        },
+        {
+          "at": 4517,
+          "ms": 550,
+          "cpu": 45,
+          "detailCommits": 0,
+          "triangles": 3745422
+        },
+        {
+          "at": 4617,
+          "ms": 100,
+          "cpu": 21.5,
+          "detailCommits": 0,
+          "triangles": 3874167
+        },
+        {
+          "at": 4683,
+          "ms": 67,
+          "cpu": 74,
+          "detailCommits": 0,
+          "triangles": 3743822
+        },
+        {
+          "at": 4767,
+          "ms": 83,
+          "cpu": 187.2,
+          "detailCommits": 1,
+          "triangles": 3872447
+        },
+        {
+          "at": 5017,
+          "ms": 250,
+          "cpu": 8.2,
+          "detailCommits": 1,
+          "triangles": 3743702
+        },
+        {
+          "at": 5483,
+          "ms": 417,
+          "cpu": 242.7,
+          "detailCommits": 0,
+          "triangles": 3874047
+        },
+        {
+          "at": 5750,
+          "ms": 267,
+          "cpu": 17.4,
+          "detailCommits": 1,
+          "triangles": 3745302
+        },
+        {
+          "at": 5850,
+          "ms": 100,
+          "cpu": 4.4,
+          "detailCommits": 1,
+          "triangles": 3874059
+        },
+        {
+          "at": 6167,
+          "ms": 233,
+          "cpu": 10.5,
+          "detailCommits": 1,
+          "triangles": 3917742
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6166.5,
+      "cappedMs": 3083,
+      "n": 73,
+      "ms": [
+        16.7,
+        416.6,
+        1050,
+        1050
+      ],
+      "stalls": [
+        23,
+        11
+      ],
+      "calls": 354,
+      "tris": 3856635,
+      "geometries": 225,
+      "textures": 48,
+      "heapMB": 776.256547,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 106.92,
+        "altFt": 124.67800000000001,
+        "aglFt": 117.5493713,
+        "throttle": 0.48770491803278687,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.94910347380141,
+        "lon": -122.02864170791788,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    },
+    {
+      "name": "ocean",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 183,
+          "ms": 150,
+          "cpu": 84.3,
+          "detailCommits": 1,
+          "triangles": 4181262
+        },
+        {
+          "at": 317,
+          "ms": 133,
+          "cpu": 281.9,
+          "detailCommits": 1,
+          "triangles": 4175806
+        },
+        {
+          "at": 833,
+          "ms": 517,
+          "cpu": 95.5,
+          "detailCommits": 0,
+          "triangles": 4176472
+        },
+        {
+          "at": 1050,
+          "ms": 217,
+          "cpu": 97.3,
+          "detailCommits": 1,
+          "triangles": 4254082
+        },
+        {
+          "at": 1300,
+          "ms": 250,
+          "cpu": 111.6,
+          "detailCommits": 0,
+          "triangles": 4255264
+        },
+        {
+          "at": 1783,
+          "ms": 483,
+          "cpu": 101.8,
+          "detailCommits": 0,
+          "triangles": 4256380
+        },
+        {
+          "at": 2200,
+          "ms": 417,
+          "cpu": 828.5,
+          "detailCommits": 1,
+          "triangles": 4576580
+        },
+        {
+          "at": 3050,
+          "ms": 850,
+          "cpu": 96.2,
+          "detailCommits": 1,
+          "triangles": 4578248
+        },
+        {
+          "at": 3200,
+          "ms": 150,
+          "cpu": 186.7,
+          "detailCommits": 0,
+          "triangles": 4579820
+        },
+        {
+          "at": 4200,
+          "ms": 1000,
+          "cpu": 42.6,
+          "detailCommits": 1,
+          "triangles": 4579690
+        },
+        {
+          "at": 4283,
+          "ms": 83,
+          "cpu": 16.3,
+          "detailCommits": 0,
+          "triangles": 4580980
+        },
+        {
+          "at": 4500,
+          "ms": 133,
+          "cpu": 16.3,
+          "detailCommits": 0,
+          "triangles": 4585292
+        },
+        {
+          "at": 5683,
+          "ms": 67,
+          "cpu": 22.4,
+          "detailCommits": 0,
+          "triangles": 4437118
+        },
+        {
+          "at": 5766,
+          "ms": 83,
+          "cpu": 16.1,
+          "detailCommits": 0,
+          "triangles": 4438762
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.4000000000015,
+      "cappedMs": 3200,
+      "n": 80,
+      "ms": [
+        16.7,
+        416.6,
+        1000,
+        1000
+      ],
+      "stalls": [
+        14,
+        11
+      ],
+      "calls": 376,
+      "tris": 4438412,
+      "geometries": 260,
+      "textures": 49,
+      "heapMB": 700.057939,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 155.51999999999998,
+        "altFt": 42.653,
+        "aglFt": 35.5243713,
+        "throttle": 1,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.94819243959895,
+        "lon": -122.02094652804372,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    },
+    {
+      "name": "wharf",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 183,
+          "ms": 183,
+          "cpu": 483.4,
+          "detailCommits": 1,
+          "triangles": 7491005
+        },
+        {
+          "at": 917,
+          "ms": 733,
+          "cpu": 1695.7,
+          "detailCommits": 1,
+          "triangles": 7544681
+        },
+        {
+          "at": 3100,
+          "ms": 2183,
+          "cpu": 151.4,
+          "detailCommits": 1,
+          "triangles": 7681390
+        },
+        {
+          "at": 3383,
+          "ms": 283,
+          "cpu": 662.3,
+          "detailCommits": 1,
+          "triangles": 7552699
+        },
+        {
+          "at": 4733,
+          "ms": 1350,
+          "cpu": 61.1,
+          "detailCommits": 1,
+          "triangles": 7684916
+        },
+        {
+          "at": 4850,
+          "ms": 117,
+          "cpu": 18.7,
+          "detailCommits": 0,
+          "triangles": 7560059
+        },
+        {
+          "at": 5100,
+          "ms": 250,
+          "cpu": 55.7,
+          "detailCommits": 0,
+          "triangles": 7692278
+        },
+        {
+          "at": 5516,
+          "ms": 417,
+          "cpu": 13,
+          "detailCommits": 0,
+          "triangles": 7556173
+        },
+        {
+          "at": 5783,
+          "ms": 267,
+          "cpu": 722.7,
+          "detailCommits": 0,
+          "triangles": 7672688
+        },
+        {
+          "at": 6516,
+          "ms": 733,
+          "cpu": 288.8,
+          "detailCommits": 0,
+          "triangles": 7547751
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6516.399999999994,
+      "cappedMs": 5516,
+      "n": 10,
+      "ms": [
+        283.3,
+        2183.3,
+        2183.3,
+        2183.3
+      ],
+      "stalls": [
+        10,
+        10
+      ],
+      "calls": 433,
+      "tris": 7556173,
+      "geometries": 274,
+      "textures": 54,
+      "heapMB": 674.309132,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 77.75999999999999,
+        "altFt": 118.116,
+        "aglFt": 110.9876994,
+        "throttle": 0.18032786885245897,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.95524942279513,
+        "lon": -122.01700900231417,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    },
+    {
+      "name": "downtown",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 21,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 333,
+          "ms": 283,
+          "cpu": 37.6,
+          "detailCommits": 0,
+          "triangles": 7851927
+        },
+        {
+          "at": 400,
+          "ms": 67,
+          "cpu": 12.9,
+          "detailCommits": 0,
+          "triangles": 7983972
+        },
+        {
+          "at": 567,
+          "ms": 133,
+          "cpu": 11.9,
+          "detailCommits": 0,
+          "triangles": 7990704
+        },
+        {
+          "at": 733,
+          "ms": 83,
+          "cpu": 33.9,
+          "detailCommits": 0,
+          "triangles": 7999086
+        },
+        {
+          "at": 783,
+          "ms": 50,
+          "cpu": 30,
+          "detailCommits": 0,
+          "triangles": 7873739
+        },
+        {
+          "at": 1100,
+          "ms": 317,
+          "cpu": 486.4,
+          "detailCommits": 0,
+          "triangles": 7878863
+        },
+        {
+          "at": 3883,
+          "ms": 2783,
+          "cpu": 1019,
+          "detailCommits": 1,
+          "triangles": 7884003
+        },
+        {
+          "at": 5400,
+          "ms": 1517,
+          "cpu": 75.9,
+          "detailCommits": 1,
+          "triangles": 6331261
+        },
+        {
+          "at": 5633,
+          "ms": 233,
+          "cpu": 37.3,
+          "detailCommits": 1,
+          "triangles": 6438842
+        },
+        {
+          "at": 5700,
+          "ms": 67,
+          "cpu": 91.5,
+          "detailCommits": 1,
+          "triangles": 6565709
+        },
+        {
+          "at": 6700,
+          "ms": 1000,
+          "cpu": 638.2,
+          "detailCommits": 1,
+          "triangles": 6571157
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6699.699999999997,
+      "cappedMs": 5566,
+      "n": 16,
+      "ms": [
+        66.7,
+        2783.3,
+        2783.3,
+        2783.3
+      ],
+      "stalls": [
+        11,
+        7
+      ],
+      "calls": 213,
+      "tris": 7866267,
+      "geometries": 288,
+      "textures": 54,
+      "heapMB": 834.890663,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 106.92,
+        "altFt": 275.604,
+        "aglFt": 259.2563736430603,
+        "throttle": 0.48770491803278687,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.970742048915696,
+        "lon": -122.02598172068271,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    },
+    {
+      "name": "forest",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 22,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 3,
+        "detail": 36,
+        "solidTiles": 22,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 317,
+          "ms": 317,
+          "cpu": 397.2,
+          "detailCommits": 0,
+          "triangles": 14633491
+        },
+        {
+          "at": 883,
+          "ms": 567,
+          "cpu": 105.3,
+          "detailCommits": 0,
+          "triangles": 14701491
+        },
+        {
+          "at": 1000,
+          "ms": 117,
+          "cpu": 3431.7,
+          "detailCommits": 0,
+          "triangles": 14727893
+        },
+        {
+          "at": 5483,
+          "ms": 4483,
+          "cpu": 1602.2,
+          "detailCommits": 0,
+          "triangles": 14856636
+        },
+        {
+          "at": 7583,
+          "ms": 2100,
+          "cpu": 3053.3,
+          "detailCommits": 0,
+          "triangles": 14728633
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 7583,
+      "cappedMs": 7083,
+      "n": 5,
+      "ms": [
+        566.7,
+        4483.2,
+        4483.2,
+        4483.2
+      ],
+      "stalls": [
+        5,
+        5
+      ],
+      "calls": 201,
+      "tris": 14727893,
+      "geometries": 293,
+      "textures": 55,
+      "heapMB": 938.785605,
+      "exag": 1.969548759698134,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 155.51999999999998,
+        "altFt": 1164.7550000000003,
+        "aglFt": 446.23826709438964,
+        "throttle": 1,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.99711187297758,
+        "lon": -122.05722528410284,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    },
+    {
+      "name": "return",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 26,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 28,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 717,
+          "ms": 717,
+          "cpu": 663.4,
+          "detailCommits": 1,
+          "triangles": 7278727
+        },
+        {
+          "at": 1550,
+          "ms": 833,
+          "cpu": 107.4,
+          "detailCommits": 1,
+          "triangles": 7407604
+        },
+        {
+          "at": 1800,
+          "ms": 250,
+          "cpu": 53.6,
+          "detailCommits": 1,
+          "triangles": 7280459
+        },
+        {
+          "at": 1967,
+          "ms": 167,
+          "cpu": 58,
+          "detailCommits": 1,
+          "triangles": 7407604
+        },
+        {
+          "at": 2333,
+          "ms": 367,
+          "cpu": 1118.3,
+          "detailCommits": 1,
+          "triangles": 7301261
+        },
+        {
+          "at": 3517,
+          "ms": 1183,
+          "cpu": 50.3,
+          "detailCommits": 1,
+          "triangles": 7472606
+        },
+        {
+          "at": 3600,
+          "ms": 83,
+          "cpu": 22.5,
+          "detailCommits": 1,
+          "triangles": 7303039
+        },
+        {
+          "at": 4000,
+          "ms": 400,
+          "cpu": 62.1,
+          "detailCommits": 1,
+          "triangles": 7472606
+        },
+        {
+          "at": 4283,
+          "ms": 283,
+          "cpu": 19.3,
+          "detailCommits": 0,
+          "triangles": 7303051
+        },
+        {
+          "at": 4483,
+          "ms": 200,
+          "cpu": 109.1,
+          "detailCommits": 0,
+          "triangles": 7472618
+        },
+        {
+          "at": 4633,
+          "ms": 150,
+          "cpu": 13.1,
+          "detailCommits": 0,
+          "triangles": 7303051
+        },
+        {
+          "at": 5000,
+          "ms": 267,
+          "cpu": 53.8,
+          "detailCommits": 0,
+          "triangles": 7472870
+        },
+        {
+          "at": 5150,
+          "ms": 150,
+          "cpu": 10.4,
+          "detailCommits": 0,
+          "triangles": 7301703
+        },
+        {
+          "at": 5217,
+          "ms": 67,
+          "cpu": 21.3,
+          "detailCommits": 0,
+          "triangles": 7472870
+        },
+        {
+          "at": 5283,
+          "ms": 67,
+          "cpu": 8.8,
+          "detailCommits": 0,
+          "triangles": 7301835
+        },
+        {
+          "at": 5933,
+          "ms": 583,
+          "cpu": 167.8,
+          "detailCommits": 0,
+          "triangles": 7449860
+        },
+        {
+          "at": 6266,
+          "ms": 333,
+          "cpu": 197.4,
+          "detailCommits": 0,
+          "triangles": 7321115
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6266.399999999994,
+      "cappedMs": 4483,
+      "n": 23,
+      "ms": [
+        166.6,
+        833.3,
+        1183.3,
+        1183.3
+      ],
+      "stalls": [
+        17,
+        14
+      ],
+      "calls": 353,
+      "tris": 7321115,
+      "geometries": 287,
+      "textures": 54,
+      "heapMB": 883.979193,
+      "exag": 1.9706100100377608,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 77.75999999999999,
+        "altFt": 170.61199999999997,
+        "aglFt": 163.44667128455742,
+        "throttle": 0.18032786885245897,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.95148032941133,
+        "lon": -122.03604487391556,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    },
+    {
+      "name": "exit",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 28,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 27,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 250,
+          "ms": 250,
+          "cpu": 118.6,
+          "detailCommits": 0,
+          "triangles": 3074043
+        },
+        {
+          "at": 1850,
+          "ms": 1600,
+          "cpu": 919.9,
+          "detailCommits": 1,
+          "triangles": 3761394
+        },
+        {
+          "at": 2833,
+          "ms": 983,
+          "cpu": 114.6,
+          "detailCommits": 1,
+          "triangles": 3633405
+        },
+        {
+          "at": 3183,
+          "ms": 350,
+          "cpu": 1328.2,
+          "detailCommits": 1,
+          "triangles": 3845382
+        },
+        {
+          "at": 4600,
+          "ms": 1417,
+          "cpu": 47.3,
+          "detailCommits": 1,
+          "triangles": 3716763
+        },
+        {
+          "at": 4667,
+          "ms": 67,
+          "cpu": 508.9,
+          "detailCommits": 1,
+          "triangles": 3894126
+        },
+        {
+          "at": 5266,
+          "ms": 600,
+          "cpu": 42.4,
+          "detailCommits": 1,
+          "triangles": 3768339
+        },
+        {
+          "at": 5367,
+          "ms": 100,
+          "cpu": 33.7,
+          "detailCommits": 1,
+          "triangles": 3769809
+        },
+        {
+          "at": 6383,
+          "ms": 1017,
+          "cpu": 554.6,
+          "detailCommits": 1,
+          "triangles": 3776095
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6383.100000000006,
+      "cappedMs": 5516,
+      "n": 9,
+      "ms": [
+        599.9,
+        1599.9,
+        1599.9,
+        1599.9
+      ],
+      "stalls": [
+        9,
+        8
+      ],
+      "calls": 254,
+      "tris": 3768339,
+      "geometries": 289,
+      "textures": 55,
+      "heapMB": 838.928381,
+      "exag": 1.9915329050203243,
+      "crashed": false
+    }
+  ],
+  "startup": {
+    "readyMs": 2305.7000000178814,
+    "time": "2026-12-24T20:00:00.000Z"
+  }
+}

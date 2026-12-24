@@ -1,0 +1,248 @@
+{
+  "mode": "default",
+  "version": "159.0.8154.113",
+  "viewport": {
+    "width": 960,
+    "height": 600
+  },
+  "route": [
+    [
+      "west",
+      36.9517,
+      -122.0368,
+      52,
+      110,
+      40
+    ],
+    [
+      "point",
+      36.9497,
+      -122.0304,
+      38,
+      113,
+      55
+    ],
+    [
+      "ocean",
+      36.947,
+      -122.023,
+      13,
+      54,
+      80
+    ],
+    [
+      "wharf",
+      36.9549,
+      -122.0169,
+      36,
+      346,
+      40
+    ],
+    [
+      "downtown",
+      36.9702,
+      -122.0258,
+      84,
+      345,
+      55
+    ],
+    [
+      "forest",
+      36.9968,
+      -122.057,
+      355,
+      330,
+      80
+    ],
+    [
+      "return",
+      36.9517,
+      -122.0368,
+      52,
+      110,
+      40
+    ]
+  ],
+  "errors": [
+    "[.WebGL-0x11400b7e000] GL_CONTEXT_LOST_KHR: glDebugMessageCallbackKHR: Context has been lost.",
+    "[.WebGL-0x11400b7e000] GL_CONTEXT_LOST_KHR: glBindTexture: Context has been lost.",
+    "WebGL: CONTEXT_LOST_WEBGL: loseContext: context lost"
+  ],
+  "failures": {
+    "127.0.0.1 404": 2,
+    "api.weather.gov 404": 1,
+    "127.0.0.1 net::ERR_ABORTED": 8,
+    "overpass-api.de 429": 1
+  },
+  "samples": [
+    {
+      "name": "explore",
+      "start": {
+        "loaded": 0,
+        "refining": 0,
+        "detail": 0,
+        "solidTiles": 0,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 7,
+        "refining": 4,
+        "detail": 0,
+        "solidTiles": 0,
+        "quad": null,
+        "rung": 4
+      },
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6066.4,
+      "cappedMs": 1350,
+      "n": 114,
+      "ms": [
+        33.3,
+        200.1,
+        433.2,
+        466.7
+      ],
+      "stalls": [
+        29,
+        14
+      ],
+      "calls": 203,
+      "tris": 624260,
+      "geometries": 93,
+      "textures": 36,
+      "heapMB": 527.020547,
+      "exag": 2,
+      "crashed": false
+    },
+    {
+      "name": "west",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 21,
+        "solidTiles": 15,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 24,
+        "solidTiles": 16,
+        "quad": null,
+        "rung": 4
+      },
+      "blank": 0,
+      "lost": false,
+      "elapsed": 7616.299999999996,
+      "cappedMs": 7216,
+      "n": 4,
+      "ms": [
+        1633.3,
+        3649.8,
+        3649.8,
+        3649.8
+      ],
+      "stalls": [
+        4,
+        4
+      ],
+      "calls": 361,
+      "tris": 5724597,
+      "geometries": 225,
+      "textures": 51,
+      "heapMB": 710.526438,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 77.75999999999999,
+        "altFt": 170.612,
+        "aglFt": 163.48337130000002,
+        "throttle": 0.18032786885245897,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.95165073269668,
+        "lon": -122.03663064175285,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    },
+    {
+      "name": "point",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 24,
+        "solidTiles": 16,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 28,
+        "solidTiles": 18,
+        "quad": null,
+        "rung": 4
+      },
+      "blank": 1,
+      "lost": true,
+      "elapsed": 6141,
+      "cappedMs": 5841,
+      "n": 3,
+      "ms": [
+        2066.5,
+        3049.9,
+        3049.9,
+        3049.9
+      ],
+      "stalls": [
+        3,
+        3
+      ],
+      "calls": 342,
+      "tris": 4142034,
+      "geometries": 226,
+      "textures": 51,
+      "heapMB": 698.31023,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 106.92,
+        "altFt": 124.67800000000001,
+        "aglFt": 117.5493713,
+        "throttle": 0.48770491803278687,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.949641957103175,
+        "lon": -122.03022891553424,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false
+    }
+  ],
+  "startup": {
+    "readyMs": 3109,
+    "time": "2026-12-24T20:00:00.000Z"
+  }
+}

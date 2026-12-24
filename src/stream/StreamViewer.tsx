@@ -13,13 +13,12 @@ const Viewer = dynamic(() => import('../components/Viewer'), { ssr: false });
 type Props = { lat: number; lon: number; name?: string };
 
 export default function StreamViewer(props: Props) {
-  const { lat, lon } = props;
+  const [{ lat, lon, generation }, reset] = useState({ ...props, generation: 0 });
   const tile = focusTile(lat, lon, 11);
   for (const href of [tile.photo, tile.height, focusTile(lat, lon, 13).photo])
     preload(href, { as: 'fetch', crossOrigin: 'anonymous', fetchPriority: 'high' });
   const canvas = useRef<HTMLCanvasElement>(null);
   const [ready, setReady] = useState(false);
-  const [generation, restart] = useState(0);
   const first = useRef<FirstView | null>(null);
   useEffect(() => {
     if (!canvas.current) return;
@@ -29,17 +28,10 @@ export default function StreamViewer(props: Props) {
       first.current = null;
     };
   }, [lat, lon, generation]);
-  useEffect(() => {
-    // gpuOnly deliberately frees CPU copies. Recreate the simulation and
-    // streamed meshes after restore instead of uploading detached buffers.
-    function restored(event: Event) {
-      if (event.target !== document.getElementById('scene')) return;
-      setReady(false);
-      restart((n) => n + 1);
-    }
-    document.addEventListener('webglcontextrestored', restored, true);
-    return () => document.removeEventListener('webglcontextrestored', restored, true);
-  }, []);
+  function restart(lat: number, lon: number) {
+    setReady(false);
+    reset(prev => ({ lat, lon, generation: prev.generation + 1 }));
+  }
   function connect(scene: Scene) {
     first.current?.connect(scene);
   }
@@ -50,7 +42,7 @@ export default function StreamViewer(props: Props) {
   }
   return (
     <>
-      <Viewer key={generation} {...props} stream={{ connect, reveal }} />
+      <Viewer {...props} stream={{ connect, reveal, generation, restart }} />
       {!ready && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 6, background: '#101d26' }}>
           <canvas

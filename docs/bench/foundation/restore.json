@@ -1,0 +1,29 @@
+{
+  "mode": "default",
+  "version": "159.0.8154.113",
+  "errors": [
+    "Cannot read properties of null (reading 'byteLength')"
+  ],
+  "checks": [
+    {
+      "events": [
+        "webglcontextlost",
+        "webglcontextrestored"
+      ],
+      "replaced": false,
+      "lost": false,
+      "frame": 1,
+      "ready": true
+    },
+    {
+      "events": [
+        "webglcontextlost",
+        "webglcontextrestored"
+      ],
+      "replaced": false,
+      "lost": false,
+      "frame": 1,
+      "ready": true
+    }
+  ]
+}

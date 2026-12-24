@@ -1,0 +1,1177 @@
+{
+  "mode": "default",
+  "version": "159.0.8154.113",
+  "viewport": {
+    "width": 960,
+    "height": 600
+  },
+  "route": [
+    [
+      "west",
+      36.9517,
+      -122.0368,
+      52,
+      110,
+      40
+    ],
+    [
+      "point",
+      36.9497,
+      -122.0304,
+      38,
+      113,
+      55
+    ],
+    [
+      "ocean",
+      36.947,
+      -122.023,
+      13,
+      54,
+      80
+    ],
+    [
+      "wharf",
+      36.9549,
+      -122.0169,
+      36,
+      346,
+      40
+    ],
+    [
+      "downtown",
+      36.9702,
+      -122.0258,
+      84,
+      345,
+      55
+    ],
+    [
+      "forest",
+      36.9968,
+      -122.057,
+      355,
+      330,
+      80
+    ],
+    [
+      "return",
+      36.9517,
+      -122.0368,
+      52,
+      110,
+      40
+    ]
+  ],
+  "errors": [],
+  "failures": {
+    "127.0.0.1 404": 2,
+    "api.weather.gov 404": 1,
+    "overpass-api.de 502": 2,
+    "127.0.0.1 net::ERR_ABORTED": 3,
+    "mesonet.agron.iastate.edu net::ERR_ABORTED": 1,
+    "127.0.0.1 503": 1
+  },
+  "samples": [
+    {
+      "name": "explore",
+      "start": {
+        "loaded": 0,
+        "refining": 0,
+        "detail": 0,
+        "solidTiles": 0,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 3,
+        "detail": 25,
+        "solidTiles": 17,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 3217,
+          "ms": 50,
+          "cpu": 3.9,
+          "detailCommits": 0,
+          "triangles": 4443210
+        },
+        {
+          "at": 5233,
+          "ms": 67,
+          "cpu": 21.8,
+          "detailCommits": 1,
+          "triangles": 4960806
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.400000000001,
+      "cappedMs": 0,
+      "n": 330,
+      "ms": [
+        16.7,
+        33.3,
+        50,
+        66.7
+      ],
+      "stalls": [
+        2,
+        0
+      ],
+      "calls": 207,
+      "tris": 2775142,
+      "geometries": 151,
+      "textures": 49,
+      "heapMB": 881.200038,
+      "exag": 2,
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 188,
+          "renderer": 789,
+          "GPU": 193,
+          "network.mojom.NetworkService": 65,
+          "storage.mojom.StorageService": 39
+        },
+        "host": "71%",
+        "mem": {
+          "usedSize": 28600160,
+          "totalSize": 40665088,
+          "embedderHeapUsedSize": 4895512,
+          "backingStorageSize": 331029470
+        },
+        "metrics": {
+          "Timestamp": 172908.887152,
+          "ScriptDuration": 0.03938,
+          "TaskDuration": 0.099886,
+          "ThreadTime": 0.100418
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 229,
+          "renderer": 3143,
+          "GPU": 467,
+          "network.mojom.NetworkService": 132,
+          "storage.mojom.StorageService": 39
+        },
+        "host": "70%",
+        "mem": {
+          "usedSize": 36341644,
+          "totalSize": 80019456,
+          "embedderHeapUsedSize": 9454392,
+          "backingStorageSize": 848324519
+        },
+        "metrics": {
+          "Timestamp": 172915.000612,
+          "ScriptDuration": 1.735895,
+          "TaskDuration": 2.693701,
+          "ThreadTime": 2.088814
+        }
+      }
+    },
+    {
+      "name": "west",
+      "start": {
+        "loaded": 9,
+        "refining": 3,
+        "detail": 25,
+        "solidTiles": 17,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 30,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 500,
+          "ms": 67,
+          "cpu": 7.9,
+          "detailCommits": 1,
+          "triangles": 7284124
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.4000000000015,
+      "cappedMs": 0,
+      "n": 352,
+      "ms": [
+        16.7,
+        16.8,
+        33.4,
+        66.6
+      ],
+      "stalls": [
+        1,
+        0
+      ],
+      "calls": 369,
+      "tris": 7053441,
+      "geometries": 264,
+      "textures": 50,
+      "heapMB": 809.429285,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 77.75999999999999,
+        "altFt": 170.612,
+        "aglFt": 163.48337130000002,
+        "throttle": 0.18032786885245897,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.95095897049075,
+        "lon": -122.03425268260644,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 232,
+          "renderer": 3151,
+          "GPU": 477,
+          "network.mojom.NetworkService": 136,
+          "storage.mojom.StorageService": 39
+        },
+        "host": "70%",
+        "mem": {
+          "usedSize": 56689004,
+          "totalSize": 89554944,
+          "embedderHeapUsedSize": 11421656,
+          "backingStorageSize": 849844362
+        },
+        "metrics": {
+          "Timestamp": 172915.238814,
+          "ScriptDuration": 1.78762,
+          "TaskDuration": 2.803876,
+          "ThreadTime": 2.155845
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 235,
+          "renderer": 3042,
+          "GPU": 437,
+          "network.mojom.NetworkService": 143,
+          "storage.mojom.StorageService": 39
+        },
+        "host": "70%",
+        "mem": {
+          "usedSize": 56503072,
+          "totalSize": 91373568,
+          "embedderHeapUsedSize": 4154192,
+          "backingStorageSize": 755279225
+        },
+        "metrics": {
+          "Timestamp": 172921.350511,
+          "ScriptDuration": 2.984189,
+          "TaskDuration": 4.330789,
+          "ThreadTime": 3.402014
+        }
+      }
+    },
+    {
+      "name": "point",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 30,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.5,
+      "cappedMs": 0,
+      "n": 361,
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        16.8
+      ],
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 354,
+      "tris": 3952414,
+      "geometries": 263,
+      "textures": 50,
+      "heapMB": 813.02712,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 106.92,
+        "altFt": 124.67800000000001,
+        "aglFt": 117.5493713,
+        "throttle": 0.48770491803278687,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.94853594970329,
+        "lon": -122.0269689010406,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 236,
+          "renderer": 3042,
+          "GPU": 439,
+          "network.mojom.NetworkService": 143,
+          "storage.mojom.StorageService": 39
+        },
+        "host": "70%",
+        "mem": {
+          "usedSize": 34898364,
+          "totalSize": 91373568,
+          "embedderHeapUsedSize": 4406000,
+          "backingStorageSize": 755209053
+        },
+        "metrics": {
+          "Timestamp": 172921.527068,
+          "ScriptDuration": 3.002148,
+          "TaskDuration": 4.35303,
+          "ThreadTime": 3.424503
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 237,
+          "renderer": 2718,
+          "GPU": 401,
+          "network.mojom.NetworkService": 140,
+          "storage.mojom.StorageService": 39
+        },
+        "host": "69%",
+        "mem": {
+          "usedSize": 47446104,
+          "totalSize": 92160000,
+          "embedderHeapUsedSize": 10041952,
+          "backingStorageSize": 767780327
+        },
+        "metrics": {
+          "Timestamp": 172927.610417,
+          "ScriptDuration": 3.886454,
+          "TaskDuration": 5.458249,
+          "ThreadTime": 4.511354
+        }
+      }
+    },
+    {
+      "name": "ocean",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.4000000000015,
+      "cappedMs": 0,
+      "n": 361,
+      "ms": [
+        16.7,
+        16.8,
+        16.8,
+        16.8
+      ],
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 374,
+      "tris": 4923042,
+      "geometries": 270,
+      "textures": 52,
+      "heapMB": 1001.088117,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 155.51999999999998,
+        "altFt": 42.653,
+        "aglFt": 35.5243713,
+        "throttle": 1,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.94954702084061,
+        "lon": -122.0186138358103,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 237,
+          "renderer": 2718,
+          "GPU": 403,
+          "network.mojom.NetworkService": 140,
+          "storage.mojom.StorageService": 39
+        },
+        "host": "69%",
+        "mem": {
+          "usedSize": 51005136,
+          "totalSize": 92160000,
+          "embedderHeapUsedSize": 10163680,
+          "backingStorageSize": 767780433
+        },
+        "metrics": {
+          "Timestamp": 172927.714124,
+          "ScriptDuration": 3.898528,
+          "TaskDuration": 5.472912,
+          "ThreadTime": 4.526173
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 183,
+          "renderer": 2467,
+          "GPU": 348,
+          "network.mojom.NetworkService": 79,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "64%",
+        "mem": {
+          "usedSize": 54197960,
+          "totalSize": 92160000,
+          "embedderHeapUsedSize": 8385416,
+          "backingStorageSize": 949145922
+        },
+        "metrics": {
+          "Timestamp": 172933.827747,
+          "ScriptDuration": 5.005666,
+          "TaskDuration": 6.845448,
+          "ThreadTime": 5.87024
+        }
+      }
+    },
+    {
+      "name": "wharf",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 317,
+          "ms": 200,
+          "cpu": 5.3,
+          "detailCommits": 1,
+          "triangles": 7984919
+        },
+        {
+          "at": 600,
+          "ms": 267,
+          "cpu": 2.7,
+          "detailCommits": 0,
+          "triangles": 7990869
+        },
+        {
+          "at": 1033,
+          "ms": 83,
+          "cpu": 4.4,
+          "detailCommits": 1,
+          "triangles": 7999765
+        },
+        {
+          "at": 1217,
+          "ms": 67,
+          "cpu": 2.4,
+          "detailCommits": 0,
+          "triangles": 8029343
+        },
+        {
+          "at": 1367,
+          "ms": 67,
+          "cpu": 3.6,
+          "detailCommits": 1,
+          "triangles": 8033647
+        },
+        {
+          "at": 1883,
+          "ms": 50,
+          "cpu": 2.3,
+          "detailCommits": 0,
+          "triangles": 8054227
+        },
+        {
+          "at": 2217,
+          "ms": 67,
+          "cpu": 1.6,
+          "detailCommits": 0,
+          "triangles": 8069453
+        },
+        {
+          "at": 3467,
+          "ms": 83,
+          "cpu": 24.7,
+          "detailCommits": 1,
+          "triangles": 8566110
+        },
+        {
+          "at": 3800,
+          "ms": 67,
+          "cpu": 2.2,
+          "detailCommits": 0,
+          "triangles": 8580566
+        },
+        {
+          "at": 4117,
+          "ms": 67,
+          "cpu": 2.1,
+          "detailCommits": 0,
+          "triangles": 8596094
+        },
+        {
+          "at": 4450,
+          "ms": 67,
+          "cpu": 1.9,
+          "detailCommits": 0,
+          "triangles": 8612066
+        },
+        {
+          "at": 5683,
+          "ms": 67,
+          "cpu": 2.1,
+          "detailCommits": 0,
+          "triangles": 8851865
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.299999999999,
+      "cappedMs": 267,
+      "n": 261,
+      "ms": [
+        16.7,
+        50,
+        83.4,
+        266.7
+      ],
+      "stalls": [
+        12,
+        2
+      ],
+      "calls": 411,
+      "tris": 8367499,
+      "geometries": 280,
+      "textures": 55,
+      "heapMB": 818.902828,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 77.75999999999999,
+        "altFt": 118.116,
+        "aglFt": 110.9876994,
+        "throttle": 0.18032786885245897,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.956909006361066,
+        "lon": -122.01752670880671,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 184,
+          "renderer": 2458,
+          "GPU": 351,
+          "network.mojom.NetworkService": 79,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "64%",
+        "mem": {
+          "usedSize": 58806500,
+          "totalSize": 92160000,
+          "embedderHeapUsedSize": 8639168,
+          "backingStorageSize": 949179722
+        },
+        "metrics": {
+          "Timestamp": 172933.957606,
+          "ScriptDuration": 5.022479,
+          "TaskDuration": 6.86797,
+          "ThreadTime": 5.893191
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 193,
+          "renderer": 2519,
+          "GPU": 439,
+          "network.mojom.NetworkService": 94,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "65%",
+        "mem": {
+          "usedSize": 37383324,
+          "totalSize": 95830016,
+          "embedderHeapUsedSize": 9192760,
+          "backingStorageSize": 784296588
+        },
+        "metrics": {
+          "Timestamp": 172940.049486,
+          "ScriptDuration": 6.973383,
+          "TaskDuration": 9.12753,
+          "ThreadTime": 7.41796
+        }
+      }
+    },
+    {
+      "name": "downtown",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 35,
+        "solidTiles": 20,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 22,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.4000000000015,
+      "cappedMs": 0,
+      "n": 360,
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        33.3
+      ],
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 213,
+      "tris": 7424826,
+      "geometries": 286,
+      "textures": 57,
+      "heapMB": 903.309752,
+      "exag": 2,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 106.92,
+        "altFt": 275.604,
+        "aglFt": 257.1917140688561,
+        "throttle": 0.48770491803278687,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.97307759913255,
+        "lon": -122.02676470865357,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 194,
+          "renderer": 2513,
+          "GPU": 441,
+          "network.mojom.NetworkService": 94,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "64%",
+        "mem": {
+          "usedSize": 43618292,
+          "totalSize": 95830016,
+          "embedderHeapUsedSize": 9880096,
+          "backingStorageSize": 786661865
+        },
+        "metrics": {
+          "Timestamp": 172940.254328,
+          "ScriptDuration": 6.997422,
+          "TaskDuration": 9.158049,
+          "ThreadTime": 7.448861
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 196,
+          "renderer": 2252,
+          "GPU": 411,
+          "network.mojom.NetworkService": 106,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "65%",
+        "mem": {
+          "usedSize": 50853744,
+          "totalSize": 94257152,
+          "embedderHeapUsedSize": 6579160,
+          "backingStorageSize": 857326884
+        },
+        "metrics": {
+          "Timestamp": 172946.358541,
+          "ScriptDuration": 7.980627,
+          "TaskDuration": 10.536461,
+          "ThreadTime": 8.79713
+        }
+      }
+    },
+    {
+      "name": "forest",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 22,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 34,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 383,
+          "ms": 183,
+          "cpu": 56.4,
+          "detailCommits": 0,
+          "triangles": 14911037
+        },
+        {
+          "at": 450,
+          "ms": 67,
+          "cpu": 2.1,
+          "detailCommits": 0,
+          "triangles": 14911035
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.5,
+      "cappedMs": 83,
+      "n": 348,
+      "ms": [
+        16.7,
+        16.8,
+        16.8,
+        183.4
+      ],
+      "stalls": [
+        2,
+        1
+      ],
+      "calls": 229,
+      "tris": 19107031,
+      "geometries": 287,
+      "textures": 55,
+      "heapMB": 891.247599,
+      "exag": 1.807769470203974,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 155.51999999999998,
+        "altFt": 1164.7550000000003,
+        "aglFt": 388.6184171966611,
+        "throttle": 1,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 37.0005007471266,
+        "lon": -122.05967326622097,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 200,
+          "renderer": 2470,
+          "GPU": 413,
+          "network.mojom.NetworkService": 106,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "65%",
+        "mem": {
+          "usedSize": 36191492,
+          "totalSize": 94519296,
+          "embedderHeapUsedSize": 7280224,
+          "backingStorageSize": 908380796
+        },
+        "metrics": {
+          "Timestamp": 172946.54869,
+          "ScriptDuration": 8.018882,
+          "TaskDuration": 10.583101,
+          "ThreadTime": 8.841883
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 204,
+          "renderer": 2438,
+          "GPU": 357,
+          "network.mojom.NetworkService": 133,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "66%",
+        "mem": {
+          "usedSize": 50067932,
+          "totalSize": 96878592,
+          "embedderHeapUsedSize": 5972736,
+          "backingStorageSize": 843615007
+        },
+        "metrics": {
+          "Timestamp": 172952.660447,
+          "ScriptDuration": 9.188042,
+          "TaskDuration": 12.293878,
+          "ThreadTime": 10.532906
+        }
+      }
+    },
+    {
+      "name": "return",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 34,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 28,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 183,
+          "ms": 67,
+          "cpu": 3.8,
+          "detailCommits": 0,
+          "triangles": 7149286
+        },
+        {
+          "at": 1683,
+          "ms": 83,
+          "cpu": 27.4,
+          "detailCommits": 1,
+          "triangles": 7051241
+        },
+        {
+          "at": 2083,
+          "ms": 67,
+          "cpu": 2.8,
+          "detailCommits": 1,
+          "triangles": 7049845
+        },
+        {
+          "at": 4133,
+          "ms": 83,
+          "cpu": 2.7,
+          "detailCommits": 0,
+          "triangles": 7050821
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.5,
+      "cappedMs": 0,
+      "n": 293,
+      "ms": [
+        16.7,
+        33.4,
+        66.6,
+        83.3
+      ],
+      "stalls": [
+        4,
+        0
+      ],
+      "calls": 367,
+      "tris": 7052289,
+      "geometries": 259,
+      "textures": 50,
+      "heapMB": 904.890032,
+      "exag": 1.9954388420393874,
+      "flight": {
+        "craft": "skylark",
+        "warp": false,
+        "knots": 77.75999999999999,
+        "altFt": 170.61199999999985,
+        "aglFt": 163.47774653755906,
+        "throttle": 0.18032786885245897,
+        "stick": {
+          "pitch": 0,
+          "roll": 0,
+          "yaw": 0
+        },
+        "climbFpm": 0,
+        "onGround": false,
+        "crashed": false,
+        "view": "chase",
+        "lat": 36.95095895817415,
+        "lon": -122.03425264026696,
+        "holding": false,
+        "struck": null
+      },
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 205,
+          "renderer": 2438,
+          "GPU": 356,
+          "network.mojom.NetworkService": 133,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "66%",
+        "mem": {
+          "usedSize": 53581256,
+          "totalSize": 96878592,
+          "embedderHeapUsedSize": 6421368,
+          "backingStorageSize": 843615007
+        },
+        "metrics": {
+          "Timestamp": 172952.775213,
+          "ScriptDuration": 9.200319,
+          "TaskDuration": 12.30936,
+          "ThreadTime": 10.548597
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 209,
+          "renderer": 2435,
+          "GPU": 381,
+          "network.mojom.NetworkService": 127,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "65%",
+        "mem": {
+          "usedSize": 50635396,
+          "totalSize": 97140736,
+          "embedderHeapUsedSize": 5813568,
+          "backingStorageSize": 856199447
+        },
+        "metrics": {
+          "Timestamp": 172958.896281,
+          "ScriptDuration": 10.351166,
+          "TaskDuration": 13.800023,
+          "ThreadTime": 11.778817
+        }
+      }
+    },
+    {
+      "name": "exit",
+      "start": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 28,
+        "quad": null,
+        "rung": 4
+      },
+      "end": {
+        "loaded": 9,
+        "refining": 0,
+        "detail": 36,
+        "solidTiles": 28,
+        "quad": null,
+        "rung": 4
+      },
+      "slowFrames": [
+        {
+          "at": 350,
+          "ms": 67,
+          "cpu": 2.6,
+          "detailCommits": 0,
+          "triangles": 7188441
+        },
+        {
+          "at": 750,
+          "ms": 67,
+          "cpu": 2.1,
+          "detailCommits": 0,
+          "triangles": 6513111
+        },
+        {
+          "at": 1133,
+          "ms": 83,
+          "cpu": 7.5,
+          "detailCommits": 1,
+          "triangles": 3044154
+        }
+      ],
+      "blank": 0,
+      "lost": false,
+      "elapsed": 6016.4000000000015,
+      "cappedMs": 0,
+      "n": 339,
+      "ms": [
+        16.7,
+        16.8,
+        50,
+        83.3
+      ],
+      "stalls": [
+        3,
+        0
+      ],
+      "calls": 245,
+      "tris": 2715153,
+      "geometries": 271,
+      "textures": 51,
+      "heapMB": 922.096983,
+      "exag": 2,
+      "crashed": false,
+      "before": {
+        "proc": {
+          "browser": 209,
+          "renderer": 2474,
+          "GPU": 383,
+          "network.mojom.NetworkService": 127,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "65%",
+        "mem": {
+          "usedSize": 33589484,
+          "totalSize": 97140736,
+          "embedderHeapUsedSize": 6268608,
+          "backingStorageSize": 867515023
+        },
+        "metrics": {
+          "Timestamp": 172959.10832,
+          "ScriptDuration": 10.380797,
+          "TaskDuration": 13.83858,
+          "ThreadTime": 11.817318
+        }
+      },
+      "after": {
+        "proc": {
+          "browser": 205,
+          "renderer": 2524,
+          "GPU": 360,
+          "network.mojom.NetworkService": 129,
+          "storage.mojom.StorageService": 35
+        },
+        "host": "65%",
+        "mem": {
+          "usedSize": 40639996,
+          "totalSize": 96878592,
+          "embedderHeapUsedSize": 16107664,
+          "backingStorageSize": 883821323
+        },
+        "metrics": {
+          "Timestamp": 172965.199187,
+          "ScriptDuration": 11.593379,
+          "TaskDuration": 15.302075,
+          "ThreadTime": 13.053499
+        }
+      }
+    }
+  ],
+  "startup": {
+    "readyMs": 1851.9000000059605,
+    "time": "2026-12-24T20:00:00.000Z"
+  },
+  "afterExitGCBytes": 716098522
+}

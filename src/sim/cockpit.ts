@@ -206,7 +206,7 @@ export class Cockpit {
   }
 
   /** Place it about the eye and show what it reads. It rises into view when it first shows. */
-  update(dt: number, eye: THREE.Vector3, q: THREE.Quaternion, r: CockpitReading) {
+  update(dt: number, eye: THREE.Vector3, q: THREE.Quaternion, r: CockpitReading, aspect: number) {
     this.group.visible = true;
     this.shown = this.still ? 1 : Math.min(1, this.shown + dt / 0.45);
     this.t += dt;
@@ -217,6 +217,12 @@ export class Cockpit {
     }
     const buzz = this.still ? 0 : r.shake * 0.0025;
     this.off.copy(this.sway);
+    // Fit the outer gauges inside the 45° vertical field of view on narrow
+    // landscape screens. Shift the cabin along the sightline to the gauges
+    // so the horizon, camera and apparent dash height stay put.
+    const extra = clamp((LEVER + R + 0.035) / (Math.tan(Math.PI / 8) * aspect) + Z, 0, 0.5);
+    this.off.z -= extra;
+    this.off.y -= extra * Y / Z;
     this.off.x += Math.sin(this.t * 61) * buzz;
     this.off.y += Math.sin(this.t * 47) * buzz - 0.5 * (1 - this.shown) ** 3;
     this.group.position.copy(eye).add(this.off.applyQuaternion(q));

@@ -10,8 +10,14 @@ export function cleanName(name?: string | null) {
   return n || undefined;
 }
 
-export function exploreHref(lat: number, lon: number, name?: string) {
+/** Older links stored the starting coordinates as a permanent place name. */
+export function explicitName(name?: string | null) {
   const n = cleanName(name);
+  return n && /^\d{1,2}\.\d{3}°[NS] \d{1,3}\.\d{3}°[EW]$/.test(n) ? undefined : n;
+}
+
+export function exploreHref(lat: number, lon: number, name?: string) {
+  const n = explicitName(name);
   return `/explore/${lat.toFixed(4)},${lon.toFixed(4)}${n ? `?name=${encodeURIComponent(n)}` : ''}`;
 }
 
@@ -21,11 +27,11 @@ export function parseLastSpot(v: string | undefined | null) {
   const [a, b, ...rest] = decodeURIComponent(v).split(',');
   const lat = Number(a), lon = Number(b);
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
-  const name = cleanName(rest.join(','));
+  const name = explicitName(rest.join(','));
   return { lat, lon, name };
 }
 
 export function lastSpotCookie(lat: number, lon: number, name?: string) {
-  const v = encodeURIComponent(`${lat.toFixed(4)},${lon.toFixed(4)},${cleanName(name) ?? ''}`);
+  const v = encodeURIComponent(`${lat.toFixed(4)},${lon.toFixed(4)},${explicitName(name) ?? ''}`);
   return `${LAST_SPOT_COOKIE}=${v}; path=/; max-age=${60 * 60 * 24 * 365}; samesite=lax`;
 }

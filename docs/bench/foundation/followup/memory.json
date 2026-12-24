@@ -1,0 +1,74 @@
+{
+  "control": [
+    {
+      "version": "159.0.8154.113",
+      "count": 47,
+      "trees": 17,
+      "retained": 16,
+      "referencedBytes": 162472342,
+      "backingStorageSize": 536715909
+    },
+    {
+      "version": "159.0.8154.113",
+      "count": 49,
+      "trees": 17,
+      "retained": 16,
+      "referencedBytes": 162472342,
+      "backingStorageSize": 536711692
+    }
+  ],
+  "inlinedHelper": [
+    {
+      "version": "159.0.8154.113",
+      "count": 52,
+      "trees": 17,
+      "retained": 17,
+      "referencedBytes": 162707300,
+      "backingStorageSize": 545793121
+    },
+    {
+      "version": "159.0.8154.113",
+      "count": 51,
+      "trees": 17,
+      "retained": 17,
+      "referencedBytes": 196954397,
+      "backingStorageSize": 577765757
+    }
+  ],
+  "methodOnly": [
+    {
+      "version": "159.0.8154.113",
+      "count": 45,
+      "trees": 17,
+      "retained": 1,
+      "referencedBytes": 34482055,
+      "backingStorageSize": 443279673
+    },
+    {
+      "version": "159.0.8154.113",
+      "count": 45,
+      "trees": 17,
+      "retained": 1,
+      "referencedBytes": 27578915,
+      "backingStorageSize": 435098042
+    }
+  ],
+  "methodAndLoop": [
+    {
+      "version": "159.0.8154.113",
+      "count": 54,
+      "trees": 17,
+      "retained": 0,
+      "referencedBytes": 0,
+      "backingStorageSize": 405421486
+    },
+    {
+      "version": "159.0.8154.113",
+      "count": 53,
+      "trees": 17,
+      "retained": 0,
+      "referencedBytes": 0,
+      "backingStorageSize": 405667275
+    }
+  ]
+}

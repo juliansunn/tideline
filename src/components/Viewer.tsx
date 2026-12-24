@@ -24,7 +24,7 @@ import { MooredBoats } from '@/sim/boats/moored';
 import { HarbourTraffic } from '@/sim/boats/harbourTraffic';
 import { demand, localTime, zoneFormat } from '@/data/roadDemand';
 import SearchBox from '@/components/SearchBox';
-import { DEFAULT_SPOT, exploreHref, lastSpotCookie } from '@/lib/lastSpot';
+import { DEFAULT_SPOT, exploreHref, lastSpotCookie, explicitName } from '@/lib/lastSpot';
 import { stats } from '@/sim/stats';
 import { loads } from '@/sim/loadQueue';
 import { Workers } from '@/sim/terrain/workers';
@@ -381,6 +381,7 @@ function attachWorld(engine: Engine, world: World, on: {
     return { lat: n - (t[2] / ext[1]) * (n - s), lon: w + (t[0] / ext[0]) * (e - w) };
   };
   let lastTide = geo(), lastFc = geo();
+  let detached = false;
   let forecastGeneration=0;
   const kmBetween = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) =>
     Math.hypot((a.lat - b.lat) * 111.3, (a.lon - b.lon) * 111.3 * Math.cos((a.lat * Math.PI) / 180));
@@ -390,6 +391,7 @@ function attachWorld(engine: Engine, world: World, on: {
     if (kmBetween(p, lastTide) > 0.3) {
       lastTide = p;
       const cat = await loadTideCatalog().catch(() => null);
+      if (detached) return;
       const now = Date.now() / 1000;
       const b = cat && blendedWindow(cat, p.lat, p.lon, now - 24 * 3600, now + 7 * 86400);
       if (b) engine.setTides(b.window, b.stations[0].name);
@@ -416,6 +418,7 @@ function attachWorld(engine: Engine, world: World, on: {
     if (Number.isFinite(lat) && Number.isFinite(lon)) on.moved(lat, lon);
   }));
   const detach = () => {
+    detached = true;
     forecastGeneration++;
     for (const off of offs) off();
     stopFlight();
@@ -510,6 +513,7 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
   // The keys list starts open; folding it is remembered.
   const [keysOpen, setKeysOpen] = useState(true);
+  const [dashKeys, setDashKeys] = useState(false);
   // The picker opens by itself the first time (nothing picked yet).
   const [picking, setPicking] = useState(false);
   useEffect(() => {
@@ -574,8 +578,9 @@ const FlightHud = memo(function FlightHud({ plane }: { plane: Aircraft }) {
         <div className="thr"><i style={{ height: `${f.throttle}%` }} /><small>speed</small></div>
       </div>
       {status && <div className={`flight-status${f.crashed ? ' bad' : ''}`}>{status}</div>}
-      <details className="flight-keys" open={keysOpen} onToggle={(e) => {
+      <details key={dash ? 'dash' : 'flight'} className="flight-keys" open={dash ? dashKeys : keysOpen} onToggle={(e) => {
         const open = e.currentTarget.open;
+        if (dash) { setDashKeys(open); return; }
         setKeysOpen(open);
         try { localStorage.setItem('tl-fly-keys', open ? '1' : '0'); } catch {}
       }}>
@@ -691,7 +696,9 @@ function registerProbes(engine: Engine, snap: () => Snapshot | null) {
 }
 
 /** The 3D world, opened at a point: explore it, change it, fly through it. */
-export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(scene: Scene): void; reveal(): void }; lat: number; lon: number; name?: string }) {
+export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(scene: Scene): void; reveal(): void; generation: number; restart(lat: number, lon: number): void }; lat: number; lon: number; name?: string }) {
+  const [restartCount, restart] = useState(0);
+  const generation = stream?.generation ?? restartCount;
   const sceneRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<Engine | null>(null);
@@ -700,7 +707,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   /** The loading screen stays until the terrain has a first view (Scene.firstViewReady). */
   const [conditions,setConditions]=useState('Forecast pending');
   const [viewReady, setViewReady] = useState(false);
-  const [meta, setMeta] = useState<{ name: string; sources: string } | null>(null);
+  const [meta, setMeta] = useState<{ name?: string; sources: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState('Loading…');
   /** The World settings drawer (sea, weather, layers, view). */
@@ -791,14 +798,22 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   });
   useEffect(() => setTouch(matchMedia('(pointer: coarse)').matches), []);
   // The address bar and the remembered spot follow where you look.
+  const [coordinates, setCoordinates] = useState(() => coordLabel(lat, lon));
   const metaName = useRef<string | undefined>(undefined);
   metaName.current = meta?.name;
   const lastHref = useRef('');
   const posRef = useRef<[number, number]>([lat, lon]);
   const moved = (lat: number, lon: number) => {
     posRef.current = [lat, lon];
-    let href = exploreHref(lat, lon, metaName.current);
-    if (stream) href += (href.includes('?') ? '&' : '?') + 'runtime=stream';
+    if (!metaName.current) setCoordinates(coordLabel(lat, lon));
+    const url = new URL(exploreHref(lat, lon, metaName.current), location.origin);
+    // A recovered renderer reads its mode and bench switches from the URL again.
+    const search = new URLSearchParams(location.search);
+    for (const key of ['runtime', 'terrain', 'debug', 'rung', 'coarse']) {
+      const value = search.get(key);
+      if (value !== null) url.searchParams.set(key, value);
+    }
+    const href = url.pathname + url.search;
     if (href === lastHref.current) return;
     lastHref.current = href;
     window.history.replaceState(window.history.state, '', href);
@@ -809,15 +824,19 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   useEffect(() => { void clearAreaBuilds(); }, []);
 
   useEffect(() => {
+    const canvas = sceneRef.current!;
+    const [startLat, startLon] = generation ? posRef.current : [lat, lon];
+    const startName = generation ? metaName.current : explicitName(name);
     let cancelled = false;
     const isCancelled = () => cancelled;
     (async () => {
-      const data = await loadWorld(lat, lon, name, (p) => { diag.step(p.replace(/…$/, '')); setProgress(p); });
+      const data = await loadWorld(startLat, startLon, startName, (p) => { diag.step(p.replace(/…$/, '')); setProgress(p); });
       if (cancelled || !sceneRef.current || !chartRef.current) { data.world.dispose(); return; }
       const { region, terrain } = data.info;
       const sources = (tides: string, datums: string) =>
-        `Elevation: ${terrain.sources.join('; ')}. Imagery: ${inUsgsCoverage(lat, lon) ? `USGS NAIP and USGS imagery; distant land: ${EOX_ATTRIBUTION}` : EOX_ATTRIBUTION}. Tides: ${tides}. Datums: ${datums}.`;
-      setMeta({ name: region.name, sources: sources(data.tides.method, region.datum_source) });
+        `Elevation: ${terrain.sources.join('; ')}. Imagery: ${inUsgsCoverage(startLat, startLon) ? `USGS NAIP and USGS imagery; distant land: ${EOX_ATTRIBUTION}` : EOX_ATTRIBUTION}. Tides: ${tides}. Datums: ${datums}.`;
+      setCoordinates(coordLabel(startLat, startLon));
+      setMeta({ name: startName, sources: sources(data.tides.method, region.datum_source) });
       // The engine reports 5×/s; re-render only when something shown changed.
       const onSnap = (s: Snapshot) => setSnap((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
       // Let the loading screen paint before the engine's setup (one long task otherwise).
@@ -841,11 +860,11 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       sessionRef.current.layers.traffic.highlight = highlightRef.current;
       if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __tideline: engine, __tlStats: stats, __tlLoads: loads, __tlDeck: sessionRef.current.deck, __tlPresence: pagePresence() });
       // Everything below is optional and arrives after first paint.
-      void refinePlace(engine, data.world, lat, lon, isCancelled).then((m) => {
+      void refinePlace(engine, data.world, startLat, startLon, isCancelled).then((m) => {
         if (m && !cancelled) setMeta((prev) => (prev ? { ...prev, sources: sources(data.tides.method, m.datum_source) } : prev));
       });
       // Weather and swell partitions over time (Open-Meteo) for the start point.
-      conditionsAt<{ marine: { hourly: MarineHourLike[] } | null; weather: { tz?: string; hourly: Parameters<Engine['setWeather']>[0] } | null }>(lat, lon)
+      conditionsAt<{ marine: { hourly: MarineHourLike[] } | null; weather: { tz?: string; hourly: Parameters<Engine['setWeather']>[0] } | null }>(startLat, startLon)
         .then((c) => {
           if (cancelled) return;
           setConditions(c.weather ? '' : 'Forecast unavailable');
@@ -871,17 +890,65 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => {
+    const dispose = () => {
+      if (cancelled) return;
       cancelled = true;
+      const engine = engineRef.current;
+      engine?.pause();
       sessionRef.current?.detach();
       sessionRef.current = null;
       window.removeEventListener('keydown', onKey);
-      engineRef.current?.dispose();
+      engine?.dispose();
       engineRef.current = null;
       diag.render = diag.work = null;
+      const debug = window as unknown as Record<string, unknown>;
+      if (engine && debug.__tideline === engine) {
+        for (const key of ['__tideline', '__plane', '__world', '__detail', '__closeup', '__traffic', '__boats', '__roads', '__harbour', '__tlDeck']) delete debug[key];
+      }
+    };
+    // gpuOnly releases uploaded arrays. Stop this session before Three can
+    // attempt to draw from them again, even if React hasn't committed yet.
+    let timeout: number | undefined;
+    const lost = (event: Event) => {
+      event.preventDefault();
+      if (cancelled) return;
+      const scene = engineRef.current?.scene;
+      if (scene?.farField) {
+        const [x, , z] = scene.camera.target;
+        const [lon, lat] = scene.farField.lonLat(x, z);
+        if (Number.isFinite(lat) && Number.isFinite(lon)) posRef.current = [lat, lon];
+      }
+      dispose();
+      setFlying(false);
+      setStarTrail(false);
+      setDrawerOpen(false);
+      setViewReady(false);
+      setSnap(null);
+      setTiles(null);
+      setProgress('Restoring the view…');
+      timeout = window.setTimeout(() => {
+        stream?.reveal();
+        setError('Graphics unavailable. Reload to try again.');
+      }, 30000);
+    };
+    const restored = () => {
+      if (timeout === undefined) return;
+      clearTimeout(timeout);
+      timeout = undefined;
+      setError(null);
+      if (stream) stream.restart(...posRef.current);
+      else restart(n => n + 1);
+    };
+    canvas.addEventListener('webglcontextlost', lost);
+    canvas.addEventListener('webglcontextrestored', restored);
+    return () => {
+      clearTimeout(timeout);
+      canvas.removeEventListener('webglcontextlost', lost);
+      canvas.removeEventListener('webglcontextrestored', restored);
+      dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lat, lon]);
+  }, [lat, lon, generation]);
 
   const engine = () => engineRef.current;
   const s = snap;
@@ -914,7 +981,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
 
   return (
     <>
-      <canvas id="scene" ref={sceneRef} aria-label="3D view of the world" />
+      <canvas key={generation} id="scene" ref={sceneRef} aria-label="3D view of the world" />
 
       {!chromeHidden && !starTrail && (
         <div className="world-top">
@@ -945,7 +1012,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
           <Compass engineRef={engineRef} flying={flying} label={headingRef} />
           <div className="place-text" aria-live="polite">
             <h1 className="sr-only">Tideline</h1>
-            <span className="place">{meta?.name ?? 'Loading…'}</span>
+            <span className="place">{meta ? meta.name ?? coordinates : 'Loading…'}</span>
             <span className="sub">
               <span ref={headingRef} className="compass-deg" />
               {s?.simulated && <span className="badge sim">WHAT-IF</span>}
