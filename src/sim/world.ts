@@ -371,6 +371,34 @@ export class World {
     this.pump();
   }
 
+  private preparingLand = false;
+
+  /** While crossing the margin before a shift, prepare one incoming mask
+   *  per tick. The prefetched DEM already fetched the same water tiles.
+   *  A cache miss must leave loadLand free to fetch them on entry. */
+  async prepareLand(di: number, dj: number) {
+    if (this.preparingLand || this.disposed || this.src || this.simulationOnly || !this.landFrom) return;
+    const { ci, cj } = this;
+    for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) {
+      if (Math.abs(di + x) <= 1 && Math.abs(dj + y) <= 1) continue;
+      const i = ci + di + x, j = cj + dj + y, k = key(i, j);
+      if (!this.full.has(k) || this.landTiles.has(k)) continue;
+      const current = () => !this.disposed && !this.src && ci === this.ci && cj === this.cj;
+      this.preparingLand = true;
+      try {
+        const grid = await landGrid(this.box(i, j), this.tw, this.th, LAND_Z,
+          (z, tx, ty) => this.masks.get(`${z}/${tx}/${ty}`) ?? Promise.resolve(null), current);
+        if (!current()) return;
+        if (!grid || this.landTiles.has(k)) continue;
+        this.landTiles.set(k, grid);
+        this.trim(this.landTiles);
+        return;
+      } finally {
+        this.preparingLand = false;
+      }
+    }
+  }
+
   /** The water map's land grid for a window tile; re-floods when it lands. */
   private async loadLand(i: number, j: number) {
     const k = key(i, j);
@@ -458,6 +486,8 @@ export class World {
           this.place(i, j, true, true);
         }
       }
+    // Prepared masks have no later loadLand callback to level incoming lakes.
+    if (!this.src) this.levelWindowLakes();
     void this.loadCoarse(this.ci, this.cj).then(() => {
       // Fill any gaps in the new window from the fresh coarse block.
       let any = false;

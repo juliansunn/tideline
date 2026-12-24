@@ -174,8 +174,9 @@ export const LAND_FLOOR_M = -10;
 /** The water map's verdict (MAP_* in flood.ts: land, ocean, inland water; 0
  *  where no mask) on a cols × rows grid of cell centres over a lon/lat box
  *  (w s e n), row 0 north, from the zoom-z masks that get() returns. Null when
- *  no mask could be had. */
-export async function landGrid(box: [number, number, number, number], cols: number, rows: number, z: number, get: (z: number, x: number, y: number) => Promise<WaterMask | null>): Promise<Uint8Array | null> {
+ *  no mask could be had. Advance preparation requires complete coverage
+ *  and yields between strips. Visible tiles can use partial data immediately. */
+export async function landGrid(box: [number, number, number, number], cols: number, rows: number, z: number, get: (z: number, x: number, y: number) => Promise<WaterMask | null>, preparing?: () => boolean): Promise<Uint8Array | null> {
   const [w, s, e, n] = box, Z = 2 ** z;
   const fxOf = (lon: number) => ((lon + 180) / 360) * Z;
   const fyOf = (lat: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Z; };
@@ -186,11 +187,15 @@ export async function landGrid(box: [number, number, number, number], cols: numb
     const x = x0 + (k % mw), y = y0 + Math.floor(k / mw);
     return get(z, x, y).catch(() => null).then((m) => { masks[k] = m; m?.image.close(); });
   }));
-  if (!masks.some(Boolean)) return null;
+  if (!masks.some(Boolean) || (preparing && (!masks.every(Boolean) || !preparing()))) return null;
   const out = new Uint8Array(cols * rows);
   const fx = new Float64Array(cols);
   for (let c = 0; c < cols; c++) fx[c] = fxOf(w + ((c + 0.5) / cols) * (e - w));
   for (let r = 0; r < rows; r++) {
+    if (preparing && r && r % 80 === 0) {
+      await new Promise(requestAnimationFrame);
+      if (!preparing()) return null;
+    }
     const fy = fyOf(n - ((r + 0.5) / rows) * (n - s)), ty = Math.floor(fy);
     for (let c = 0; c < cols; c++) {
       const tx = Math.floor(fx[c]), m = tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1 ? masks[(ty - y0) * mw + tx - x0] : null;
