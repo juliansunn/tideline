@@ -2,6 +2,10 @@
   "name": "tideline",
   "version": "0.2.0",
   "private": true,
+  "description": "A simulated United States you can explore in 3D, change, and fly through, with live tides, waves and weather",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/juliansunn/tideline.git" },
+  "engines": { "node": "^22.18.0 || >=24.0.0" },
   "type": "module",
   "scripts": {
     "dev": "next dev",

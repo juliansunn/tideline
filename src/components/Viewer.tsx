@@ -42,6 +42,7 @@ import { LoadProgress, TileBar } from '@/components/LoadProgress';
 import { AwayPause } from '@/components/AwayPause';
 import { pagePresence, whilePresent } from '@/lib/presence';
 import { EOX_ATTRIBUTION, inUsgsCoverage } from '@/data/imagery';
+import { MapCredits } from './MapCredits';
 
 /** Weather and swell over time (Open-Meteo), tide context: fetched by the
  *  browser itself (src/data/conditions.ts), snapped to a ~5 km grid as before. */
@@ -1181,6 +1182,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
           {s.probe.surf && <div className="probe-spans">{s.probe.surf}</div>}
         </div>
       )}
+
+      <MapCredits plain={starTrail} />
 
       <div className={`overlay${(stream || (s && viewReady)) && !error ? ' done' : ''}`}>
         <LoadProgress text={error ?? progress} done={!!(stream || (s && viewReady)) && !error} error={!!error} />
