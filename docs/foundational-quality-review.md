@@ -38,6 +38,17 @@ Both runs had 16.7 ms median intervals on every flight. Flight intervals over 50
 
 Isolated production build, typecheck and 465 tests passed. An earlier run failed the randomized Kraken idle-loss test once. It passed unchanged on subsequent runs. These checks exclude concurrent terrain work.
 
+### Land mask cost during flight
+
+A Chrome trace of the UCSC approach recorded a 161 ms main-thread animation task immediately **before** the 150 ms interval. The route's `slowFrames.cpu` measures the callback after the gap, so a small value cannot rule out a long previous frame. Continuous ocean flight reproduced a pause when the 3 × 3 terrain window shifted, without another call to `Aircraft.place`.
+
+On top of `f4edfc6`, [erodeLand](../src/sim/flood.ts) now tracks the last row blocked by each column's nearby water or unmapped cells. A full 2880 × 1920 pass uses 11,520 temporary array bytes instead of 5,552,644, excluding input and output. The shoreline buffer, square neighborhood and treatment of grid edges stay the same.
+
+* A temporary Chrome comparison used one West Cliff land grid captured after nine tiles loaded at 960 × 600, rung 4. Both versions processed the same bytes into preallocated outputs, alternating order for 24 pairs at radius 5. Median time fell from 21.4 to 9.1 ms. All 5,529,600 cells matched. Separate comparisons matched on 10,000 randomized row bands. [Regression tests](../tests/erodeLand.test.ts) check against a brute-force implementation including thin grids and radii larger than the map.
+* A temporary timing wrapper measured `Engine.refreshLand` on production builds before and after. Fly the benchmark's ocean leg for eight seconds without resetting, then reset to the forest leg. The two ocean updates around the shift took 86 and 88 ms before, 27 and 22 ms after. The first forest update took 84 and 59 ms respectively. The largest intervals on those segments went from 150 to 100 ms and 150 to 133 ms. These are individual runs with different live tile arrivals. They do not establish a repeatable frame-time gain.
+* The separate [full desktop journey](bench/foundation/followup/land-mask.json) on the same patched base finished without a crash or page error. Twelve flight intervals exceeded 100 ms. The Wharf and return each had a 33.3 ms median, with worst flight interval 216.7 ms at the Wharf. The faster mask alone does not ensure smooth rendering.
+* Remaining work includes measuring the land counts and texture uploads separately. Keep the main-thread trace aligned to the callback preceding each gap. Severe host memory pressure was not reproduced in this comparison.
+
 ### Follow-up verification
 
 Use the server commands below. The current recovery probe waits up to 60 seconds for a replacement, then checks advancing draws twice per loss. The route permits startup callbacks before the first draw but rejects empty flight frames. New commands for the desktop repeat and the fixed view follow.

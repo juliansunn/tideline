@@ -61,28 +61,31 @@ export function changedRows(a: Uint8Array, b: Uint8Array, width: number, height:
 /** land with every cell within r cells (a square) of a non-land cell cleared.
  *  With out and y0..y1: only those rows of out are redone (land changed on rows within r of them). */
 export function erodeLand(land: Uint8Array, width: number, height: number, r: number, out: Uint8Array = new Uint8Array(land.length), y0 = 0, y1 = height): Uint8Array {
-  // Rows y0..y1 of out (the rest kept): rows, then columns; a cell stays when its window has no non-land cell.
-  const t0 = Math.max(0, y0 - r), t1 = Math.min(height, y1 + r);
-  const tmp = new Uint8Array((t1 - t0) * width); // tmp row y at (y - t0) * width
-  // Rows: zeros before each x (a prefix count); a cell's window is clear when the count doesn't move across it.
-  const pre = new Int32Array(width + 1);
-  for (let y = t0; y < t1; y++) {
-    const o = y * width, ot = (y - t0) * width;
-    for (let x = 0; x < width; x++) pre[x + 1] = pre[x] + (land[o + x] === 1 ? 0 : 1);
+  // A non-land run blocks its columns (plus r on either side) through
+  // row y+r. Visit rows in order, so a later run can only extend that
+  // deadline. Emit a row once we've seen the bottom of its square window.
+  const blockedUntil = new Int32Array(width); // exclusive, zero means clear
+  const last = Math.min(height, y1 + r);
+  let next = y0;
+  for (let y = Math.max(0, y0 - r); y < last; y++) {
+    const offset = y * width;
+    // Merge overlapping ranges so even a checkerboard writes each column once.
+    let start = 0, end = 0;
     for (let x = 0; x < width; x++) {
-      const a = x - r, b = x + r + 1; // past the edge counts as land
-      tmp[ot + x] = pre[b < width ? b : width] === pre[a > 0 ? a : 0] ? 1 : 0;
+      if (land[offset + x] === MAP_LAND) continue;
+      if (x - r > end) {
+        if (end) blockedUntil.fill(y + r + 1, start, end);
+        start = x - r;
+      }
+      end = x + r + 1;
     }
-  }
-  // Columns: a running count per column, a row at a time (whole rows are
-  // contiguous; walking down each column strided the whole grid).
-  const zeros = new Int32Array(width);
-  for (let y = y0 - 2 * r; y < y1; y++) {
-    const a = y + r;
-    if (a >= t0 && a < t1) { const o = (a - t0) * width; for (let x = 0; x < width; x++) zeros[x] += 1 - tmp[o + x]; }
-    const b = y - r - 1;
-    if (b >= t0 && b < t1) { const o = (b - t0) * width; for (let x = 0; x < width; x++) zeros[x] -= 1 - tmp[o + x]; }
-    if (y >= y0) { const o = y * width; for (let x = 0; x < width; x++) out[o + x] = zeros[x] === 0 ? 1 : 0; }
+    if (end) blockedUntil.fill(y + r + 1, start, end);
+    // At the bottom edge there are no more blockers outside the grid.
+    while (next < y1 && (next + r <= y || y === height - 1)) {
+      const row = next * width;
+      for (let col = 0; col < width; col++) out[row + col] = blockedUntil[col] <= next ? 1 : 0;
+      next++;
+    }
   }
   return out;
 }
