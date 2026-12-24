@@ -69,7 +69,7 @@ const tileY = (lat: number, z: number) => {
 // ring out. uMorph runs 0 → 1 over MORPH_S.
 // Fade radially so neither the transition nor its corners trace the tile box.
 // Finish before the 0.004 overlap where the outer mesh can win the depth test.
-const INNER = 0.26, OUTER = 0.49;
+const INNER = 0.26, RIM = 0.46, OUTER = 0.49;
 const SAMPLE = /* glsl */ `${BED_GLSL}
 const float SEA = 1.5;
 float shore() { return uRise < 0.0 ? uLevel : SEA + uRise; }
@@ -116,21 +116,36 @@ float meshElev(sampler2D t, ivec2 size, float grid, vec2 uv) {
 }
 bool inBox(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
 vec2 boxUV(vec2 merc, vec4 box) { return (merc - box.xy) / (box.zw - box.xy); }
-float edgeBlend(vec2 uv, vec2 merc) {
+float edgeFrom(vec2 uv, vec2 merc, float inner) {
   vec2 d = uv - 0.5;
   float r2 = dot(d, d);
-  if (uHasPar < 0.5 || r2 <= ${INNER * INNER} || !inBox(boxUV(merc, uParMerc))) return 0.0;
-  return smoothstep(${INNER}, ${OUTER}, sqrt(r2));
+  if (uHasPar < 0.5 || r2 <= inner * inner || !inBox(boxUV(merc, uParMerc))) return 0.0;
+  return smoothstep(inner, ${OUTER}, sqrt(r2));
 }
+float edgeBlend(vec2 uv, vec2 merc) { return edgeFrom(uv, merc, ${INNER}); }
+// Recentred, a ring's edge easing sits elsewhere: that moves over with the
+// morph too. Only the new rim meets the outer mesh from the first frame.
+float rimBlend(vec2 uv, vec2 merc) { return edgeFrom(uv, merc, ${RIM}); }
+float parentElev(vec2 merc) { return meshElev(uParElev, uParSize, uParGrid, boxUV(merc, uParMerc)); }
 float morphK() { return smoothstep(0.0, 1.0, uMorph); }
 float fromElev(vec2 merc, float own) {
-  if (uHasPrev > 0.5) { vec2 uv = boxUV(merc, uPrevMerc); if (inBox(uv)) return meshElev(uPrevElev, uPrevSize, uPrevGrid, uv); }
+  if (uHasPrev > 0.5) {
+    vec2 uv = boxUV(merc, uPrevMerc);
+    if (inBox(uv)) {
+      float h = meshElev(uPrevElev, uPrevSize, uPrevGrid, uv), edge = edgeBlend(uv, merc);
+      return edge > 0.0 ? mix(h, parentElev(merc), edge) : h; // as it was drawn, its edge easing included
+    }
+  }
   if (uHasPar > 0.5) { vec2 uv = boxUV(merc, uParMerc); if (inBox(uv)) return meshElev(uParElev, uParSize, uParGrid, uv); }
   return own;
 }
 vec4 fromImg(vec2 merc) {
-  if (uHasPrev > 0.5) { vec2 uv = boxUV(merc, uPrevMerc); if (inBox(uv)) return vec4(texture(uPrevImg, uv).rgb, 1.0); }
-  if (uHasPar > 0.5) { vec2 uv = boxUV(merc, uParMerc); if (inBox(uv)) return vec4(texture(uParImg, uv).rgb, 1.0); }
+  vec2 par = boxUV(merc, uParMerc);
+  if (uHasPrev > 0.5) {
+    vec2 uv = boxUV(merc, uPrevMerc);
+    if (inBox(uv)) return vec4(mix(texture(uPrevImg, uv).rgb, textureLod(uParImg, par, 0.0).rgb, edgeBlend(uv, merc)), 1.0);
+  }
+  if (uHasPar > 0.5 && inBox(par)) return vec4(texture(uParImg, par).rgb, 1.0);
   return vec4(0.0);
 }
 `;
@@ -157,10 +172,15 @@ ${SAMPLE}void main() {
   float lat = degrees(atan(sinh(3.14159265 * (1.0 - 2.0 * merc.y))));
   float e = ringElev(aUV);
   float k = morphK();
-  // Newly resolved sea must meet the window immediately, even during the morph.
-  if (k < 1.0 && e > shore()) e = mix(fromElev(merc, e), e, k);
+  bool land = e > shore();
   float edge = edgeBlend(aUV, merc);
-  if (edge > 0.0) e = mix(e, meshElev(uParElev, uParSize, uParGrid, boxUV(merc, uParMerc)), edge);
+  if (edge > 0.0) e = mix(e, parentElev(merc), edge);
+  // Newly resolved sea must meet the window immediately, even during the morph.
+  if (k < 1.0 && land) {
+    e = mix(fromElev(merc, e), e, k);
+    float rim = rimBlend(aUV, merc);
+    if (rim > 0.0) e = mix(e, parentElev(merc), rim);
+  }
   float y = e > shore() ? e : uLevel;
   vH = y;
   vMerc = merc;
@@ -237,11 +257,14 @@ void main() {
   vec2 px = 1.0 / vec2(uRingSize);
   float k = morphK();
   float eOwn = re(vUV);
-  float eFrom = k < 1.0 && eOwn > shore() ? fromElev(vMerc, eOwn) : eOwn;
-  float e = mix(eFrom, eOwn, k);
-  float edge = edgeBlend(vUV, vMerc);
+  float e = eOwn;
+  float edge = edgeBlend(vUV, vMerc), rim = k < 1.0 ? rimBlend(vUV, vMerc) : 0.0;
   vec2 puv = boxUV(vMerc, uParMerc);
   if (edge > 0.0) e = mix(e, texElev(uParElev, uParSize, puv), edge);
+  if (k < 1.0 && eOwn > shore()) {
+    e = mix(fromElev(vMerc, e), e, k);
+    if (rim > 0.0) e = mix(e, texElev(uParElev, uParSize, puv), rim);
+  }
   if (e <= shore()) {
     col = aerialOcean(vPos, V, uLevel, 0.0);
   } else {
@@ -268,15 +291,16 @@ void main() {
       vec3 img = liftShadows(texture(uRingImg, vUV).rgb);
       albedo = mix(albedo, img, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
     }
+    vec3 parent = albedo;
+    if (edge > 0.0) {
+      vec3 img = liftShadows(texture(uParImg, puv).rgb);
+      parent = mix(ramp(e), img, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
+      albedo = mix(albedo, parent, edge);
+    }
     if (k < 1.0) {
       vec4 fi = fromImg(vMerc);
       vec3 from = mix(ramp(e), fi.rgb, fi.a * smoothstep(0.015, 0.05, max(fi.r, max(fi.g, fi.b))));
-      albedo = mix(from, albedo, k);
-    }
-    if (edge > 0.0) {
-      vec3 img = liftShadows(texture(uParImg, puv).rgb);
-      vec3 parent = mix(ramp(e), img, smoothstep(0.015, 0.05, max(img.r, max(img.g, img.b))));
-      albedo = mix(albedo, parent, edge);
+      albedo = mix(mix(from, albedo, k), parent, rim);
     }
     if (uRise < 0.0 && e <= 0.0 && lake < 0.3) albedo = seaBed(-e, n, e - uLevel);
     else albedo = rockFace(vPos, n, albedo, dist);
@@ -831,19 +855,21 @@ export class FarField {
       const vert = (i: number, j: number) => {
         const u = i / (r.grid - 1), v = j / (r.grid - 1);
         let h = bilinear(e, size, u, v);
-        if (k < 1 && h > sea) {
-          const m0 = r.merc[0] + u * (r.merc[2] - r.merc[0]), m1 = r.merc[1] + v * (r.merc[3] - r.merc[1]);
-          const from = (r.prev && sampleBox(r.prev.elev, r.prev.size, r.grid, r.prev.merc, m0, m1, sea, water)) ?? (par?.loaded && par.elev ? sampleBox(par.elev, par.n * T, par.grid, par.merc, m0, m1, sea, water) : null) ?? h;
-          h = from + (h - from) * k;
-        }
-        if (par?.elev && par.loaded) {
-          const r2 = (u - 0.5) ** 2 + (v - 0.5) ** 2;
-          if (r2 > INNER * INNER) {
-            const t = Math.min(1, (Math.sqrt(r2) - INNER) / (OUTER - INNER));
-            const mx = r.merc[0] + u * (r.merc[2] - r.merc[0]), my = r.merc[1] + v * (r.merc[3] - r.merc[1]);
-            const outer = sampleBox(par.elev, par.n * T, par.grid, par.merc, mx, my, sea, water);
-            if (outer !== null) h += (outer - h) * ease(t);
-          }
+        const land = h > sea;
+        const m0 = r.merc[0] + u * (r.merc[2] - r.merc[0]), m1 = r.merc[1] + v * (r.merc[3] - r.merc[1]);
+        const parent = () => (par?.elev ? sampleBox(par.elev, par.n * T, par.grid, par.merc, m0, m1, sea, water) : null);
+        /** h eased into the outer ring past `inner` from the centre of a box (edgeFrom in SAMPLE). */
+        const toParent = (h: number, u: number, v: number, inner: number) => {
+          const d = Math.hypot(u - 0.5, v - 0.5), outer = d > inner ? parent() : null;
+          return outer === null ? h : h + (outer - h) * ease(Math.min(1, (d - inner) / (OUTER - inner)));
+        };
+        h = toParent(h, u, v, INNER);
+        if (k < 1 && land) {
+          const p = r.prev;
+          let from = p ? sampleBox(p.elev, p.size, r.grid, p.merc, m0, m1, sea, water) : null;
+          if (p && from !== null) from = toParent(from, (m0 - p.merc[0]) / (p.merc[2] - p.merc[0]), (m1 - p.merc[1]) / (p.merc[3] - p.merc[1]), INNER);
+          from ??= parent() ?? h;
+          h = toParent(from + (h - from) * k, u, v, RIM);
         }
         return h > sea ? h : water;
       };

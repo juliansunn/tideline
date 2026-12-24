@@ -9,6 +9,7 @@
 // All in texel units of the window's elevation grid. The GLSL and the CPU
 // mirror (clipHeight) are kept side by side so they stay identical.
 
+import { HEIGHT_EASE_GLSL } from './heightEase';
 import { gridMeshHeight } from './meshHeight';
 
 /** Morph from M0 to M1 of a level's half-width; beyond M1 it is the coarser level. */
@@ -77,7 +78,7 @@ export function clipHeight(st: ClipState, tx: number, ty: number, elev: (x: numb
 }
 
 /** GLSL: uniforms + the same functions (needs COMMON's elevAt / uSize). */
-export const CLIP_GLSL = /* glsl */ `
+export const CLIP_GLSL = /* glsl */ `${HEIGHT_EASE_GLSL}
 const float M0 = ${M0.toFixed(4)};
 const float M1 = ${M1.toFixed(4)};
 uniform int uLod;            // this mesh's level
@@ -88,7 +89,7 @@ uniform vec2 uLodC[${MAX_LEVELS}]; // snapped centres
 float lodSpacing(int l) { return uLodS0 * exp2(float(l)); }
 float lodHalf(int l) { return 0.5 * uLodN * lodSpacing(l); }
 float lodDist(vec2 t) { vec2 d = abs(t - uLodEye.xy); return max(max(d.x, d.y), uLodEye.z); }
-float lodElev(vec2 t) { return elevAt(ivec2(round(t))); }
+float lodElev(vec2 t) { ivec2 p = ivec2(round(t)); return elevAt(p) + easeAt(p); }
 float lodVertexHeight(int l, vec2 t) {
   float s = lodSpacing(l);
   float hf = lodElev(t);

@@ -26,6 +26,7 @@ import { advanceWaterTravel, CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
 import { FarField } from './farField';
 import { WARP_SPEED } from './flightModel';
+import { HeightEase } from './heightEase';
 import { gridMeshHeight } from './meshHeight';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 import { CameraRig } from './camera';
@@ -450,8 +451,17 @@ export class Scene {
   /** Per level: its blocks (drawn when they can be seen and a finer level doesn't cover them). */
   private clipBlocks: Array<Array<{ mesh: THREE.Mesh; i0: number; i1: number; j0: number; j1: number }>> = [];
   private heightWindow: THREE.Group | null = null;
-  private readonly elevTexel = (x: number, y: number) =>
-    this.elev[Math.min(this.height - 1, Math.max(0, Math.round(y))) * this.width + Math.min(this.width - 1, Math.max(0, Math.round(x)))];
+  /** Window heights replaced on screen ease over (a survey landing on a drawn tile). */
+  private ease: HeightEase;
+  /** The heights the GPU has. The world writes arrivals into elev up to a
+   *  flush (350 ms) before they're uploaded: ground queries go by what's drawn. */
+  private drawnElev: Float32Array;
+  /** The array just slid with a window shift: its cells moved, they didn't change. */
+  private elevSlid = false;
+  private readonly elevTexel = (x: number, y: number) => {
+    const cx = Math.min(this.width - 1, Math.max(0, Math.round(x))), cy = Math.min(this.height - 1, Math.max(0, Math.round(y)));
+    return this.drawnElev[cy * this.width + cx] + this.ease.at(cx, cy);
+  };
   /** Explore mode: which window tiles are loaded (see World.tileReady). With
    *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
   setTileReady(ready: number[], snap = false, shift?: [number, number]) {
@@ -460,12 +470,21 @@ export class Scene {
     if (snap) {
       // After a window shift by (di, dj) tiles, a tile still fading keeps its progress
       // in its new slot (else it would jump to done: a ground step under you).
+      // One that comes into the window already loaded (prefetched) was the ring's
+      // ground until now: it grows out of it like any other arrival. After a jump
+      // to somewhere else nothing here was on screen: show what's loaded at once.
       const [di, dj] = shift ?? [9, 9];
+      const slid = Math.abs(di) < 3 && Math.abs(dj) < 3;
+      if (shift) {
+        this.ease.shift(di, dj);
+        this.elevSlid = true;
+        this.ringMap?.invalidate(); // drawn for the old window: tiles mid-morph read it this frame
+      }
       const prog = this.tileProg.slice(), dist = this.tileD.slice();
       for (let i = 0; i < 9; i++) {
         const oc = (i % 3) + di, or = Math.floor(i / 3) - dj;
         const inside = oc >= 0 && oc < 3 && or >= 0 && or < 3;
-        this.tileProg[i] = inside ? Math.min(ready[i], prog[or * 3 + oc]) : ready[i];
+        this.tileProg[i] = inside ? Math.min(ready[i], prog[or * 3 + oc]) : slid ? 0 : ready[i];
         this.tileD[i] = inside ? dist[or * 3 + oc] : Infinity;
       }
     }
@@ -477,9 +496,10 @@ export class Scene {
   }) {
     const { elev, width, height, extent } = opts;
     this.canvas = canvas;
-    this.elev = elev;
+    this.elev = this.drawnElev = elev;
     this.width = width;
     this.height = height;
+    this.ease = new HeightEase(width, height);
     this.extent = extent;
     this.gridRows = opts.waterGrid;
     let mn = Infinity, mxe = -Infinity;
@@ -553,6 +573,7 @@ export class Scene {
       ...this.wakes.uniforms,
       uFloatLinear: { value: linear },
       uElev: { value: this.elevTex },
+      ...this.ease.uniforms,
       uElevSoft: { value: this.elevTex },
       uElevGrad: { value: this.elevTex },
       uGradOn: { value: 0 },
@@ -931,13 +952,17 @@ export class Scene {
     // Keep patterns fixed across overlapping windows. After a distant jump
     // re-anchor for sub-metre float precision (compare consecutive centres,
     // so a continuous flight never resets the pattern).
-    const [west, south, east, north] = bbox;
+    // The terrain mesh runs from the first cell's centre to the last one's, and
+    // the window moves by whole cells: map lon/lat the same way, or buildings,
+    // photo and rings slide a third of a cell over the ground at every shift.
+    const hx = (bbox[2] - bbox[0]) / (2 * this.width), hy = (bbox[3] - bbox[1]) / (2 * this.height);
+    const west = bbox[0] + hx, south = bbox[1] + hy, east = bbox[2] - hx, north = bbox[3] - hy;
     const prev = this.far.origin;
     if (!this.oceanAnchor || Math.abs(prev.x - (west + east) / 2) > east - west ||
         Math.abs(prev.y - (south + north) / 2) > north - south) {
       this.oceanAnchor = [west, north];
     }
-    this.far.setWindow(bbox, this.extent);
+    this.far.setWindow([west, south, east, north], this.extent);
     const [ox, oz] = this.far.toLocal(...this.oceanAnchor);
     (this.uniforms.uOceanOffset.value as THREE.Vector2).set(-ox, -oz);
     if (!this.quad && Scene.quadWanted()) this.setQuadTerrain(true);
@@ -1092,7 +1117,18 @@ export class Scene {
       const r = this.sendChanged(this.landTex, gl.RED, gl.UNSIGNED_BYTE);
       if (r) this.lakes?.refresh(r.x0, r.y0, r.x1, r.y1);
     }
-    const edit = this.sendChanged(this.elevTex, gl.RED, gl.FLOAT);
+    const slid = this.elevSlid;
+    this.elevSlid = false;
+    const edit = this.sendChanged(this.elevTex, gl.RED, gl.FLOAT, (r, prev) => {
+      if (slid || !this.clip || !this.nearOn || this.quadOn) return;
+      const old = new Float32Array(prev.buffer, prev.byteOffset, this.elev.length), tw = this.width / 3, th = this.height / 3;
+      for (let i = 0; i < 9; i++) {
+        const x = (i % 3) * tw, y = Math.floor(i / 3) * th;
+        if (this.tileProg[i] > 0 && r.x0 < x + tw && r.x1 > x && r.y0 < y + th && r.y1 > y) this.ease.hold(i, old, this.elev);
+      }
+    });
+    const sent = this.sent.get(this.elevTex);
+    if (sent && sent.buffer !== this.drawnElev.buffer) this.drawnElev = new Float32Array(sent.buffer, sent.byteOffset, this.elev.length);
     if (!edit) return null;
     const d = this.elevDirty;
     this.elevDirty = d ? {
@@ -1114,7 +1150,7 @@ export class Scene {
    *  flood mask): only the rectangle that changed goes to the GPU. These are
    *  window-sized (2880 × 1920 on desktop, up to 22 MB) and each full upload
    *  stalled a frame by 100 ms or more. Null when nothing changed. */
-  private sendChanged(tex: THREE.DataTexture, glFormat: number, glType: number) {
+  private sendChanged(tex: THREE.DataTexture, glFormat: number, glType: number, before?: (r: Rect, prev: Uint8Array) => void) {
     const img = tex.image as { data: ArrayBufferView; width: number; height: number };
     const cur = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
     const H = img.height, rowB = cur.length / H;
@@ -1128,6 +1164,7 @@ export class Scene {
     }
     const rect = changedRect(cur, prev, img.width, H);
     if (!rect) return null;
+    before?.(rect, prev);
     const { x0, x1, y0, y1 } = rect;
     const pixelB = rowB / img.width;
     for (let y = y0; y < y1; y++) {
@@ -1650,6 +1687,7 @@ export class Scene {
     // Blends advance at most a 30 fps frame's worth per frame: a stall
     // pauses them instead of landing a big step in one frame.
     const bdt = Math.min(dt, 1 / 30);
+    this.ease.step(bdt / Scene.TILE_FADE_S);
     // Tiles start growing once what they grow out of is drawn (rings + map).
     const canGrow = this.quadOn || !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
     for (let i = 0; i < 9; i++) {
@@ -1710,7 +1748,7 @@ export class Scene {
         // The LOD surface shifts a little as the eye moves: redraw in steps.
         const c = this.clip;
         const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
-        const terrain = `${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}`;
+        const terrain = `${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${this.ease.signature(Scene.MAP_STEPS)}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}`;
         this.groundMap.update(`${terrain}|${lodSig}`, [this.far.heightGroup, this.heightWindow], terrain);
       }
     }
@@ -1813,6 +1851,7 @@ export class Scene {
     this.setFocus(null, String);
     this.labelBox?.remove();
     for (const d of this.disposables) d.dispose();
+    this.ease.dispose();
     this.far?.dispose();
     this.quad?.dispose();
     this.post?.dispose();

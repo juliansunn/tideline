@@ -580,7 +580,8 @@ export class Engine {
   private relief = 0;
   /** Auto: 2× where the land is low and gentle (a coast reads), easing to true
    *  scale where it's rugged (2× turns granite domes into needles), by the
-   *  spread of ground heights within ~7 km of the view, checked twice a second. */
+   *  spread of ground heights within ~7 km of the view, checked twice a second.
+   *  Flying keeps the scale it took off to: hills ahead mustn't sink or grow. */
   private autoRelief(nowMs: number, dt: number) {
     const s = this.scene;
     if (nowMs - this.exagAt > 500) {
@@ -594,7 +595,7 @@ export class Engine {
         hs.sort((a, b) => a - b);
         const relief = hs[Math.floor(hs.length * 0.95)] - hs[Math.floor(hs.length * 0.05)];
         this.relief = Math.min(1, Math.max(0, (relief - 300) / 900));
-        this.exagGoal = 2 - this.relief;
+        if (!s.flying) this.exagGoal = 2 - this.relief;
       }
     }
     const ru = s.shared.uRelief as { value: number };
