@@ -34,12 +34,12 @@ test('keeps water continuous across successive window shifts and local after a d
   const far = Object.assign(Object.create(FarField.prototype), { origin: new Vector4(), scale: new Vector2() });
   const offset = new Vector2();
   const scene = Object.assign(Object.create(Scene.prototype), {
-    far, extent: [18000, 12000], uniforms: { uOceanOffset: { value: offset } },
+    far, extent: [18000, 12000], width: 2880, height: 1920, uniforms: { uOceanOffset: { value: offset } },
   }) as Scene;
   for (let i = 0; i <= 40; i++) {
     const west = -122 + i * 0.06;
     scene.setGeo([west, 37, west + 0.18, 37.108]);
-    expect(offset.x).toBeCloseTo(6000 * i);
+    expect(offset.x).toBeCloseTo((18000 / 2879) * 960 * i); // a tile is 960 whole cells
   }
   scene.setGeo([-156, 19.6, -155.82, 19.708]);
   expect(offset.length()).toBeCloseTo(0);

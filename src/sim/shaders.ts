@@ -1182,7 +1182,8 @@ void main() {
   vec3 albedo;
   vec3 photo = vec3(0.0);
   if (uUseImagery) {
-    photo = closeUp(vPos.xz, uImagery, vUV);
+    // The photo covers the cells' full width, the mesh their centres.
+    photo = closeUp(vPos.xz, uImagery, (vUV * vec2(uSize - 1) + 0.5) / vec2(uSize));
     vec3 img = liftShadows(photo);
     // Steep faces: imagery is smeared there, so rock instead (rockFace).
     albedo = rockFace(vPos, n, img, length(uEye - vPos));
