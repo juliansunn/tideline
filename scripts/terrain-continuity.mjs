@@ -10,6 +10,8 @@
 //          pixels that change brightness from one frame to the next.
 //   cross: the camera glides inland from the cliffs to the UCSC forest, so
 //          the 3×3 window shifts and prefetched tiles enter it ahead of you.
+//   back:  gliding on inland from the campus, looking back at the tiles that
+//          leave the window.
 import { mkdir, writeFile } from 'node:fs/promises';
 import { openBenchPage } from './bench-browser.mjs';
 
@@ -227,31 +229,39 @@ if (wants('light')) {
     await h.close();
   }
 }
-if (wants('cross')) {
+for (const [name, lat0, lon0, yaw, distance, watchLat] of [['cross', 36.9517, -122.0368, 0.2, 900, 37.0], ['back', 36.985, -122.05, 0.2 + Math.PI, 2500, 36.975]]) {
+  if (!wants(name)) continue;
   const c = await open(false);
+  if (name === 'back') {
+    await c.page.evaluate(([lat, lon, yaw, distance]) => {
+      const s = window.__tideline.scene, [x, z] = s.farField.toLocal(lon, lat);
+      Object.assign(s.camera, { target: [x, 0, z], yaw, pitch: 0.3, distance });
+    }, [lat0, lon0, yaw, distance]);
+    await c.page.waitForTimeout(3000); // the window follows
+  }
   await c.page.waitForFunction(() => window.__world.loadedCount() === 9 && !window.__world.refining, null, { timeout: 60000 }).catch(() => {});
   await c.page.waitForTimeout(5000); // the ring around the window prefetches
   const extent = await c.page.evaluate(() => window.__tideline.scene.extent);
-  await c.page.evaluate(() => {
-    window.__w = window.__watch(37.0, -122.045, 6000, 25);
+  await c.page.evaluate(([lat0, lon0, yaw, distance, watchLat]) => {
+    window.__w = window.__watch(watchLat, -122.045, 6000, 25);
     const s = window.__tideline.scene, t0 = performance.now(), secs = 40;
     window.__glide = new Promise(done => {
       const step = () => {
         const u = Math.min(1, (performance.now() - t0) / 1000 / secs);
-        const [x, z] = s.farField.toLocal(-122.0368 - 0.02 * u, 36.9517 + 0.07 * u);
-        Object.assign(s.camera, { yaw: 0.2, pitch: 0.3, distance: 900 });
+        const [x, z] = s.farField.toLocal(lon0 - 0.02 * u, lat0 + 0.07 * u);
+        Object.assign(s.camera, { yaw, pitch: 0.3, distance });
         s.camera.target[0] = x; s.camera.target[2] = z;
         if (u < 1) requestAnimationFrame(step); else done();
       };
       step();
     });
-  });
+  }, [lat0, lon0, yaw, distance, watchLat]);
   await c.page.evaluate(() => window.__glide);
   await c.page.waitForTimeout(3000);
-  report.cross = { extent, ...(await c.page.evaluate(() => window.__w.stop())), end: await c.page.evaluate(status), seam: await c.page.evaluate(() => window.__seam()), errors: c.errors };
-  await c.page.screenshot({ path: dir + '/cross.jpg' });
-  const { steps, ...sum } = report.cross;
-  console.log('cross', JSON.stringify(sum));
+  report[name] = { extent, ...(await c.page.evaluate(() => window.__w.stop())), end: await c.page.evaluate(status), seam: await c.page.evaluate(() => window.__seam()), errors: c.errors };
+  await c.page.screenshot({ path: dir + '/' + name + '.jpg' });
+  const { steps, ...sum } = report[name];
+  console.log(name, JSON.stringify(sum));
   await save();
   await c.close();
 }

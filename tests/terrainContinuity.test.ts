@@ -90,7 +90,7 @@ test('the slopes and the smoothed seabed read the eased heights the mesh draws',
 // --- the window moving on by a tile ---
 
 const windowScene = (prog: number[]) => Object.assign(Object.create(Scene.prototype), {
-  tileTarget: new Array(9).fill(1), tileProg: prog, tileD: new Array(9).fill(5000),
+  tileTarget: new Array(9).fill(1), tileProg: prog, tileLeaving: new Array(9).fill(false), tileD: new Array(9).fill(5000),
   ease: new HeightEase(W, H), ringMap: { invalidate: vi.fn() },
 }) as unknown as Pick<Scene, 'setTileReady'> & { tileProg: number[]; ringMap: { invalidate: ReturnType<typeof vi.fn> } };
 
@@ -99,6 +99,28 @@ test('a prefetched tile grows out of the ring when the window reaches it', () =>
   s.setTileReady(new Array(9).fill(1), true, [0, 1]); // one tile north: a new top row
   expect(s.tileProg).toEqual([0, 0, 0, 1, 1, 1, 0.4, 1, 1]);
   expect(s.ringMap.invalidate).toHaveBeenCalled();
+});
+
+test('the window waits for the tiles it leaves behind to fade, and lets them back if you turn round', () => {
+  const s = Object.assign(windowScene(new Array(9).fill(1)), {
+    tileLeaving: new Array(9).fill(false), nearOn: true, quadOn: false, far: { underReady: true }, uniforms: { uROn: { value: 1 } },
+  }) as unknown as Pick<Scene, 'readyToShift' | 'setTileReady'> & { tileProg: number[]; tileLeaving: boolean[]; far: { underReady: boolean } };
+  const leaving = () => s.tileLeaving.flatMap((l, i) => (l ? [i] : []));
+  expect(s.readyToShift(0, 1)).toBe(false); // north: the south row goes
+  expect(leaving()).toEqual([6, 7, 8]);
+  expect(s.readyToShift(1, 0)).toBe(false); // east: the west column
+  expect(leaving()).toEqual([0, 3, 6]);
+  expect(s.readyToShift(0, 0)).toBe(true); // turned round
+  expect(leaving()).toEqual([]);
+  s.tileProg = [1, 1, 1, 1, 1, 1, 0, 0, 0];
+  expect(s.readyToShift(0, 1)).toBe(true);
+  s.setTileReady(new Array(9).fill(1), true, [0, 1]);
+  expect(leaving()).toEqual([]);
+  expect(s.tileProg).toEqual([0, 0, 0, 1, 1, 1, 1, 1, 1]);
+  // Nothing waits when the camera is a whole tile out, or there is no ring to fade into.
+  expect(s.readyToShift(2, 0)).toBe(true);
+  s.far.underReady = false;
+  expect(s.readyToShift(0, 1)).toBe(true);
 });
 
 test('a jump elsewhere shows what is loaded at once', () => {

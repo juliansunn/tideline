@@ -430,6 +430,8 @@ export class Scene {
   private tileTarget = new Array(9).fill(1);
   /** Per window tile: 0..1 dissolve/morph progress (the uniform is this × winFade). */
   private tileProg = new Array(9).fill(1);
+  /** Window tiles about to leave: they sink back into the ring first (see readyToShift). */
+  private tileLeaving = new Array<boolean>(9).fill(false);
   /** Eye's distance to each window tile last frame (for the approach term). */
   private tileD = new Array(9).fill(Infinity);
   /** Distance (m) from the eye to the nearest point of window tile i (row-major from the north-west). */
@@ -462,12 +464,31 @@ export class Scene {
     const cx = Math.min(this.width - 1, Math.max(0, Math.round(x))), cy = Math.min(this.height - 1, Math.max(0, Math.round(y)));
     return this.drawnElev[cy * this.width + cx] + this.ease.at(cx, cy);
   };
+  /** Explore mode: may the window move on by (di, dj) tiles now? The tiles it
+   *  leaves behind fade into the ring under them first, so nothing steps when
+   *  they go. Ask until it's true; a move no longer wanted (0, 0) brings them
+   *  back. More than a tile at once means the camera is off the middle by a
+   *  whole tile or jumped: that doesn't wait. */
+  readyToShift(di: number, dj: number) {
+    const wait = Math.abs(di) <= 1 && Math.abs(dj) <= 1 && this.nearOn && !this.quadOn && this.canGrow;
+    this.tileLeaving = this.tileLeaving.map((_, i) => {
+      const c = (i % 3) - di, r = Math.floor(i / 3) + dj; // its slot after the move
+      return wait && (c < 0 || c > 2 || r < 0 || r > 2);
+    });
+    return this.tileLeaving.every((l, i) => !l || this.tileProg[i] <= 0);
+  }
+  /** What window tiles grow out of (and sink into) is drawn: rings + map. */
+  private get canGrow() {
+    return this.quadOn || !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
+  }
+
   /** Explore mode: which window tiles are loaded (see World.tileReady). With
    *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
   setTileReady(ready: number[], snap = false, shift?: [number, number]) {
     if (!snap) ready.forEach((v, i) => { if (v >= 1 && this.tileTarget[i] < 1 && this.nearOn) stats.note('window-tile'); });
     this.tileTarget = ready.slice();
     if (snap) {
+      this.tileLeaving.fill(false);
       // After a window shift by (di, dj) tiles, a tile still fading keeps its progress
       // in its new slot (else it would jump to done: a ground step under you).
       // One that comes into the window already loaded (prefetched) was the ring's
@@ -1693,9 +1714,9 @@ export class Scene {
     const bdt = Math.min(dt, 1 / 30);
     this.ease.step(bdt / Scene.TILE_FADE_S);
     // Tiles start growing once what they grow out of is drawn (rings + map).
-    const canGrow = this.quadOn || !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
+    const canGrow = this.canGrow;
     for (let i = 0; i < 9; i++) {
-      const g = this.tileTarget[i];
+      const g = this.tileLeaving[i] ? 0 : this.tileTarget[i];
       const d = this.tileDist(i, eye);
       const closing = Number.isFinite(this.tileD[i]) ? Math.max(0, this.tileD[i] - d) : 0;
       this.tileD[i] = d;
@@ -1710,7 +1731,7 @@ export class Scene {
           const approach = Math.min(closing / Scene.TILE_APPROACH_M, bdt / Scene.TILE_FADE_S);
           this.tileProg[i] = Math.min(g, this.tileProg[i] + bdt * rate + approach);
         }
-      } else this.tileProg[i] = g;
+      } else this.tileProg[i] = this.tileLeaving[i] ? Math.max(0, this.tileProg[i] - bdt / Scene.TILE_FADE_S) : g;
     }
     if (this.far) {
       const [tx, , tz] = this.camera.target;
