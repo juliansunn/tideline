@@ -1,6 +1,6 @@
 // Live traffic for explore mode: real aircraft (adsb.lol) drawn as instanced
 // meshes per family. Fixes
-// arrive every few seconds; between them each one is dead-reckoned along
+// arrive about every 30 seconds (airPoll.ts); between them each one is dead-reckoned along
 // its velocity, and a new fix is eased into over a second or so instead of
 // snapping. Models grow with distance so they stay visible from high up.
 
@@ -8,6 +8,7 @@ import * as THREE from 'three';
 import { COMMON } from './shaders';
 import type { Scene } from './scene';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { AIR_RETRY_MS, airDue, airRestMs, coast, type AirAsk } from './airPoll';
 import { advance, type Plane } from '../data/traffic';
 import { aircraftKind, airlineOf, FAMILIES, privateColour, type Family } from '../data/aircraftTypes';
 
@@ -16,11 +17,10 @@ const MAX_PER_FAMILY: Record<Family, number> = { narrow: 250, wide: 120, quad: 4
 /** Pick radius around a plane on screen (CSS px). */
 const PICK_PX = 18;
 const EARTH_R = 6_371_000;
-const AIR_MS = 5000;
 /** Planes not in a reply for this long are dropped (s). */
-const PLANE_TTL = 30;
+const PLANE_TTL = 75;
 /** How fast a new fix's correction fades (s). */
-const EASE = 1.2;
+const EASE = 2.5;
 /** Farthest drawn (m from the eye). */
 const FAR_M = 160_000;
 /** Smallest drawn size as a share of the distance from the eye. */
@@ -252,7 +252,8 @@ export class Traffic {
   private c2 = new THREE.Color();
   private card: PlaneCard;
   private mat: THREE.RawShaderMaterial;
-  private lastAir = -Infinity;
+  private lastAir: AirAsk | null = null;
+  private airBlocked = -Infinity;
   private busy = { air: false };
   private prev = 0;
   private abort = new AbortController();
@@ -263,6 +264,8 @@ export class Traffic {
   private s = new THREE.Vector3();
   private c = new THREE.Color();
   enabled = true;
+  /** Told when adsb.lol's limit is reached (when it resets, unix ms) and when planes are back (null). */
+  onRest: ((until: number | null) => void) | null = null;
   /** Draw planes larger, each in a ring ("Highlight planes" in the settings). */
   highlight = false;
 
@@ -324,19 +327,24 @@ export class Traffic {
     if (!c) return;
     const [lon, lat] = c;
     const q = `lat=${lat.toFixed(3)}&lon=${lon.toFixed(3)}`;
-    if (!this.busy.air && nowMs - this.lastAir > AIR_MS) {
-      this.lastAir = nowMs;
+    // Wider from higher up: about twice the view distance, 20-100 nm.
+    const nm = Math.max(20, Math.min(100, (this.scene.camera.distance * 2) / 1852));
+    if (!this.busy.air && airDue(nowMs, this.lastAir, this.airBlocked, lat, lon, nm)) {
+      this.lastAir = { at: nowMs, lat, lon, nm };
       this.busy.air = true;
-      // Wider from higher up: about twice the view distance, 20-100 nm.
-      const nm = Math.max(20, Math.min(100, (this.scene.camera.distance * 2) / 1852));
       fetch(`/api/traffic/air?${q}&r=${Math.round(nm)}`, { signal: this.abort.signal })
         .then((r) => {
-          // Unavailable (rate limited upstream): ask again in 20 s, keep what's drawn.
-          if (!r.ok) { this.lastAir = performance.now() + 15000; return null; }
-          return r.json() as Promise<{ planes?: Plane[] }>;
+          // Unavailable: ask again later, keep what's drawn. 429 says when (restS).
+          if (!r.ok && r.status !== 429) throw new Error(`HTTP ${r.status}`);
+          return r.json() as Promise<{ planes?: Plane[]; restS?: number }>;
         })
-        .then((b) => { if (b) this.takePlanes(b.planes ?? []); })
-        .catch(() => {})
+        .then((b) => {
+          if (this.disposed) return;
+          if (b.restS) this.airBlocked = performance.now() + airRestMs(b.restS);
+          this.onRest?.(b.restS ? Date.now() + b.restS * 1000 : null);
+          this.takePlanes(b.planes ?? []);
+        })
+        .catch(() => { this.airBlocked = performance.now() + AIR_RETRY_MS; })
         .finally(() => { this.busy.air = false; });
     }
   }
@@ -348,17 +356,18 @@ export class Traffic {
     const had = map.get(id);
     const now = Date.now() / 1000;
     const t: Track = { ...fix, ox: 0, oz: 0, oy: 0, px: 0, pz: 0, py: 0, drawn: false, seen: now, turn: 0, bank: had?.bank ?? 0, wx: 0, wy: 0, wz: 0, visible: false };
-    // Turn rate from the change in track between fixes (a few seconds apart).
-    if (had && t.t - had.t > 0.8 && t.t - had.t < 30) {
+    // Turn rate from the change in track between fixes (up to a minute or so apart).
+    if (had && t.t - had.t > 0.8 && t.t - had.t < 90) {
       const d = Math.atan2(Math.sin(t.heading - had.heading), Math.cos(t.heading - had.heading));
       t.turn = Math.max(-0.1, Math.min(0.1, d / (t.t - had.t)));
     } else if (had) t.turn = had.turn;
     if (had?.drawn) {
-      const [la, lo] = advance(t.lat, t.lon, t.vN, t.vE, Math.max(0, Math.min(30, now - t.t)));
+      const on = coast(now - t.t, t.alt === null);
+      const [la, lo] = advance(t.lat, t.lon, t.vN, t.vE, on.along);
       const [x, z] = far.toLocal(lo, la);
       t.ox = had.px - x;
       t.oz = had.pz - z;
-      if (t.alt !== null && had.alt !== null) t.oy = had.py - (t.alt + t.vy * Math.max(0, Math.min(30, now - t.t)));
+      if (t.alt !== null && had.alt !== null) t.oy = had.py - (t.alt + t.vy * on.climb);
       t.px = had.px; t.pz = had.pz; t.py = had.py; t.drawn = true;
       // A jump this big is a different fix stream, not drift: snap.
       if (Math.hypot(t.ox, t.oz) > 3000) { t.ox = t.oz = t.oy = 0; }
@@ -456,8 +465,8 @@ export class Traffic {
     let n = 0;
     for (const t of tracks) {
       if (n >= max) break;
-      const age = Math.max(0, Math.min(air ? 30 : 600, now - t.t));
-      const [lat, lon] = advance(t.lat, t.lon, t.vN, t.vE, age);
+      const age = Math.max(0, now - t.t), on = air ? coast(age, t.alt === null) : { along: Math.min(600, age), climb: 0 };
+      const [lat, lon] = advance(t.lat, t.lon, t.vN, t.vE, on.along);
       t.ox *= fade; t.oz *= fade; t.oy *= fade;
       const [lx, lz] = far.toLocal(lon, lat);
       const x = lx + t.ox, z = lz + t.oz;
@@ -469,7 +478,7 @@ export class Traffic {
       let y: number;
       if (!air) y = sc.level;
       else if (t.alt === null) y = g + 2;
-      else y = Math.max(t.alt + t.vy * age + t.oy, g + 30);
+      else y = Math.max(t.alt + t.vy * on.climb + t.oy, g + 30);
       t.px = x; t.pz = z; t.py = y; t.drawn = true;
       const wy = y * exag;
       const d = Math.hypot(x - eye.x, wy - eye.y, z - eye.z);
@@ -480,10 +489,12 @@ export class Traffic {
       this.v.set(x, air ? Math.max(wy, g * exag + size * 0.12) : wy, z);
       t.wx = this.v.x; t.wy = this.v.y; t.wz = this.v.z; t.visible = true;
       // Turning: swing the nose on with the turn rate, and bank as a
-      // coordinated turn would (tan bank = v·ω / g), eased.
+      // coordinated turn would (tan bank = v·ω / g), eased. Only near the fix:
+      // the path carries on straight, so later it would fly sideways.
       const speed = Math.hypot(t.vN, t.vE);
-      const heading = t.heading + (air ? t.turn * Math.min(age, 15) : 0);
-      const wantBank = air && t.alt !== null ? Math.max(-0.5, Math.min(0.5, Math.atan((speed * t.turn) / 9.81))) : 0;
+      const turning = Math.max(0, Math.min(1, (20 - age) / 10));
+      const heading = t.heading + (air ? t.turn * Math.min(age, 5) * turning : 0);
+      const wantBank = air && t.alt !== null ? Math.max(-0.5, Math.min(0.5, Math.atan((speed * t.turn) / 9.81))) * turning : 0;
       t.bank += (wantBank - t.bank) * (1 - fade);
       this.e.set(air ? t.pitch : 0, -heading, air ? -t.bank : 0);
       this.q.setFromEuler(this.e);

@@ -11,6 +11,8 @@ npm install
 npm run dev                       # http://localhost:3000
 ```
 
+Needs Node 22.18 or later. No API keys needed.
+
 `/` opens the world where you last were (Santa Cruz the first time).
 `/explore/<lat>,<lon>` opens it anywhere in the US: coast or inland.
 
@@ -35,7 +37,7 @@ npm run dev                       # http://localhost:3000
   **Space** boosts or fires, **Enter** goes again, **Esc** leaves.
 - **On the unicorn, F** toots a rainbow, in Fly and in the games (there's a 🌈
   button on touch screens). The number keys set its speed in Fly.
-- **Layers:** place names, live satellite clouds, HF-radar surface currents,
+- **Layers:** place names, live satellite clouds,
   and 3D buildings and trees.
 - **What if…** sets the tide, a storm surge, sea level rise, the waves, or the
   cloud, rain, wind and visibility yourself (or pick a preset).
@@ -110,7 +112,6 @@ app/
   api/conditions         wave and weather forecast, buoy, NWS alerts
   api/tides, waves       NOAA predictions (?station=) and latest buoy reading (?buoys=)
   api/closeup, canopy    close-up NAIP imagery, NLCD tree canopy
-  api/currents           NOAA HF radar surface currents
   api/coast/*            coast-wide surf forecast and alerts (data for a future surf layer)
   api/geocode            Nominatim fallback for search
 src/
@@ -143,6 +144,23 @@ errors, blank screens or under 30 fps.
 - No storm surge, river flow or sand movement. Not for navigation or safety
   decisions.
 
+## Live planes and their limit
+
+[adsb.lol](https://www.adsb.lol/docs/open-data/api/) allows 500 requests a day per
+IP address. Tideline asks about every 30 seconds, sooner when you travel, so one
+person gets around four hours. At the limit the planes rest until it resets.
+Running it locally counts against your own address, not anyone else's.
+
+A public site's visitors share its server's addresses, so get a
+[free key](https://www.adsb.lol/mmb) (1,000 a day through the request form; more if
+you feed them data) and set it on the server, or in `.env.local`:
+
+```
+ADSB_LOL_KEY=your-key
+```
+
+It is optional, and never sent to the browser.
+
 ## Deploy
 
 A standard Next.js app on Vercel: `vercel deploy`. `/api/tides`
@@ -160,3 +178,13 @@ and `/api/waves` are functions whose responses the CDN caches (3 h for tides, 15
 - Coastline: Natural Earth 10m (public domain).
 - Moon surface: NASA Lunar Reconnaissance Orbiter, LROC WAC global mosaic (credit: NASA/GSFC/Arizona State University).
 - Tide harmonic constants: NOAA CO-OPS (public domain), packaged by @neaps/tide-database (MIT).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licence
+
+The code is [MIT](LICENSE). The map, weather and schedule data is not: each source
+has its own terms, and some are **non-commercial only**. Read
+[DATA_LICENSES.md](DATA_LICENSES.md) before you host your own copy.
