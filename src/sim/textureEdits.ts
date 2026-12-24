@@ -24,6 +24,12 @@ export function changedRect(cur: Uint8Array, prev: Uint8Array, width: number, he
   return y1 ? { x0: Math.floor(left * width / n), x1: Math.ceil(right * width / n), y0, y1 } : null;
 }
 
+/** The rectangle around both (either may be missing). */
+export function joinRects(a: Rect | null, b: Rect | null): Rect | null {
+  if (!a || !b) return a ?? b;
+  return { x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1) };
+}
+
 /** Central differences in ELEV_GRAD_FS reach one texel outside the edit. */
 export function paddedRect(edit: Rect, width: number, height: number, x = 1, y = 1): Rect {
   return { x0: Math.max(0, edit.x0 - x), y0: Math.max(0, edit.y0 - y),
