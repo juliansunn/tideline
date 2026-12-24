@@ -91,6 +91,7 @@ vec3 closeUp(vec2 xz, sampler2D imagery, vec2 uv) {
 export class CloseUp {
   private levels: Level[];
   private last = 0;
+  private disposed = false;
   /** fetch + decode + paint roads (roads.ts) off the main thread */
   private workers = new Workers(2);
   private vectorTiles = roadsWanted() ? tilesUrl() : null;
@@ -124,7 +125,8 @@ export class CloseUp {
   update() {
     const s = this.scene, far = s.farField;
     const now = performance.now() / 1000;
-    const dt = this.last ? Math.min(1 / 30, now - this.last) : 0;
+    // Match the engine's time cap. At 15 fps a 1/30 cap doubled the blur interval.
+    const dt = this.last ? Math.min(0.1, now - this.last) : 0;
     this.last = now;
     if (!far) return;
     // Centred a little ahead when moving, so the tiles you're heading for come first.
@@ -176,7 +178,7 @@ export class CloseUp {
     L.loads++;
     // Through the shared queue: nearer tiles first; dropped if the level moved on.
     const prio = () => {
-      if (L.slot[si] !== k) return null;
+      if (this.disposed || L.slot[si] !== k) return null;
       const s = this.scene, far = s.farField;
       if (!far) return null;
       const [lon, lat] = far.lonLat(s.camera.target[0], s.camera.target[2]);
@@ -189,7 +191,7 @@ export class CloseUp {
       return r.img;
     })
       .then((bmp) => {
-        if (L.slot[si] !== k) { bmp.close(); return; } // moved on meanwhile
+        if (this.disposed || L.slot[si] !== k) { bmp.close(); return; } // moved on meanwhile
         const src = new THREE.Texture(bmp);
         src.flipY = false;
         src.colorSpace = THREE.NoColorSpace;
@@ -203,7 +205,7 @@ export class CloseUp {
         L.ready[si] = true;
       })
       .catch((e) => {
-        if (e instanceof Cancelled) return;
+        if (this.disposed || e instanceof Cancelled) return;
         L.failed.add(k);
         setTimeout(() => L.failed.delete(k), 30_000); // a slow or failing export now isn't "no imagery" for the session
       })
@@ -211,6 +213,7 @@ export class CloseUp {
   }
 
   dispose() {
+    this.disposed = true;
     for (const L of this.levels) L.atlas.dispose();
     this.workers.dispose();
   }

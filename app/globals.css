@@ -326,6 +326,19 @@ button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-
   .flight-hud.dash .flight-inst > div, .flight-hud.dash .flight-keys { display: none; }
   .in-cockpit .world-labels, .in-cockpit .peak-labels { clip-path: inset(0 0 32vh 0); }
 }
+/* Keep the Skylark gauges clear on short laptop and split-screen views.
+   Help opens above the dash without changing the chase-view preference. */
+@media (pointer: fine) and (max-width: 899px) {
+  .flight-hud.dash { bottom: 32vh; }
+  .flight-hud.dash .flight-inst { position: fixed; right: 12px; top: 106px; gap: 4px; padding: 3px; }
+  .flight-hud.dash .flight-inst > div, .flight-hud.dash .ride small { display: none; }
+  .flight-hud.dash .ride { min-height: 36px; align-content: center; }
+  .flight-hud.dash .ride img { width: 36px; height: 28px; }
+  .flight-hud.dash .flight-keys { max-height: 24vh; overflow: auto; }
+  .flight-hud.dash .flight-keys:not([open]) { position: fixed; top: 156px; right: 12px; }
+  .in-cockpit .world-labels, .in-cockpit .peak-labels { clip-path: inset(0 0 32vh 0); }
+  .in-cockpit .place-chip { max-width: calc(100vw - 228px); }
+}
 @media (pointer: coarse) {
   .flight-keys { display: none; }
   .flight-touch { display: flex; position: fixed; left: 14px; right: 14px; bottom: 90px; justify-content: space-between; align-items: end; pointer-events: none; }

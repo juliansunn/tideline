@@ -1,0 +1,83 @@
+{
+  "mode": "quad",
+  "version": "159.0.8154.113",
+  "errors": [],
+  "checks": [
+    {
+      "before": [
+        -122.0368,
+        36.951699999999995
+      ],
+      "after": [
+        -122.0368,
+        36.951699999999995
+      ],
+      "flying": false,
+      "events": [
+        "webglcontextlost",
+        "webglcontextrestored"
+      ],
+      "replaced": true,
+      "lost": false,
+      "frame": 441,
+      "ready": true
+    },
+    {
+      "before": [
+        -122.0368,
+        36.951699999999995
+      ],
+      "after": [
+        -122.0368,
+        36.951699999999995
+      ],
+      "flying": false,
+      "events": [
+        "webglcontextlost",
+        "webglcontextrestored"
+      ],
+      "replaced": true,
+      "lost": false,
+      "frame": 1016,
+      "ready": true
+    },
+    {
+      "before": [
+        -122.03698341296932,
+        36.951938675878544
+      ],
+      "after": [
+        -122.03698341296932,
+        36.95193867587854
+      ],
+      "flying": false,
+      "events": [
+        "webglcontextlost",
+        "webglcontextrestored"
+      ],
+      "replaced": true,
+      "lost": false,
+      "frame": 291,
+      "ready": true
+    },
+    {
+      "before": [
+        -122.03698341296932,
+        36.951938675878544
+      ],
+      "after": [
+        -122.03698341296932,
+        36.95193867587854
+      ],
+      "flying": false,
+      "events": [
+        "webglcontextlost",
+        "webglcontextrestored"
+      ],
+      "replaced": true,
+      "lost": false,
+      "frame": 835,
+      "ready": true
+    }
+  ]
+}

@@ -835,7 +835,7 @@ export class Aircraft {
         this.cockpit?.update(dt, eye, this.seat, {
           ...this.state(), bank: fm.bank, pitch: Math.asin(clamp(fwd.y, -1, 1)), turn: fm.turn,
           shake: this.onGround ? clamp(fm.speed / 20, 0, 1) : this.boosting ? 0.6 : 0.12,
-        });
+        }, s.viewCamera.aspect);
       } else this.cockpit?.hide();
     } else {
       this.cockpit?.hide();

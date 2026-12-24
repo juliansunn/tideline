@@ -46,6 +46,8 @@ const THIN_MIN = 0.2;
 const THIN_RAMP = 0.1;
 /** Seconds a new tile takes to rise in. */
 const FADE_S = 1.0;
+// At close range both vertex shaders reach full size halfway through the fade.
+const FULL_SIZE = 0.5;
 /** Shown below DETAIL_MAX camera distance (settling into the ground photo over the last DETAIL_FADE m). */
 export { DETAIL_MAX };
 const DETAIL_FADE = 2000;
@@ -185,7 +187,7 @@ void main() {
   vLook = smoothstep(2.0, 7.0, px) * (1.0 - smoothstep(uFadeR.x - rw, uFadeR.x, r)) * smoothstep(0.5, 1.0, uFade);
   float keep = smoothstep(0.6, 1.6, px);
   keep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, r);
-  keep *= smoothstep(0.0, 0.5, uFade);
+  keep *= smoothstep(0.0, ${FULL_SIZE.toFixed(1)}, uFade);
   if (aSize < 0.0) { keep = step(0.02, keep); vLook = 1.0; } // bridges: shown or not (their decks have their own heights)
   if (keep <= 0.02) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   keep = keep * keep * (3.0 - 2.0 * keep);
@@ -767,7 +769,7 @@ void main() {
   vLook = smoothstep(2.0, 7.0, px) * (1.0 - smoothstep(uFadeR.x - rw, uFadeR.x, r)) * smoothstep(0.10, 0.65, uFade);
   keep *= smoothstep(0.6, 1.6, px);
   keep *= 1.0 - smoothstep(uFadeR.x, uFadeR.y, r);
-  keep *= smoothstep(0.0, 0.5, uFade);
+  keep *= smoothstep(0.0, ${FULL_SIZE.toFixed(1)}, uFade);
   if (keep <= 0.02) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   keep = keep * keep * (3.0 - 2.0 * keep);
   mat2 rot = mat2(aShape.x, aShape.y, -aShape.y, aShape.x);
@@ -974,6 +976,7 @@ export class Detail {
   private last = 0;
   enabled = true;
 
+  private disposed = false;
   private missing = 0;
   /** Trees of a replaced tile fading out while the new layout (placed from the photo) grows in. */
   private leaving: Array<{ k: string; t: Tile; f: number }> = [];
@@ -1083,6 +1086,23 @@ export class Detail {
       });
       case 'naip': return this.cached('naip', x, y, () => { if (!usgsTile(Z, x, y)) return Promise.resolve(null); const url = naipUrl(x, y); return this.queued('naip', x, y, url, () => imageOrNull(url, 25000, ROOF_PX_HI), 'naip-export', -60); });
     }
+  }
+
+  // Keep these long-lived hooks outside the tile builder. Capturing its scope
+  // retains the entire worker output even after gpuOnly releases the arrays.
+  private installTreeMirror(mesh: THREE.Mesh) {
+    const mirror = this.scene.shared.uReflPass;
+    const g = mesh.geometry;
+    const full = g.userData.fullIndices;
+    let swapped = false;
+    mesh.onBeforeRender = () => {
+      // The downsampled reflection needs only the coarse silhouette.
+      swapped = mirror.value === 1 && g.drawRange.start === 0 && g.userData.coarseMirror;
+      if (swapped) g.setDrawRange(full, g.index!.count - full);
+    };
+    mesh.onAfterRender = () => {
+      if (swapped) g.setDrawRange(0, full);
+    };
   }
 
   private material(vs: string, fs: string, side: THREE.Side, fadeR: THREE.IUniform) {
@@ -1357,9 +1377,11 @@ export class Detail {
         group.add(mesh);
       }
     }
-    shapes().forEach((shape, s) => {
+    // A forEach callback would capture out in the same scope as pending
+    // photo and canopy callbacks, keeping its arrays until those settle.
+    for (const [s, shape] of shapes().entries()) {
       const t = out.trees[s];
-      if (!t) return;
+      if (!t) continue;
       const n = t.aRank.length;
       const g = new THREE.InstancedBufferGeometry();
       if (shape.index) g.setIndex(shape.index.clone()); // indexed (mergeTree): without it the vertices draw as a triangle soup
@@ -1383,21 +1405,10 @@ export class Detail {
       const mesh = new THREE.Mesh(g, m);
       mesh.frustumCulled = false;
       mesh.renderOrder = OCCLUDER_ORDER;
-      // The mirror is downsampled and blurred by several mip levels.
-      // Keep nearby silhouettes, restore the main range before any other pass.
-      const full = g.userData.fullIndices;
-      const mirror = this.scene.shared.uReflPass;
-      let swapped = false;
-      mesh.onBeforeRender = () => {
-        swapped = mirror.value === 1 && g.drawRange.start === 0 && g.userData.coarseMirror;
-        if (swapped) g.setDrawRange(full, g.index!.count - full);
-      };
-      mesh.onAfterRender = () => {
-        if (swapped) g.setDrawRange(0, full);
-      };
+      this.installTreeMirror(mesh);
       mesh.userData.caster = 'tile';
       group.add(mesh);
-    });
+    }
     return tile;
   }
 
@@ -1431,18 +1442,18 @@ export class Detail {
   }
 
   /** The tiles with something to fly into at a local point (a building can stand out past its tile's edge). */
-  private solid<T>(x: number, z: number, ask: (s: Solids, tx: number, tz: number, ground: (px: number, pz: number) => number | null) => T | null): T[] {
+  private solid<T>(x: number, z: number, ask: (s: Solids, tx: number, tz: number, ground: (px: number, pz: number) => number | null, treesReady: boolean) => T | null): T[] {
     const far = this.scene.farField, out: T[] = [];
     if (!far || !this.enabled) return out;
     // Only the tiles within 100 m.
     const [lon0, lat0] = far.lonLat(x - 100, z - 100), [lon1, lat1] = far.lonLat(x + 100, z + 100);
     for (let ty = tileY(lat0); ty <= tileY(lat1); ty++) for (let tx = tileX(lon0); tx <= tileX(lon1); tx++) {
       const t = this.tiles.get(`${tx}/${ty}`), s = t?.solids;
-      if (!t || !s || t.fade < 1) continue;
+      if (!t || !s || t.fade < FULL_SIZE) continue;
       const [ox, oz] = far.toLocal(lonOf(tx), latOf(ty)), kx = far.scale.x / t.scale[0], kz = far.scale.y / t.scale[1];
       const px = (x - ox) / kx, pz = (z - oz) / kz;
       if (px < -100 || pz < -100 || px > s.w + 100 || pz > s.h + 100) continue;
-      const a = ask(s, px, pz, (gx, gz) => this.scene.groundAt(ox + gx * kx, oz + gz * kz));
+      const a = ask(s, px, pz, (gx, gz) => this.scene.groundAt(ox + gx * kx, oz + gz * kz), t.treeFade >= FULL_SIZE);
       if (a != null) out.push(a);
     }
     return out;
@@ -1450,7 +1461,7 @@ export class Detail {
 
   /** What stands at a local point (y as drawn): a building, a big bridge, a tree or nothing. */
   hitAt(x: number, y: number, z: number, trees = true): Hit | null {
-    return this.solid(x, z, (s, px, pz, ground) => hitSolids(s, px, y, pz, ground, this.scene.exag, trees))[0] ?? null;
+    return this.solid(x, z, (s, px, pz, ground, treesReady) => hitSolids(s, px, y, pz, ground, this.scene.exag, trees && treesReady))[0] ?? null;
   }
 
   /** The flat roof under a local point, no higher than y; null: none. */
@@ -1646,6 +1657,7 @@ export class Detail {
     if (stats.tiles.length > 2000) stats.tiles.splice(0, 500);
     this.build(x, y, trees, hi, lite, log).then((t) => {
       if (!t) return;
+      if (this.disposed) { this.free(t); return; }
       log.built = performance.now();
       t.log = log;
       this.arrivals = this.arrivals.filter((a) => (a.k === k ? (this.free(a.t), false) : true)); // a newer build of it supersedes
@@ -1735,6 +1747,8 @@ export class Detail {
   }
 
   dispose() {
+    this.disposed = true;
+    this.wantRing.clear();
     for (const program of this.programs) program.dispose();
     for (const a of this.arrivals) this.free(a.t);
     for (const l of this.leaving) { this.scene.layers.remove(l.t.group); this.free(l.t); }

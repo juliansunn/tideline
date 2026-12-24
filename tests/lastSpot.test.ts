@@ -26,3 +26,11 @@ describe('cleanName', () => {
     expect(cleanName(',tiles=google')).toBeUndefined();
   });
 });
+
+it('does not preserve generated coordinate labels as named destinations', () => {
+  const stale = '36.952°N 122.037°W';
+  expect(exploreHref(37, -122, stale)).toBe('/explore/37.0000,-122.0000');
+  expect(parseLastSpot(encodeURIComponent('37,-122,' + stale))?.name).toBeUndefined();
+  expect(decodeURIComponent(lastSpotCookie(37, -122, stale))).not.toContain(stale);
+  expect(exploreHref(37, -122, 'Santa Cruz')).toContain('name=Santa%20Cruz');
+});

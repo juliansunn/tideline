@@ -36,11 +36,13 @@ async function mainThread(msg: AnyJob): Promise<TileResult> {
 /** Two to four workers fetch and decode heights, imagery and water masks (tileWorker.ts). */
 export class Workers {
   private pool: Worker[] = [];
+  private disposed = false;
   private next = 0;
   private id = 0;
   private waiting = new Map<number, (v: TileResult) => void>();
   constructor(private max = 4) {}
   run(msg: AnyJob, signal?: AbortSignal): Promise<TileResult> {
+    if (this.disposed) return Promise.resolve({}); // a queued request outlived its scene
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (typeof Worker === 'undefined') return mainThread(msg); // same code, on this thread
     if (!this.pool.length) for (let i = 0; i < Math.max(Math.min(2, this.max), Math.min(this.max, (navigator.hardwareConcurrency ?? 4) >> 1)); i++) {
@@ -71,6 +73,7 @@ export class Workers {
     });
   }
   dispose() {
+    this.disposed = true;
     for (const w of this.pool) w.terminate();
     this.pool = [];
     for (const done of this.waiting.values()) done({}); // nothing left hanging on a terminated worker
