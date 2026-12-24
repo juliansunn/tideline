@@ -1381,7 +1381,10 @@ export class Scene {
     // the far map. Keep the same movement threshold on that rung.
     const high = s.size >= 2048;
     const reuse = this.camStill || (this.shadowEvery >= 4 && this.shadowEye.distanceToSquared(this.eyePos()) < (s.radius * 0.25) ** 2);
-    if (!high && !s.stale && reuse && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery) {
+    // Count moving frames too. A small move can keep the world-space map
+    // and its projection together, subject to the coverage checks below.
+    const skipNear = !high && this.shadowEvery > 1 && ++this.shadowFrame % this.shadowEvery !== 0;
+    if (skipNear && !s.stale && reuse) {
       u.uShadowOn.value = on;
       return;
     }
@@ -1412,7 +1415,7 @@ export class Scene {
       u.uShadowFarOff.value = far.texel;
     }
     u.uShadowOn.value = on;
-    const nearDue = !high || (far ? far.nearDue() : ++this.shadowFrame % 3 === 0);
+    const nearDue = high ? (far ? far.nearDue() : ++this.shadowFrame % 3 === 0) : !skipNear;
     if (!nearDue && !s.stale && s.radius === R &&
         this.shadowEye.distanceToSquared(this.eyePos()) < (R * 0.04) ** 2 &&
         this.shadowDir.dot(sun) > 0.99996 && this.shadowCentre.distanceToSquared(c) < (R * 0.04) ** 2) return;

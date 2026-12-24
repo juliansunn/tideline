@@ -57,6 +57,23 @@ The eastward window shift exposed three new tiles. Their elevation data was alre
 
 Both pairs went from two land uploads totalling 7,372,800 bytes to one of 2,580,480 bytes (65% less). Both prepared runs reached the same 2,409,782 land and 3,105,718 ocean cells at the first refresh as the controls reached at the second. These figures exclude other textures and driver overhead. **Frame stalls persist.** The integrated Wharf runs both had a 33.3 ms median and the prepared run still peaked at 216.6 ms. An earlier full journey before integrating the outgoing fade completed but peaked at 449.9 ms over the forest. Host load and arrivals varied. No reliable speedup is established.
 
+### Moving shadow maps
+
+Moving cameras forced a near shadow redraw every frame even on settings configured for two or three frames between updates. Scene now counts moving frames and can reuse the map and its projection together. [Regression tests](../tests/shadows.test.ts) check both intervals and immediate redraws after invalidation, large movements, turns, radius changes and sun shifts.
+
+[Measurements](bench/foundation/followup/near-shadows.json) used production headless Chrome 159 on a shared M5 Mac, 960 × 600, DPR 1, fixed rung 4. A temporary page probe alternated shadowEvery in order 1, 3, 3, 1 to compare forced redraws against the configured interval in the same build.
+
+| Clear Explore pan | Near redraws per 18 frames | Mean submitted triangles/frame, all passes | Total ms per pass in run order |
+| --- | --- | --- | --- |
+| Wharf (36.958, −122.017) | 18 → 7 | 7.34M → 6.14M (−16%) | 426, 375, 379, 393 |
+| UCSC (36.9968, −122.057) | 18 → 7 | 12.62M → 9.03M (−28%) | 301, 304, 302, 306 |
+
+For pan rows, n is the interval. Set distance 220, pitch 0.45, yaw 0.24 at local noon. Wait for nine loaded world tiles, no active refinement and at least 20 detail tiles, then seven seconds more. Pause simulation, reset the shadow counter and invalidate before each pass. Render at fixed wave time with camera target x offsets 0–17 m in 1 m steps, resetting renderer.info each frame.
+
+For pixel checks, freeze time and redraw reflections every frame. At offsets 10, 40 and 75 m, move two more metres and compare the reused map against a forced refresh at the same pose. At most 2 Wharf and 34 forest pixels out of 576,000 changed by more than 8 in any RGB channel. Two forced refreshes differed by zero pixels at that threshold (noise). Mean is the average largest channel difference. An earlier uncontrolled forest pair differed by about 30% with only nine detail tiles loaded. Its cause remains unresolved. These settled samples cannot rule out flicker during streaming or turns.
+
+Flight rows cover 3.5-second Skylark approaches. Here n counts frames, every gives the interval, draws counts near refreshes, mean and groupTris give triangle submissions per frame, ms lists median/p95/p99/max and stalls counts frames over 50/100 ms. Forest submissions fell from 19–20M to about 13.2M. Wharf loading varied too much for a comparison. **Stalls persist and no consistent frame-time gain is established.**
+
 ### Follow-up verification
 
 Use the server commands below. The current recovery probe waits up to 60 seconds for a replacement, then checks advancing draws twice per loss. The route permits startup callbacks before the first draw but rejects empty flight frames. New commands for the desktop repeat and the fixed view follow.
