@@ -22,12 +22,19 @@ npm run dev                       # http://localhost:3000
 - **Fly:** **✈ Fly** takes off from where you are. **W/S** pitch, **A/D** roll,
   **Q/E** rudder, **Shift/Ctrl** or **1–0** throttle, **[ ]** engine power,
   **C** cockpit view, **Esc** to land back in explore.
-- **Play:** **★ Play** starts Star Trail, a game for little kids (about 4 and
-  up). Pick a ride, then touch where you want to go or use the arrow keys, and
-  catch ten stars. No reading, no crashing, no way to lose. To stop, tap the
-  ride's picture, then "Grown-ups: stop playing" (or **Esc**).
-- **On the unicorn, F** toots a rainbow, in Fly and in Star Trail (there's a 🌈
-  button on touch screens). The number keys set its speed.
+- **Play:** **★ Play** opens the games (see `docs/games.md`). Pick an animal to
+  be, how hard (Little steers itself and can't crash; Flyer; Ace) and a ride.
+  - **Sky Rush:** fly through rings before the clock runs out. Skim roofs, trees
+    and waves to fill your boost, and race the ghost of the best run.
+  - **Kraken!:** a giant monster comes up out of the sea. Shoot what's
+    gold (the balls on its arms, then the jewel on its head), dodge what's red.
+  - **Star Trail:** for the littlest (about 4 and up). Touch where you want to go
+    and catch ten stars. No reading, no crashing, no way to lose. To stop, tap
+    the ride's picture, then "Grown-ups: stop playing".
+
+  **Space** boosts or fires, **Enter** goes again, **Esc** leaves.
+- **On the unicorn, F** toots a rainbow, in Fly and in the games (there's a 🌈
+  button on touch screens). The number keys set its speed in Fly.
 - **Layers:** place names, live satellite clouds, HF-radar surface currents,
   and 3D buildings and trees.
 - **What if…** sets the tide, a storm surge, sea level rise, the waves, or the
