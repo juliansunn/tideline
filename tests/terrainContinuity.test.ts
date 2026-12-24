@@ -4,6 +4,7 @@ import { EASE_LAYERS, HeightEase } from '../src/sim/heightEase';
 import { GroundMap } from '../src/sim/groundMap';
 import { FarField } from '../src/sim/farField';
 import { Scene } from '../src/sim/scene';
+import { ELEV_GRAD_FS, SOFT_ELEV_FS } from '../src/sim/shaders';
 
 const W = 12, H = 6; // 4 × 2 texels a tile
 const flat = (h: number) => new Float32Array(W * H).fill(h);
@@ -60,14 +61,30 @@ test('only changed layers upload, and the memory goes when the last ease ends', 
   for (let i = 0; i < 9; i++) ease.hold(i, old, flat(3));
   const tex = ease.uniforms.uEase.value;
   expect(tex.image.depth).toBe(EASE_LAYERS);
-  expect([...tex.layerUpdates]).toEqual([0, 1, 2, 3]);
-  expect(ease.at(5, 5)).toBe(0); // more at once than there are layers: those step
+  expect([...tex.layerUpdates]).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 4) expect(ease.at(x, y)).toBe(-3); // surveys landing together all ease
   const disposed = vi.fn();
   tex.addEventListener('dispose', disposed);
   ease.step(1);
   expect(disposed).toHaveBeenCalledOnce();
   expect(ease.uniforms.uEase.value).toBe(blank);
   expect(ease.signature(20)).toBe('');
+});
+
+test('maps derived from the heights are redrawn where a tile eases, and once more when it settles', () => {
+  const ease = new HeightEase(W, H), old = flat(0);
+  expect(ease.takeChanged()).toBeNull();
+  ease.hold(4, old, withSlot(old, 4, 5));
+  expect(ease.takeChanged()).toEqual({ rect: { x0: 4, y0: 2, x1: 8, y1: 4 }, settled: false });
+  ease.hold(5, old, withSlot(old, 5, 5));
+  expect(ease.takeChanged()).toEqual({ rect: { x0: 4, y0: 2, x1: 12, y1: 4 }, settled: false });
+  ease.step(1);
+  expect(ease.takeChanged()).toEqual({ rect: { x0: 4, y0: 2, x1: 12, y1: 4 }, settled: true }); // the settled heights themselves
+  expect(ease.takeChanged()).toBeNull();
+});
+
+test('the slopes and the smoothed seabed read the eased heights the mesh draws', () => {
+  for (const fs of [ELEV_GRAD_FS, SOFT_ELEV_FS]) expect(fs).toMatch(/texelFetch\(uElev[^;]*easeAt\(/);
 });
 
 // --- the window moving on by a tile ---

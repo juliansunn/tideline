@@ -2,13 +2,15 @@
 // landing on a drawn window tile) ease over instead of stepping. The window's
 // elevation array and texture take the new heights at once, so the sea, the
 // waves and the probe are right straight away. What the terrain mesh (and the
-// ground map under buildings and trees) draws is new + (old − new) × weight,
+// ground map under buildings and trees, the slopes it is shaded by and the
+// seabed seen through the water) draws is new + (old − new) × weight,
 // the weight running 1 → 0. GLSL and the CPU's at() read the same numbers.
 
 import * as THREE from 'three';
+import { joinRects, type Rect } from './textureEdits';
 
-/** Tiles easing at once. More than this (rare) step, as they always did. */
-export const EASE_LAYERS = 4;
+/** Tiles easing at once: the whole window, as surveys fetched together land together. */
+export const EASE_LAYERS = 9;
 /** Below this much change (m) there is nothing to ease. */
 const MIN_STEP = 0.02;
 
@@ -18,6 +20,8 @@ export class HeightEase {
   /** Per window slot: 1 → 0 while easing, and the layer its differences are in (-1: none). */
   private left = new Array<number>(9).fill(0);
   private layer = new Array<number>(9).fill(-1);
+  private redrawn: Rect | null = null;
+  private settled = false;
   private diff: Float32Array | null = null;
   private tex: THREE.DataArrayTexture | null = null;
   private blank = new THREE.DataArrayTexture(new Float32Array(1), 1, 1, 1);
@@ -50,13 +54,15 @@ export class HeightEase {
   hold(slot: number, old: Float32Array, now: Float32Array) {
     const { tw, th, width } = this, w = this.weight(slot), n = tw * th;
     const x0 = (slot % 3) * tw, y0 = Math.floor(slot / 3) * th;
-    let l = this.layer[slot], most = 0;
-    for (let y = 0; y < th; y++) for (let x = 0, o = (y0 + y) * width + x0; x < tw; x++, o++) most = Math.max(most, Math.abs(old[o] - now[o]));
-    if (!(most > MIN_STEP)) return;
+    const changed = () => {
+      for (let y = 0; y < th; y++) for (let x = 0, o = (y0 + y) * width + x0; x < tw; x++, o++) if (Math.abs(old[o] - now[o]) > MIN_STEP) return true;
+      return false;
+    };
+    if (!changed()) return;
+    let l = this.layer[slot];
     if (l < 0) {
       l = 0;
       while (this.layer.includes(l)) l++;
-      if (l >= EASE_LAYERS) return;
     }
     if (!this.diff || !this.tex) {
       this.diff = new Float32Array(n * EASE_LAYERS);
@@ -80,7 +86,7 @@ export class HeightEase {
     for (let i = 0; i < 9; i++) {
       if (this.layer[i] < 0) continue;
       this.left[i] = Math.max(0, this.left[i] - share);
-      if (!this.left[i]) this.layer[i] = -1;
+      if (!this.left[i]) { this.layer[i] = -1; this.settled = true; }
     }
     if (this.layer.every((l) => l < 0)) this.free();
     this.send();
@@ -102,6 +108,22 @@ export class HeightEase {
     if (!this.diff) return 0;
     const c = Math.floor(x / this.tw), r = Math.floor(y / this.th), slot = r * 3 + c, l = this.layer[slot];
     return l < 0 ? 0 : this.weight(slot) * this.diff[l * this.tw * this.th + (y - r * this.th) * this.tw + (x - c * this.tw)];
+  }
+
+  /** Texels whose drawn heights changed since the last call, for the maps
+   *  derived from them (slopes, the smoothed seabed): the easing tiles, once
+   *  more after they settle (settled: some of it won't change again). Null: none. */
+  takeChanged(): { rect: Rect; settled: boolean } | null {
+    const { tw, th } = this;
+    let now: Rect | null = null;
+    this.layer.forEach((l, i) => {
+      const x0 = (i % 3) * tw, y0 = Math.floor(i / 3) * th;
+      if (l >= 0) now = joinRects(now, { x0, y0, x1: x0 + tw, y1: y0 + th });
+    });
+    const rect = joinRects(now, this.redrawn), settled = this.settled;
+    this.redrawn = now;
+    this.settled = false;
+    return rect && { rect, settled };
   }
 
   /** What is drawn now, in steps of 1/n (for the ground map's redraws). */

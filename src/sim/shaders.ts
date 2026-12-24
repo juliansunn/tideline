@@ -2,6 +2,7 @@
 // adds the #version line (RawShaderMaterial + GLSL3).
 
 import { WAKE_GLSL } from './boats/wakes';
+import { HEIGHT_EASE_GLSL } from './heightEase';
 import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
 import { CLIP_GLSL } from './clipmap';
 import { CLOSEUP_GLSL } from './closeup';
@@ -1630,7 +1631,8 @@ precision highp sampler2D;
 uniform sampler2D uElev;
 uniform ivec2 uSize;
 out highp vec4 fragColor;
-float h(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r; }
+${HEIGHT_EASE_GLSL}
+float h(ivec2 p) { return texelFetch(uElev, clamp(p, ivec2(0), uSize - 1), 0).r + easeAt(p); }
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   fragColor = vec4(h(p + ivec2(1, 0)) - h(p - ivec2(1, 0)), h(p + ivec2(0, 1)) - h(p - ivec2(0, 1)), 0.0, 1.0);
@@ -1642,17 +1644,19 @@ uniform sampler2D uElev;
 uniform ivec2 uSize;
 uniform vec2 uExtent;
 uniform float uLevel;
+uniform int uTapStep; // 1: all 7×7 taps; 2: every other one (while the heights ease)
 out highp vec4 fragColor;
+${HEIGHT_EASE_GLSL}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   vec2 cell = uExtent / vec2(uSize - 1);
   vec2 st = max(vec2(1.0), 2.7 / cell); // tap spacing in cells (~2.7 m)
   float s = 0.0, w = 0.0;
-  for (int j = -3; j <= 3; j++)
-    for (int i = -3; i <= 3; i++) {
+  for (int j = -3; j <= 3; j += uTapStep)
+    for (int i = -3; i <= 3; i += uTapStep) {
       ivec2 q = clamp(p + ivec2(round(vec2(i, j) * st)), ivec2(0), uSize - 1);
       float k = (4.0 - abs(float(i))) * (4.0 - abs(float(j)));
-      s += min(texelFetch(uElev, q, 0).r, uLevel + 1.5) * k;
+      s += min(texelFetch(uElev, q, 0).r + easeAt(q), uLevel + 1.5) * k;
       w += k;
     }
   fragColor = vec4(s / w, 0.0, 0.0, 1.0);

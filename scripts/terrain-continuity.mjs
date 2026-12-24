@@ -6,6 +6,8 @@
 //   hold:  NOAA surveys are held back until the global heights are drawn, then
 //          released with the camera still (every survey lands in view).
 //   route: the seven approaches, live arrival order.
+//   light: as hold, at noon and near sunset under a clear sky, but counts the
+//          pixels that change brightness from one frame to the next.
 //   cross: the camera glides inland from the cliffs to the UCSC forest, so
 //          the 3×3 window shifts and prefetched tiles enter it ahead of you.
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -172,6 +174,58 @@ if (wants('hold')) {
   console.log('hold', JSON.stringify({ released, maxLand: watch.maxLand, maxPx: watch.maxPx, maxBed: watch.maxBed, maxSeen: watch.maxSeen, standing: watch.standing, over1m: watch.over1m, ms: watch.ms, anchor: report.hold.anchor?.max, seam: report.hold.seam }));
   await save();
   await h.close();
+}
+if (wants('light')) {
+  report.light = [];
+  for (const [name, hour] of [['noon', 20], ['low sun', 23.5]]) {
+    const h = await open(true);
+    await h.page.evaluate((hour) => {
+      const e = window.__tideline, s = e.scene, [x, z] = s.farField.toLocal(-122.0368, 36.953);
+      e.setTime(new Date().setUTCHours(0, 0, 0, 0) / 1000 + hour * 3600);
+      e.setSimWeather({ cloud: 0, rainMm: 0, visKm: 40, humidityPct: 40, windMs: 0 });
+      Object.assign(s.camera, { target: [x, 0, z], yaw: 0, pitch: 0.5, distance: 1400 });
+    }, hour);
+    await h.page.waitForFunction(() => window.__world.loadedCount() === 9 && window.__tideline.scene.shared.uTileFade.value.every(v => v >= 1), null, { timeout: 90000 }).catch(() => {});
+    await h.page.waitForTimeout(8000);
+    await h.page.screenshot({ path: dir + '/light-' + hour + '-0.jpg', type: 'jpeg', quality: 80 });
+    await h.page.evaluate(() => {
+      const s = window.__tideline.scene, gl = s.renderer.getContext(), W = gl.drawingBufferWidth, H = gl.drawingBufferHeight;
+      const px = new Uint8Array(W * H * 4), noise = new Uint8Array(W * H), frames = [], draw = s.render;
+      let lum = null, learn = true, tex = null, ver = 0, last = 0;
+      s.render = function (...a) {
+        draw.apply(this, a);
+        s.renderer.setRenderTarget(null);
+        gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        const now = new Uint8Array(W * H), t = performance.now(), light = s.shared.uLight?.value ?? s.uniforms.uLight.value;
+        let over = 0, n = 0, sum = 0, most = 0;
+        for (let i = 0; i < now.length; i++) {
+          now[i] = px[i * 4] * 0.3 + px[i * 4 + 1] * 0.59 + px[i * 4 + 2] * 0.11;
+          if (!lum) continue;
+          const d = Math.abs(now[i] - lum[i]);
+          if (learn) noise[i] = Math.max(noise[i], d);
+          else if (noise[i] <= 2) { n++; sum += d; if (d > 4) over++; if (d > most) most = d; }
+        }
+        if (lum && !learn) frames.push({ t: Math.round(t), dt: Math.round(t - last), over: +(100 * over / Math.max(1, n)).toFixed(2), mean: +(sum / Math.max(1, n)).toFixed(2), most, n, why: [light !== tex && 'light', s.elevVer !== ver && 'heights'].filter(Boolean) });
+        lum = now; tex = light; ver = s.elevVer; last = t;
+      };
+      window.__lum = { go() { learn = false; }, stop() { s.render = draw; return frames; } };
+    });
+    await h.page.waitForTimeout(3000);
+    await h.page.evaluate(() => window.__lum.go());
+    await h.page.waitForTimeout(1500);
+    const quiet = await h.page.evaluate(() => performance.now()), released = h.release();
+    await h.page.waitForFunction(() => window.__world.refining === 0, null, { timeout: 90000 }).catch(() => {});
+    await h.page.waitForTimeout(8000);
+    const frames = await h.page.evaluate(() => window.__lum.stop());
+    await h.page.screenshot({ path: dir + '/light-' + hour + '-1.jpg', type: 'jpeg', quality: 80 });
+    const after = frames.filter(f => f.t >= quiet), ms = after.map(f => f.dt).sort((a, b) => a - b);
+    // Percent of still pixels that changed by more than 4 of 255 in one frame, before and after the release.
+    const r = { name, released, frames: after.length, still: frames[0]?.n, quietMax: Math.max(0, ...frames.filter(f => f.t < quiet).map(f => f.over)), worst: after.slice().sort((a, b) => b.over - a.over).slice(0, 8), swaps: after.filter(f => f.why.length), ms: [.5, .95, 1].map(q => ms[Math.min(ms.length - 1, Math.floor(ms.length * q))]), errors: h.errors };
+    report.light.push(r);
+    console.log('light', JSON.stringify(r));
+    await save();
+    await h.close();
+  }
 }
 if (wants('cross')) {
   const c = await open(false);

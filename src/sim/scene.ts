@@ -12,7 +12,7 @@ import {
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { DETAIL_MAX, GroundMap } from './groundMap';
 import { Post } from './post';
-import { changedRect, paddedRect, seabedRect, type Rect } from './textureEdits';
+import { changedRect, joinRects, paddedRect, seabedRect, type Rect } from './textureEdits';
 import { FloodCells, LakeCells } from './lakeCells';
 import { NOISE_N, noiseLattice } from './noiseLattice';
 import { Reflection } from './reflection';
@@ -188,7 +188,7 @@ export class Scene {
   private elevDirty: Rect | null = null;
   private grad: { rt: THREE.WebGLRenderTarget; scene: THREE.Scene; ver: number } | null = null;
   /** Elevation low-passed for the waves (SOFT_ELEV_FS); null where float targets don't render (waves use uElev). */
-  private soft: { clampLevel: THREE.IUniform<number>; rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
+  private soft: { clampLevel: THREE.IUniform<number>; tapStep: THREE.IUniform<number>; rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
   private maskTex: THREE.DataTexture;
   private lightTex: THREE.DataTexture;
   /** The water map's codes per grid cell (flood.ts MAP_*), for lakes and rivers (setLand). */
@@ -698,15 +698,15 @@ export class Scene {
         type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: false,
         minFilter: elevFilter, magFilter: elevFilter, generateMipmaps: false,
       });
-      const clampLevel = { value: 0 };
+      const clampLevel = { value: 0 }, tapStep = { value: 1 };
       const quad = new THREE.Mesh(
         new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)),
-        mat(SOFT_ELEV_VS, SOFT_ELEV_FS, { uniforms: { ...this.uniforms, uLevel: clampLevel }, depthTest: false, depthWrite: false }),
+        mat(SOFT_ELEV_VS, SOFT_ELEV_FS, { uniforms: { ...this.uniforms, uLevel: clampLevel, uTapStep: tapStep }, depthTest: false, depthWrite: false }),
       );
       quad.frustumCulled = false;
       const scene = new THREE.Scene();
       scene.add(quad);
-      this.soft = { clampLevel, rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
+      this.soft = { clampLevel, tapStep, rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
       this.uniforms.uElevSoft.value = rt.texture;
       this.disposables.push(rt, quad.geometry, quad.material as THREE.Material);
 
@@ -1066,14 +1066,16 @@ export class Scene {
     });
   }
 
-  /** Redraw the ground's slopes (ELEV_GRAD_FS) when the heights change. */
-  private updateElevGrad() {
+  /** Redraw the ground's slopes (ELEV_GRAD_FS) when the heights change, or ease (in `easing`). */
+  private updateElevGrad(easing: Rect | undefined) {
     const g = this.grad, s = this.soft;
-    if (!g || !s || g.ver === this.elevVer) return;
-    const edit = this.elevDirty;
-    g.rt.scissorTest = !!edit && g.ver >= 0;
-    if (edit && g.rt.scissorTest) {
-      const { x0, y0, x1, y1 } = paddedRect(edit, g.rt.width, g.rt.height);
+    if (!g || !s) return;
+    const verChanged = g.ver !== this.elevVer;
+    if (!verChanged && !easing) return;
+    const area = joinRects(this.elevDirty, easing ?? null);
+    g.rt.scissorTest = !!area && g.ver >= 0 && (!verChanged || !!this.elevDirty);
+    if (area && g.rt.scissorTest) {
+      const { x0, y0, x1, y1 } = paddedRect(area, g.rt.width, g.rt.height);
       g.rt.scissor.set(x0, y0, x1 - x0, y1 - y0);
     }
     g.ver = this.elevVer;
@@ -1085,27 +1087,29 @@ export class Scene {
     this.uniforms.uGradOn.value = 1;
   }
 
-  /** Re-smooth the waves' seabed when the heights change, or the tide moves
-   *  enough to matter for the land clamp (at most every 10th frame then). */
-  private updateSoftElev() {
+  /** Re-smooth the waves' seabed when the heights change or ease (in `easing`), or the
+   *  tide moves enough to matter for the land clamp (at most every 10th frame then).
+   *  It is a wide filter: with fewer taps while heights only ease, all of them once they settle. */
+  private updateSoftElev(easing: { rect: Rect; settled: boolean } | null) {
     const s = this.soft;
     if (!s) return;
     s.frame++;
     const verChanged = s.ver !== this.elevVer;
     const tideMoved = !(Math.abs(this.level - s.level) < 0.1) && s.frame % 10 === 0;
-    if (!verChanged && !tideMoved) return;
+    if (!verChanged && !tideMoved && !easing) return;
     // Keep the same clamp across the whole texture until the next tide
     // refresh. Several edits can land between renders.
-    const edit = this.elevDirty;
-    s.rt.scissorTest = !!edit && s.ver >= 0 && Math.abs(this.level - s.level) < 0.1;
-    if (edit && s.rt.scissorTest) {
-      const { x0, y0, x1, y1 } = seabedRect(edit, s.rt.width, s.rt.height, this.extent);
+    const area = joinRects(this.elevDirty, easing && easing.rect);
+    s.rt.scissorTest = !!area && s.ver >= 0 && (!verChanged || !!this.elevDirty) && Math.abs(this.level - s.level) < 0.1;
+    if (area && s.rt.scissorTest) {
+      const { x0, y0, x1, y1 } = seabedRect(area, s.rt.width, s.rt.height, this.extent);
       s.rt.scissor.set(x0, y0, x1 - x0, y1 - y0);
     } else s.level = this.level;
     s.ver = this.elevVer;
     const prev = this.renderer.getRenderTarget();
     this.renderer.setRenderTarget(s.rt);
     s.clampLevel.value = s.level;
+    s.tapStep.value = verChanged || !s.rt.scissorTest || easing?.settled ? 1 : 2;
     this.renderer.render(s.scene, s.cam);
     this.renderer.setRenderTarget(prev);
   }
@@ -1753,8 +1757,9 @@ export class Scene {
       }
     }
     if (this.nearOn) {
-      this.updateSoftElev();
-      this.updateElevGrad();
+      const easing = this.ease.takeChanged();
+      this.updateSoftElev(easing);
+      this.updateElevGrad(easing?.rect);
       this.elevDirty = null;
     }
     this.camStill = this.lastView.equals(this.frustumM);
