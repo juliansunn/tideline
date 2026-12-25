@@ -123,10 +123,12 @@ describe('Sky Rush', () => {
   });
 });
 
+/** The same luck every run. */
+const dice = (seed = 11) => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
 function fight(level: Level, craft: CraftId, o: { ground?: Ground; secs?: number; fire?: boolean } = {}) {
   const { s, plane } = fly(level, craft, o.ground ?? ((x, z) => (z < -300 ? -20 : 10)));
-  let seed = 11;
-  const game = new Kraken(s, plane, level, { x: 0, z: 0, heading: 0 }, () => (seed = (seed * 16807) % 2147483647) / 2147483647), events: KrakenEvent[] = [];
+  const game = new Kraken(s, plane, level, { x: 0, z: 0, heading: 0 }, dice()), events: KrakenEvent[] = [];
   game.onEvent = (e) => events.push(e);
   plane.respawn = () => game.spot();
   plane.onCrash = () => game.crashed();
@@ -186,7 +188,7 @@ describe('Kraken', () => {
 
   it('wins if you only sit there: hearts run out', () => {
     const { s, plane } = fly('ace', 'saucer', (x, z) => (z < -300 ? -20 : 10));
-    const game = new Kraken(s, plane, 'ace', { x: 0, z: 0, heading: 0 });
+    const game = new Kraken(s, plane, 'ace', { x: 0, z: 0, heading: 0 }, dice()); // by luck, one in twenty outlasts the loop
     plane.respawn = () => game.spot();
     plane.onCrash = () => game.crashed();
     for (let i = 0; i < 40 && !game.over; i++) {

@@ -127,6 +127,9 @@ export class GroundMap {
     return true;
   }
 
+  /** What's drawn is for another place (the local frame moved): redraw at the next update, not every other frame. */
+  invalidate() { this.sig = ''; }
+
   /** The map's uniforms under other names (see RING_MAP_GLSL). */
   as(names: { tex: string; map: string; on: string; size: string }) {
     const u = this.uniforms;

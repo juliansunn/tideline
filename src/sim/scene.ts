@@ -12,7 +12,7 @@ import {
 import { M1, MAX_LEVELS, clipHeight, half, levelShown, placeLevels, spacing, type ClipState } from './clipmap';
 import { DETAIL_MAX, GroundMap } from './groundMap';
 import { Post } from './post';
-import { changedRect, paddedRect, seabedRect, type Rect } from './textureEdits';
+import { changedRect, joinRects, paddedRect, seabedRect, type Rect } from './textureEdits';
 import { FloodCells, LakeCells } from './lakeCells';
 import { NOISE_N, noiseLattice } from './noiseLattice';
 import { Reflection } from './reflection';
@@ -26,6 +26,7 @@ import { advanceWaterTravel, CLEAR, skyState, type SkyState } from './sky';
 import type { Focus } from './focus';
 import { FarField } from './farField';
 import { WARP_SPEED } from './flightModel';
+import { HeightEase } from './heightEase';
 import { gridMeshHeight } from './meshHeight';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 import { CameraRig } from './camera';
@@ -187,7 +188,7 @@ export class Scene {
   private elevDirty: Rect | null = null;
   private grad: { rt: THREE.WebGLRenderTarget; scene: THREE.Scene; ver: number } | null = null;
   /** Elevation low-passed for the waves (SOFT_ELEV_FS); null where float targets don't render (waves use uElev). */
-  private soft: { clampLevel: THREE.IUniform<number>; rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
+  private soft: { clampLevel: THREE.IUniform<number>; tapStep: THREE.IUniform<number>; rt: THREE.WebGLRenderTarget; scene: THREE.Scene; cam: THREE.Camera; ver: number; level: number; frame: number } | null = null;
   private maskTex: THREE.DataTexture;
   private lightTex: THREE.DataTexture;
   /** The water map's codes per grid cell (flood.ts MAP_*), for lakes and rivers (setLand). */
@@ -429,6 +430,8 @@ export class Scene {
   private tileTarget = new Array(9).fill(1);
   /** Per window tile: 0..1 dissolve/morph progress (the uniform is this × winFade). */
   private tileProg = new Array(9).fill(1);
+  /** Window tiles about to leave: they sink back into the ring first (see readyToShift). */
+  private tileLeaving = new Array<boolean>(9).fill(false);
   /** Eye's distance to each window tile last frame (for the approach term). */
   private tileD = new Array(9).fill(Infinity);
   /** Distance (m) from the eye to the nearest point of window tile i (row-major from the north-west). */
@@ -450,22 +453,59 @@ export class Scene {
   /** Per level: its blocks (drawn when they can be seen and a finer level doesn't cover them). */
   private clipBlocks: Array<Array<{ mesh: THREE.Mesh; i0: number; i1: number; j0: number; j1: number }>> = [];
   private heightWindow: THREE.Group | null = null;
-  private readonly elevTexel = (x: number, y: number) =>
-    this.elev[Math.min(this.height - 1, Math.max(0, Math.round(y))) * this.width + Math.min(this.width - 1, Math.max(0, Math.round(x)))];
+  /** Window heights replaced on screen ease over (a survey landing on a drawn tile). */
+  private ease: HeightEase;
+  /** The heights the GPU has. The world writes arrivals into elev up to a
+   *  flush (350 ms) before they're uploaded: ground queries go by what's drawn. */
+  private drawnElev: Float32Array;
+  /** The array just slid with a window shift: its cells moved, they didn't change. */
+  private elevSlid = false;
+  private readonly elevTexel = (x: number, y: number) => {
+    const cx = Math.min(this.width - 1, Math.max(0, Math.round(x))), cy = Math.min(this.height - 1, Math.max(0, Math.round(y)));
+    return this.drawnElev[cy * this.width + cx] + this.ease.at(cx, cy);
+  };
+  /** Explore mode: may the window move on by (di, dj) tiles now? The tiles it
+   *  leaves behind fade into the ring under them first, so nothing steps when
+   *  they go. Ask until it's true; a move no longer wanted (0, 0) brings them
+   *  back. More than a tile at once means the camera is off the middle by a
+   *  whole tile or jumped: that doesn't wait. */
+  readyToShift(di: number, dj: number) {
+    const wait = Math.abs(di) <= 1 && Math.abs(dj) <= 1 && this.nearOn && !this.quadOn && this.canGrow;
+    this.tileLeaving = this.tileLeaving.map((_, i) => {
+      const c = (i % 3) - di, r = Math.floor(i / 3) + dj; // its slot after the move
+      return wait && (c < 0 || c > 2 || r < 0 || r > 2);
+    });
+    return this.tileLeaving.every((l, i) => !l || this.tileProg[i] <= 0);
+  }
+  /** What window tiles grow out of (and sink into) is drawn: rings + map. */
+  private get canGrow() {
+    return this.quadOn || !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
+  }
+
   /** Explore mode: which window tiles are loaded (see World.tileReady). With
    *  snap, jump straight there (after a shift: the tiles moved, not loaded). */
   setTileReady(ready: number[], snap = false, shift?: [number, number]) {
     if (!snap) ready.forEach((v, i) => { if (v >= 1 && this.tileTarget[i] < 1 && this.nearOn) stats.note('window-tile'); });
     this.tileTarget = ready.slice();
     if (snap) {
+      this.tileLeaving.fill(false);
       // After a window shift by (di, dj) tiles, a tile still fading keeps its progress
       // in its new slot (else it would jump to done: a ground step under you).
+      // One that comes into the window already loaded (prefetched) was the ring's
+      // ground until now: it grows out of it like any other arrival. After a jump
+      // to somewhere else nothing here was on screen: show what's loaded at once.
       const [di, dj] = shift ?? [9, 9];
+      const slid = Math.abs(di) < 3 && Math.abs(dj) < 3;
+      if (shift) {
+        this.ease.shift(di, dj);
+        this.elevSlid = true;
+        this.ringMap?.invalidate(); // drawn for the old window: tiles mid-morph read it this frame
+      }
       const prog = this.tileProg.slice(), dist = this.tileD.slice();
       for (let i = 0; i < 9; i++) {
         const oc = (i % 3) + di, or = Math.floor(i / 3) - dj;
         const inside = oc >= 0 && oc < 3 && or >= 0 && or < 3;
-        this.tileProg[i] = inside ? Math.min(ready[i], prog[or * 3 + oc]) : ready[i];
+        this.tileProg[i] = inside ? Math.min(ready[i], prog[or * 3 + oc]) : slid ? 0 : ready[i];
         this.tileD[i] = inside ? dist[or * 3 + oc] : Infinity;
       }
     }
@@ -477,9 +517,10 @@ export class Scene {
   }) {
     const { elev, width, height, extent } = opts;
     this.canvas = canvas;
-    this.elev = elev;
+    this.elev = this.drawnElev = elev;
     this.width = width;
     this.height = height;
+    this.ease = new HeightEase(width, height);
     this.extent = extent;
     this.gridRows = opts.waterGrid;
     let mn = Infinity, mxe = -Infinity;
@@ -553,6 +594,7 @@ export class Scene {
       ...this.wakes.uniforms,
       uFloatLinear: { value: linear },
       uElev: { value: this.elevTex },
+      ...this.ease.uniforms,
       uElevSoft: { value: this.elevTex },
       uElevGrad: { value: this.elevTex },
       uGradOn: { value: 0 },
@@ -677,15 +719,15 @@ export class Scene {
         type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: false,
         minFilter: elevFilter, magFilter: elevFilter, generateMipmaps: false,
       });
-      const clampLevel = { value: 0 };
+      const clampLevel = { value: 0 }, tapStep = { value: 1 };
       const quad = new THREE.Mesh(
         new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)),
-        mat(SOFT_ELEV_VS, SOFT_ELEV_FS, { uniforms: { ...this.uniforms, uLevel: clampLevel }, depthTest: false, depthWrite: false }),
+        mat(SOFT_ELEV_VS, SOFT_ELEV_FS, { uniforms: { ...this.uniforms, uLevel: clampLevel, uTapStep: tapStep }, depthTest: false, depthWrite: false }),
       );
       quad.frustumCulled = false;
       const scene = new THREE.Scene();
       scene.add(quad);
-      this.soft = { clampLevel, rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
+      this.soft = { clampLevel, tapStep, rt, scene, cam: new THREE.Camera(), ver: -1, level: NaN, frame: 0 };
       this.uniforms.uElevSoft.value = rt.texture;
       this.disposables.push(rt, quad.geometry, quad.material as THREE.Material);
 
@@ -931,13 +973,17 @@ export class Scene {
     // Keep patterns fixed across overlapping windows. After a distant jump
     // re-anchor for sub-metre float precision (compare consecutive centres,
     // so a continuous flight never resets the pattern).
-    const [west, south, east, north] = bbox;
+    // The terrain mesh runs from the first cell's centre to the last one's, and
+    // the window moves by whole cells: map lon/lat the same way, or buildings,
+    // photo and rings slide a third of a cell over the ground at every shift.
+    const hx = (bbox[2] - bbox[0]) / (2 * this.width), hy = (bbox[3] - bbox[1]) / (2 * this.height);
+    const west = bbox[0] + hx, south = bbox[1] + hy, east = bbox[2] - hx, north = bbox[3] - hy;
     const prev = this.far.origin;
     if (!this.oceanAnchor || Math.abs(prev.x - (west + east) / 2) > east - west ||
         Math.abs(prev.y - (south + north) / 2) > north - south) {
       this.oceanAnchor = [west, north];
     }
-    this.far.setWindow(bbox, this.extent);
+    this.far.setWindow([west, south, east, north], this.extent);
     const [ox, oz] = this.far.toLocal(...this.oceanAnchor);
     (this.uniforms.uOceanOffset.value as THREE.Vector2).set(-ox, -oz);
     if (!this.quad && Scene.quadWanted()) this.setQuadTerrain(true);
@@ -1041,14 +1087,16 @@ export class Scene {
     });
   }
 
-  /** Redraw the ground's slopes (ELEV_GRAD_FS) when the heights change. */
-  private updateElevGrad() {
+  /** Redraw the ground's slopes (ELEV_GRAD_FS) when the heights change, or ease (in `easing`). */
+  private updateElevGrad(easing: Rect | undefined) {
     const g = this.grad, s = this.soft;
-    if (!g || !s || g.ver === this.elevVer) return;
-    const edit = this.elevDirty;
-    g.rt.scissorTest = !!edit && g.ver >= 0;
-    if (edit && g.rt.scissorTest) {
-      const { x0, y0, x1, y1 } = paddedRect(edit, g.rt.width, g.rt.height);
+    if (!g || !s) return;
+    const verChanged = g.ver !== this.elevVer;
+    if (!verChanged && !easing) return;
+    const area = joinRects(this.elevDirty, easing ?? null);
+    g.rt.scissorTest = !!area && g.ver >= 0 && (!verChanged || !!this.elevDirty);
+    if (area && g.rt.scissorTest) {
+      const { x0, y0, x1, y1 } = paddedRect(area, g.rt.width, g.rt.height);
       g.rt.scissor.set(x0, y0, x1 - x0, y1 - y0);
     }
     g.ver = this.elevVer;
@@ -1060,27 +1108,29 @@ export class Scene {
     this.uniforms.uGradOn.value = 1;
   }
 
-  /** Re-smooth the waves' seabed when the heights change, or the tide moves
-   *  enough to matter for the land clamp (at most every 10th frame then). */
-  private updateSoftElev() {
+  /** Re-smooth the waves' seabed when the heights change or ease (in `easing`), or the
+   *  tide moves enough to matter for the land clamp (at most every 10th frame then).
+   *  It is a wide filter: with fewer taps while heights only ease, all of them once they settle. */
+  private updateSoftElev(easing: { rect: Rect; settled: boolean } | null) {
     const s = this.soft;
     if (!s) return;
     s.frame++;
     const verChanged = s.ver !== this.elevVer;
     const tideMoved = !(Math.abs(this.level - s.level) < 0.1) && s.frame % 10 === 0;
-    if (!verChanged && !tideMoved) return;
+    if (!verChanged && !tideMoved && !easing) return;
     // Keep the same clamp across the whole texture until the next tide
     // refresh. Several edits can land between renders.
-    const edit = this.elevDirty;
-    s.rt.scissorTest = !!edit && s.ver >= 0 && Math.abs(this.level - s.level) < 0.1;
-    if (edit && s.rt.scissorTest) {
-      const { x0, y0, x1, y1 } = seabedRect(edit, s.rt.width, s.rt.height, this.extent);
+    const area = joinRects(this.elevDirty, easing && easing.rect);
+    s.rt.scissorTest = !!area && s.ver >= 0 && (!verChanged || !!this.elevDirty) && Math.abs(this.level - s.level) < 0.1;
+    if (area && s.rt.scissorTest) {
+      const { x0, y0, x1, y1 } = seabedRect(area, s.rt.width, s.rt.height, this.extent);
       s.rt.scissor.set(x0, y0, x1 - x0, y1 - y0);
     } else s.level = this.level;
     s.ver = this.elevVer;
     const prev = this.renderer.getRenderTarget();
     this.renderer.setRenderTarget(s.rt);
     s.clampLevel.value = s.level;
+    s.tapStep.value = verChanged || !s.rt.scissorTest || easing?.settled ? 1 : 2;
     this.renderer.render(s.scene, s.cam);
     this.renderer.setRenderTarget(prev);
   }
@@ -1092,7 +1142,18 @@ export class Scene {
       const r = this.sendChanged(this.landTex, gl.RED, gl.UNSIGNED_BYTE);
       if (r) this.lakes?.refresh(r.x0, r.y0, r.x1, r.y1);
     }
-    const edit = this.sendChanged(this.elevTex, gl.RED, gl.FLOAT);
+    const slid = this.elevSlid;
+    this.elevSlid = false;
+    const edit = this.sendChanged(this.elevTex, gl.RED, gl.FLOAT, (r, prev) => {
+      if (slid || !this.clip || !this.nearOn || this.quadOn) return;
+      const old = new Float32Array(prev.buffer, prev.byteOffset, this.elev.length), tw = this.width / 3, th = this.height / 3;
+      for (let i = 0; i < 9; i++) {
+        const x = (i % 3) * tw, y = Math.floor(i / 3) * th;
+        if (this.tileProg[i] > 0 && r.x0 < x + tw && r.x1 > x && r.y0 < y + th && r.y1 > y) this.ease.hold(i, old, this.elev);
+      }
+    });
+    const sent = this.sent.get(this.elevTex);
+    if (sent && sent.buffer !== this.drawnElev.buffer) this.drawnElev = new Float32Array(sent.buffer, sent.byteOffset, this.elev.length);
     if (!edit) return null;
     const d = this.elevDirty;
     this.elevDirty = d ? {
@@ -1114,7 +1175,7 @@ export class Scene {
    *  flood mask): only the rectangle that changed goes to the GPU. These are
    *  window-sized (2880 × 1920 on desktop, up to 22 MB) and each full upload
    *  stalled a frame by 100 ms or more. Null when nothing changed. */
-  private sendChanged(tex: THREE.DataTexture, glFormat: number, glType: number) {
+  private sendChanged(tex: THREE.DataTexture, glFormat: number, glType: number, before?: (r: Rect, prev: Uint8Array) => void) {
     const img = tex.image as { data: ArrayBufferView; width: number; height: number };
     const cur = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
     const H = img.height, rowB = cur.length / H;
@@ -1128,6 +1189,7 @@ export class Scene {
     }
     const rect = changedRect(cur, prev, img.width, H);
     if (!rect) return null;
+    before?.(rect, prev);
     const { x0, x1, y0, y1 } = rect;
     const pixelB = rowB / img.width;
     for (let y = y0; y < y1; y++) {
@@ -1650,10 +1712,11 @@ export class Scene {
     // Blends advance at most a 30 fps frame's worth per frame: a stall
     // pauses them instead of landing a big step in one frame.
     const bdt = Math.min(dt, 1 / 30);
+    this.ease.step(bdt / Scene.TILE_FADE_S);
     // Tiles start growing once what they grow out of is drawn (rings + map).
-    const canGrow = this.quadOn || !this.far || (this.far.underReady && (this.uniforms.uROn.value as number) > 0);
+    const canGrow = this.canGrow;
     for (let i = 0; i < 9; i++) {
-      const g = this.tileTarget[i];
+      const g = this.tileLeaving[i] ? 0 : this.tileTarget[i];
       const d = this.tileDist(i, eye);
       const closing = Number.isFinite(this.tileD[i]) ? Math.max(0, this.tileD[i] - d) : 0;
       this.tileD[i] = d;
@@ -1668,7 +1731,7 @@ export class Scene {
           const approach = Math.min(closing / Scene.TILE_APPROACH_M, bdt / Scene.TILE_FADE_S);
           this.tileProg[i] = Math.min(g, this.tileProg[i] + bdt * rate + approach);
         }
-      } else this.tileProg[i] = g;
+      } else this.tileProg[i] = this.tileLeaving[i] ? Math.max(0, this.tileProg[i] - bdt / Scene.TILE_FADE_S) : g;
     }
     if (this.far) {
       const [tx, , tz] = this.camera.target;
@@ -1710,13 +1773,14 @@ export class Scene {
         // The LOD surface shifts a little as the eye moves: redraw in steps.
         const c = this.clip;
         const lodSig = c ? `${Math.round(c.eye[0] / 8)},${Math.round(c.eye[1] / 8)},${Math.round(c.hEye / 16)}` : '';
-        const terrain = `${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}`;
+        const terrain = `${ringSig}|${fades.map((f) => Math.round(f * Scene.MAP_STEPS)).join(',')}|${this.nearOn}|${this.elevVer}|${this.ease.signature(Scene.MAP_STEPS)}|${(u.uRMap.value as THREE.Vector3).toArray().join(',')}`;
         this.groundMap.update(`${terrain}|${lodSig}`, [this.far.heightGroup, this.heightWindow], terrain);
       }
     }
     if (this.nearOn) {
-      this.updateSoftElev();
-      this.updateElevGrad();
+      const easing = this.ease.takeChanged();
+      this.updateSoftElev(easing);
+      this.updateElevGrad(easing?.rect);
       this.elevDirty = null;
     }
     this.camStill = this.lastView.equals(this.frustumM);
@@ -1813,6 +1877,7 @@ export class Scene {
     this.setFocus(null, String);
     this.labelBox?.remove();
     for (const d of this.disposables) d.dispose();
+    this.ease.dispose();
     this.far?.dispose();
     this.quad?.dispose();
     this.post?.dispose();

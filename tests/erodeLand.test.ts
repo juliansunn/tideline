@@ -28,6 +28,31 @@ describe('erodeLand', () => {
       }
     }
   });
+  it('clips square windows and preserves untouched rows, including narrow grids', () => {
+    for (const [w, h] of [[1, 1], [1, 9], [17, 1], [23, 13]]) {
+      const cells = new Uint8Array(w * h);
+      for (const pattern of ['land', 'shore', 'stripes', 'holes']) {
+        for (let i = 0; i < cells.length; i++) {
+          const x = i % w, y = Math.floor(i / w);
+          if (pattern === 'land') cells[i] = 1;
+          if (pattern === 'shore') cells[i] = x === 0 || y === h - 1 ? 2 : 1;
+          if (pattern === 'stripes') cells[i] = x % 2 ? 1 : 3;
+          if (pattern === 'holes') cells[i] = i % 37 === 0 ? 0 : 1;
+        }
+        for (const r of [0, 1, 5, 25]) {
+          const expected = brute(cells, w, h, r);
+          const out = new Uint8Array(w * h).fill(7);
+          for (let y = h - 1; y >= 0; y--) {
+            erodeLand(cells, w, h, r, out, y, y + 1);
+            if (y) expect(out[y * w - 1]).toBe(7);
+          }
+          expect(out).toEqual(expected);
+          expect(erodeLand(cells, w, h, r)).toEqual(expected);
+        }
+      }
+    }
+  });
+
   it('changedRows finds the band', () => {
     const a = new Uint8Array(12 * 5), b = a.slice();
     expect(changedRows(a, b, 12, 5)).toBe(null);
