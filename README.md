@@ -29,16 +29,17 @@ countries open too, with coarser imagery.
 
 The world doesn't depend on the games, so you can use it as a setting for your own.
 
-- **A new game:** start from `src/sim/starTrail.ts` (the rules) and
-  `src/components/StarTrailPlay.tsx` (the screens), the simplest of the three. Add
-  yours to `src/components/PlayMenu.tsx`. [docs/games.md](docs/games.md) has what we
-  learned making them, and ideas nobody has built yet.
+- **A new game:** copy the example in `src/games/example/` and add one line to
+  `src/games/index.ts`. [docs/build-a-game.md](docs/build-a-game.md) walks through it.
+  [docs/games.md](docs/games.md) has what we learned making ours, and ideas nobody
+  has built yet.
 - **A new ride:** `src/sim/craft.ts` lists them and how each one flies. Their models
   are built from code in `scripts/build-player-craft.py` (Blender).
 - **A new data source:** `src/data/` has one adapter per source. Check its licence
   first, then list it in [DATA_LICENSES.md](DATA_LICENSES.md).
 
-There's no plugin interface yet: adding a game means editing the app's own files.
+Rides, layers and data sources don't have a plugin interface yet: adding one means
+editing the app's own files.
 [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, checks and what to keep in mind.
 
 ## Using it
@@ -156,6 +157,7 @@ app/
 src/
   components/Viewer.tsx  the UI around the world
   components/PlayMenu.tsx, GamePlay.tsx, StarTrailPlay.tsx   the games' screens
+  games/                 the interface for games (api.ts), the list, and an example
   sim/engine.ts          state, clocks, frame loop
   sim/scene.ts           drawing (Three.js), with shaders.ts
   sim/                   also waves, flooding, sky, terrain, buildings, traffic,

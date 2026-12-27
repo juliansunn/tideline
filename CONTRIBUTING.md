@@ -30,7 +30,7 @@ The README has the layout and how the simulation works. Then:
 
 - `src/sim/engine.ts` holds the state, clocks and frame loop; `scene.ts` draws it.
 - `src/sim/games/` holds the games' rules, and [docs/games.md](docs/games.md) what
-  we learned making them. A new game is also added to `src/components/PlayMenu.tsx`.
+  we learned making them. To add one, see [docs/build-a-game.md](docs/build-a-game.md).
 - `src/data/` has one adapter per data source.
 - `docs/` holds design notes. Some are plans, not descriptions of what's built.
 
