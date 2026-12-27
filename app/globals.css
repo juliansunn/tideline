@@ -575,9 +575,6 @@ button[aria-pressed="true"] { background: var(--accent); color: #241b05; border-
 .gp-menu i { font-style: normal; font-size: clamp(56px, 11vw, 112px); line-height: 1.1; }
 .gp-menu b { font: 700 clamp(20px, 3vw, 30px)/1.1 var(--font-display); }
 .gp-menu small { font-size: 14px; }
-.gp-menu .rush { background: linear-gradient(#ffd76b, #fff4cf); }
-.gp-menu .kraken { background: linear-gradient(#c3a5ff, #efe6ff); }
-.gp-menu .stars { background: linear-gradient(#7fd0ff, #d8f1ff); }
 .gp-goal { position: absolute; top: calc(102px + env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 24px); padding: 6px 16px; border-radius: 999px; background: rgba(12, 20, 27, 0.72); font-size: 18px; pointer-events: none; }
 .gp-goal span { font-size: 15px; }
 .gp-goal .gp-red { margin-left: 10px; }

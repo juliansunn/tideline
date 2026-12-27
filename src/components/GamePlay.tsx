@@ -1,15 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Aircraft } from '@/sim/aircraft';
 import { craftSpec, type CraftId } from '@/sim/craft';
-import type { Engine } from '@/sim/engine';
 import { fair, type Level } from '@/sim/games/kit';
 import { KRAKEN_MEDALS, KRAKEN_RULES, Kraken, type Goal } from '@/sim/games/kraken';
 import { RUSH_MEDALS, SkyRush, type Course } from '@/sim/games/skyRush';
 import { Chimes } from '@/lib/chimes';
 import { MEDALS, PILOTS, STICKERS, beats, board, cellOf, freshPilot, loadCourse, loadLog, medalFor, record, saveCourse, saveLog, type GameId, type PlayLog, type StickerId } from '@/lib/playLog';
-import { usePlayWorld } from './playWorld';
+import type { GameProps } from '@/games/api';
+import { Steer } from '@/games/Steer';
 
 const RIDES: CraftId[] = ['dragon', 'unicorn', 'roc', 'saucer', 'biplane', 'swift'];
 const LEVELS: { id: Level; icon: string; name: string; what: string }[] = [
@@ -30,11 +29,9 @@ type Result = { score: number; medal: number; best: boolean; stickers: StickerId
 /**
  * Sky Rush and Kraken! (sim/games): who's flying, how hard and on what; then
  * the game, with its score and clock; then how it went and straight back in.
- * Mounted while one is being played; puts the world back as it was after.
  */
-export function GamePlay({ game, engineRef, plane, where, onExit }: {
-  game: GameId; engineRef: { current: Engine | null }; plane: Aircraft; where: () => [number, number]; onExit: () => void;
-}) {
+export function GamePlay({ game, world, onExit }: GameProps & { game: GameId }) {
+  const { plane, engine } = world;
   const [stage, setStage] = useState<'ready' | 'play' | 'over'>('ready');
   const [log, setLog] = useState<PlayLog>(loadLog);
   const [hud, setHud] = useState<Hud | null>(null);
@@ -44,16 +41,12 @@ export function GamePlay({ game, engineRef, plane, where, onExit }: {
   const [muted, setMuted] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [hurt, setHurt] = useState(0);
-  const [finger, setFinger] = useState<[number, number] | null>(null);
   const chimes = useRef<Chimes | null>(null);
   const running = useRef<{ rush: SkyRush | null; kraken: Kraken | null; stop: () => void } | null>(null);
   /** Where the game was opened: every go is flown from here. */
   const base = useRef<{ lat: number; lon: number; heading: number } | null>(null);
-  const hold = useRef<number | null>(null);
   const popId = useRef(0);
   const me = log.pilots[log.pilot] ?? freshPilot();
-
-  usePlayWorld(engineRef, plane, where);
 
   const change = (next: PlayLog) => { setLog(next); saveLog(next); };
   const set = (p: Partial<typeof me>) => change({ ...log, pilots: { ...log.pilots, [log.pilot]: { ...me, ...p } } });
@@ -76,8 +69,6 @@ export function GamePlay({ game, engineRef, plane, where, onExit }: {
     act(false);
     plane.stick = { pitch: 0, roll: 0, yaw: 0 };
     plane.easy = { x: 0, y: 0, aim: null }; // it flies itself while you look at the score
-    hold.current = null;
-    setFinger(null);
     const rush = g.rush, kraken = g.kraken, score = Math.round((rush ?? kraken)!.score);
     const medal = medalFor(score, (rush ? RUSH_MEDALS : KRAKEN_MEDALS)[level]), earned: StickerId[] = [];
     let beatGhost: string | null = null;
@@ -114,17 +105,13 @@ export function GamePlay({ game, engineRef, plane, where, onExit }: {
 
   /** Off we go, or straight back in. */
   const go = useCallback((fresh = false) => {
-    const engine = engineRef.current, far = engine?.scene.farField;
-    if (!engine || !far) return;
+    const far = engine.scene.farField;
+    if (!far) return;
     const pilot = log.pilots[log.pilot] ?? freshPilot(), level = pilot.level;
     chimes.current ??= new Chimes(); // in the tap, or the browser keeps it silent
     chimes.current.muted = muted;
     const c = chimes.current, scene = engine.scene;
-    if (!base.current) {
-      const [lon, lat] = far.lonLat(scene.camera.target[0], scene.camera.target[2]);
-      base.current = { lat, lon, heading: scene.camera.yaw };
-    }
-    const at = base.current;
+    const at = (base.current ??= world.here());
     running.current?.stop();
     plane.easy = level === 'little' ? { x: 0, y: 0, aim: null } : null;
     plane.tune = fair;
@@ -178,7 +165,7 @@ export function GamePlay({ game, engineRef, plane, where, onExit }: {
     plane.place(it.spot());
     scene.rig.easeFromHere(1100);
     let warned = 99;
-    const offFrame = engine.addFrameHook((dt) => it.update(dt));
+    const offFrame = world.onFrame((dt) => it.update(dt));
     const poll = window.setInterval(() => {
       if (rush && !rush.over && rush.clock < 6 && Math.ceil(rush.clock) < warned) c.tick();
       warned = rush ? Math.ceil(rush.clock) : 99;
@@ -195,18 +182,16 @@ export function GamePlay({ game, engineRef, plane, where, onExit }: {
     setLeaving(false);
     setStage('play');
     if (level === 'little') c.say(game === 'rush' ? 'Fly through the rings!' : 'Shoot the gold balls!');
-  }, [engineRef, finish, game, log, muted, plane, pop]);
+  }, [engine, finish, game, log, muted, plane, pop, world]);
 
-  // Take the plane down on the way out, and stop the sound.
+  // Stop the game and the sound on the way out. (The world takes the plane down.)
   useEffect(() => () => {
     running.current?.stop();
-    plane.stop();
-    plane.endGame();
     chimes.current?.dispose();
     chimes.current = null;
-  }, [plane]);
+  }, []);
 
-  // Space: boost or fire (not the clock: Viewer). Enter: go, or again.
+  // Space: boost or fire. Enter: go, or again.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
@@ -237,25 +222,6 @@ export function GamePlay({ game, engineRef, plane, where, onExit }: {
     return () => window.clearTimeout(id);
   }, [leaving]);
 
-  // Towards the finger, whichever way it flies.
-  const steer = (e: React.PointerEvent) => {
-    if (hold.current !== e.pointerId) return;
-    const r = e.currentTarget.getBoundingClientRect();
-    const dx = (e.clientX - r.left - r.width / 2) / (r.width / 2), dy = (r.top + r.height / 2 - e.clientY) / (r.height / 2);
-    const soft = (v: number, dead: number, full: number) => Math.sign(v) * Math.max(0, Math.min(1, (Math.abs(v) - dead) / (full - dead)));
-    const x = soft(dx, 0.05, 0.6), y = soft(dy, plane.easy ? 0.35 : 0.08, 0.75);
-    if (plane.easy) Object.assign(plane.easy, { x, y });
-    else plane.stick = { pitch: y, roll: x, yaw: 0 };
-    setFinger([e.clientX, e.clientY]);
-  };
-  const letGo = (e: React.PointerEvent) => {
-    if (hold.current !== e.pointerId) return;
-    hold.current = null;
-    if (plane.easy) plane.easy.x = plane.easy.y = 0;
-    plane.stick = { pitch: 0, roll: 0, yaw: 0 };
-    setFinger(null);
-  };
-
   const medals = (game === 'rush' ? RUSH_MEDALS : KRAKEN_MEDALS)[me.level];
   const title = game === 'rush' ? 'Sky Rush' : 'Kraken!';
   const got = hud ? medalFor(hud.score, medals) : 0;
@@ -263,17 +229,7 @@ export function GamePlay({ game, engineRef, plane, where, onExit }: {
 
   return (
     <div className="gp" role="region" aria-label={title}>
-      {stage === 'play' && (
-        <div className="st-steer" aria-hidden="true"
-          onPointerDown={(e) => {
-            if (hold.current !== null) return;
-            hold.current = e.pointerId;
-            e.currentTarget.setPointerCapture(e.pointerId);
-            steer(e);
-          }}
-          onPointerMove={steer} onPointerUp={letGo} onPointerCancel={letGo} onLostPointerCapture={letGo} onContextMenu={(e) => e.preventDefault()} />
-      )}
-      {finger && <i className="st-finger" style={{ left: finger[0], top: finger[1] }} />}
+      {stage === 'play' && <Steer plane={plane} />}
       {hud?.boosting && stage === 'play' && <div className="gp-speed" aria-hidden="true" />}
       {hurt > 0 && stage === 'play' && <div key={hurt} className="gp-hurt" aria-hidden="true" />}
 

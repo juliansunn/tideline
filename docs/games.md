@@ -1,6 +1,6 @@
 # Games
 
-★ Play. Code: `src/sim/games/` (rules, no React), `src/components/GamePlay.tsx`
+★ Play. To make your own, see [build-a-game.md](build-a-game.md). Code: `src/sim/games/` (rules, no React), `src/components/GamePlay.tsx`
 (screens and HUD), `src/lib/playLog.ts` (scores, on this device only).
 
 ## Why these
