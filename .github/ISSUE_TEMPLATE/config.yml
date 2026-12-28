@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/juliansunn/tideline/security/advisories/new
+    about: Please report these privately, not in an issue.
+  - name: Build your own game
+    url: https://github.com/juliansunn/tideline/blob/main/docs/build-a-game.md
+    about: A guide to adding a game, starting from a small example.

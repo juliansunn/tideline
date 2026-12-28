@@ -1,0 +1,21 @@
+name: Idea
+description: Suggest a game, a ride, a data source or an improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see?
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: Data or models it needs
+      description: If it needs any, link the source and its licence.
+  - type: checkboxes
+    id: build
+    attributes:
+      label: Building it
+      options:
+        - label: I'd like to build this myself

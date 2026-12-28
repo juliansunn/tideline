@@ -1,13 +1,12 @@
 # Quadtree terrain (preview)
 
-Step 5 of `docs/architecture-review.md`: one tree of terrain tiles for the
+Step 5 of `docs/history/architecture-review.md`: one tree of terrain tiles for the
 whole view, chosen by screen-space error, in place of the six-layer ground
 stack (coarse sketch, 3×3 window, clipmap, horizon rings, close-up imagery,
 ground maps).
 
-**Try it:** open any place with `?terrain=quad`, or tick *World settings →
-View → New terrain engine (preview)*. The choice is remembered.
-`?terrain=window` goes back.
+**Try it:** open any place with `?terrain=quad`. It's for development and
+benchmarks; the default terrain ships until this one matches it.
 
 ## How it works
 

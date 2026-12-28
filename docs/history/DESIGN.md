@@ -1,7 +1,7 @@
 # Tideline: design for a US-wide tide, wave and weather simulator
 
 Status: draft for review, 2026-11-25
-Supersedes the phase plan in [ROADMAP.md](ROADMAP.md) once approved.
+Superseded: the app has since moved on.
 
 ## 1. Goal
 

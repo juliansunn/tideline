@@ -1,5 +1,8 @@
 # Tideline
 
+[![CI](https://github.com/juliansunn/tideline/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juliansunn/tideline/actions/workflows/ci.yml)
+[![MIT licence](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+
 A simulated United States you can explore in 3D, change, and fly through. Real
 terrain and aerial imagery stream in around you, and the sun, moon, weather,
 tides and waves follow the real forecast for wherever you are. Change the world
@@ -17,6 +20,8 @@ respond, take off in a small plane or on a unicorn, or build your own game in it
 Needs Node 22.18 or later. No API keys needed.
 
 ```
+git clone https://github.com/juliansunn/tideline.git
+cd tideline
 npm install
 npm run dev                       # http://localhost:3000
 ```
@@ -40,7 +45,15 @@ The world doesn't depend on the games, so you can use it as a setting for your o
 
 Rides, layers and data sources don't have a plugin interface yet: adding one means
 editing the app's own files.
-[CONTRIBUTING.md](CONTRIBUTING.md) covers setup, checks and what to keep in mind.
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome from anyone. Fork the repo, make your
+change on a branch and open a pull request to `main`. The checks have to pass, and
+[@juliansunn](https://github.com/juliansunn) reviews and approves each one before it's
+merged. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, checks and what to keep in mind.
+
+Found a security problem? Please report it privately: see [SECURITY.md](SECURITY.md).
 
 ## Using it
 
@@ -166,7 +179,7 @@ src/
   lib/                   tide prediction, search, formatting, diagnostics
 public/                  models and baked data
 scripts/                 data and model builds, checks and benchmarks
-docs/                    design notes; some are plans, not what's built
+docs/                    guides, design notes and benchmarks; history/ has old plans
 ```
 
 `npm test`, `npm run typecheck` and `npm run build` are what CI runs.

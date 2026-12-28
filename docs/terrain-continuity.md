@@ -1,6 +1,6 @@
 # Terrain continuity and visual stability
 
-24 December 2026 · follows [foundational-quality-review.md](foundational-quality-review.md) · default terrain, Santa Cruz route
+24 December 2026 · follows [foundational-quality-review.md](history/foundational-quality-review.md) · default terrain, Santa Cruz route
 
 ## Method
 
