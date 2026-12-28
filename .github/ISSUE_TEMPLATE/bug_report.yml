@@ -1,0 +1,29 @@
+name: Bug report
+description: Something is broken or looks wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected and what you saw. A screenshot helps a lot.
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where in the world?
+      description: The page address, or the place you were looking at.
+      placeholder: /explore/36.95,-122.03
+  - type: input
+    id: device
+    attributes:
+      label: Device and browser
+      placeholder: MacBook Air M2, Chrome 143
+    validations:
+      required: true
+  - type: textarea
+    id: errors
+    attributes:
+      label: Errors from the browser console
+      render: text

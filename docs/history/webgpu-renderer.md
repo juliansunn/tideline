@@ -34,7 +34,7 @@ node --experimental-transform-types scripts/webgpu-post.mjs --coast
 ```
 
 This runs the viewer’s `SKY_FS`, `aerialOcean` and `Post` against a
-[WGSL daylight port](../scripts/webgpu-coast.wgsl). Both render at 960 × 540
+[WGSL daylight port](../../scripts/webgpu-coast.wgsl). Both render at 960 × 540
 with single-sample half-float colour, five bloom levels, tone mapping and
 dithering. Each backend keeps the scene and post passes on one device.
 A five-second path travels 30 m horizontally over a synthetic shelf at 13 m
