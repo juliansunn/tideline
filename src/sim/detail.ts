@@ -26,7 +26,7 @@ import { budget, lowMemory } from './budget';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 import { roadsWanted } from './roads';
 import { ROAD_FAR, ROAD_FS, ROAD_ORDER, ROAD_VS } from './roadSurface';
-import { hitSolids, roofOf, type Hit, type Solids } from './solids';
+import { hitSolids, roofOf, trunkAt, type Hit, type Solids } from './solids';
 
 const Z = 14;
 const MAX_TILES = budget.detailTiles;
@@ -1462,6 +1462,11 @@ export class Detail {
   /** What stands at a local point (y as drawn): a building, a big bridge, a tree or nothing. */
   hitAt(x: number, y: number, z: number, trees = true): Hit | null {
     return this.solid(x, z, (s, px, pz, ground, treesReady) => hitSolids(s, px, y, pz, ground, this.scene.exag, trees && treesReady))[0] ?? null;
+  }
+
+  /** Whether a tree's trunk stands within r metres of a local point. */
+  trunkAt(x: number, z: number, r: number) {
+    return this.solid(x, z, (s, px, pz, _ground, treesReady) => (treesReady && trunkAt(s, px, pz, r) ? true : null)).length > 0;
   }
 
   /** The flat roof under a local point, no higher than y; null: none. */

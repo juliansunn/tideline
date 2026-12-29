@@ -245,6 +245,7 @@ in mat4 instanceMatrix;
 in vec3 instanceColor;
 in vec4 iAccent; // w: negative for fixed height, zero in slips, positive mooring phase
 uniform float uMoorHeading;
+uniform vec2 uTrim; // bow up, heel to the right (rad): the boat being driven (groundRide.ts)
 uniform float uBoatDetail;
 uniform mat4 projectionMatrix;
 uniform mat4 viewMatrix;
@@ -289,6 +290,15 @@ void main() {
       vec3 x = normalize(cross(y, basis[2]));
       basis = mat3(x * length(basis[0]), y * length(basis[1]), cross(x, y) * L);
     }
+  }
+  if (uTrim != vec2(0.0)) {
+    // About the stern quarter, in metres: the hull's scales differ by axis.
+    vec3 size = vec3(length(basis[0]), length(basis[1]), length(basis[2])), q = p * size;
+    float cp = cos(uTrim.x), sp = sin(uTrim.x), cr = cos(uTrim.y), sr = sin(uTrim.y), aft = 0.3 * size.z;
+    q.z -= aft;
+    q = vec3(q.x, cp * q.y - sp * q.z, sp * q.y + cp * q.z);
+    q.z += aft;
+    p = vec3(cr * q.x + sr * q.y, cr * q.y - sr * q.x, q.z) / size;
   }
   vec4 w = vec4(origin + basis * p, 1.0);
   // The earth's curve, as the terrain draws it.
@@ -356,7 +366,7 @@ export class BoatFleet extends THREE.Group {
     this.name = 'boats';
     this.material = new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: FS, side: THREE.DoubleSide,
-      uniforms: { ...shared, uPxAngle: { value: 0.001 }, uMoorHeading: { value: 0 }, uBoatDetail: { value: 1 } },
+      uniforms: { ...shared, uPxAngle: { value: 0.001 }, uMoorHeading: { value: 0 }, uBoatDetail: { value: 1 }, uTrim: { value: new THREE.Vector2() } },
     });
     this.depth = depthMaterial(this.material);
   }

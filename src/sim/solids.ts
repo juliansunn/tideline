@@ -114,3 +114,13 @@ export function roofOf(s: Solids, x: number, z: number, y: number, ground: Groun
   }
   return best;
 }
+
+/** A tree's trunk within r metres of a point of the tile (hitSolids asks about crowns). */
+export function trunkAt(s: Solids, x: number, z: number, r: number): { x: number; z: number } | null {
+  const c = cell(z, s.h) * N + cell(x, s.w), ns = s.rec.length / REC;
+  for (let k = s.start[c]; k < s.start[c + 1]; k++) {
+    const o = (s.items[k] - ns) * TREE;
+    if (o >= 0 && Math.hypot(x - s.trees[o], z - s.trees[o + 1]) < r) return { x: s.trees[o], z: s.trees[o + 1] };
+  }
+  return null;
+}

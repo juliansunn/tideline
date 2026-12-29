@@ -598,6 +598,7 @@ export class Engine {
         if (!s.flying) this.exagGoal = 2 - this.relief;
       }
     }
+    if (s.grounded) this.exagGoal = 1; // a street twice as steep as it is can't be driven
     const ru = s.shared.uRelief as { value: number };
     ru.value += (this.relief - ru.value) * (1 - Math.exp(-Math.min(dt, 0.1) / 1.5));
     // Hills must not grow or shrink under the hand that's moving the view.

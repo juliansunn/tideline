@@ -362,6 +362,8 @@ export class Scene {
   }
   /** Flying: the camera target is the aircraft, not the ground. */
   flying = false;
+  /** Driving or boating (groundRide.ts; flying is set too): the land is drawn at true scale. */
+  grounded = false;
   /** Flying: how far the view is turned from straight behind (a drag), springing back once let go. */
   readonly flyLook = { yaw: 0, pitch: 0, held: false };
   /** Set while following live traffic: the orbit target's height (drawn units), instead of the ground's. */
@@ -1331,6 +1333,15 @@ export class Scene {
     return this.elev[i] < this.level && (this.maskTex.image.data as Uint8Array)[i * 2] === 255;
   }
   maskVersion = 0;
+
+  /** The water at a local point: its surface (m) and depth (m; lakes' beds aren't known), or null on land. */
+  waterAt(x: number, z: number): { h: number; depth: number } | null {
+    if (this.seaAt(x, z)) return { h: this.level, depth: this.level - (this.elevationAtWorld(x, z) ?? this.groundAt(x, z) ?? this.level) };
+    const u = x / this.extent[0], v = z / this.extent[1];
+    if (!this.landArr || u < 0 || v < 0 || u > 1 || v > 1) return null;
+    const i = Math.round(v * (this.height - 1)) * this.width + Math.round(u * (this.width - 1));
+    return this.landArr[i] === MAP_INLAND && this.elev[i] > this.level + 1 ? { h: this.elev[i], depth: 3 } : null;
+  }
 
   /** The water the camera looks at: the height (m) of the lake or sea
    *  first met going out from the view's target along the view, or null

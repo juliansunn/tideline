@@ -236,7 +236,7 @@ export class MapNav {
   /** Scroll by a log zoom (negative: in) toward a point on screen. */
   scroll(amount: number, nx: number, ny: number) {
     const s = this.scene;
-    if (s.flying) { s.camera.distance = clamp(s.camera.distance * Math.exp(amount), 12, 600); return; }
+    if (s.flying) { s.camera.distance = clamp(s.camera.distance * Math.exp(amount), s.grounded ? 5 : 12, s.grounded ? 80 : 600); return; }
     if (s.followY !== null) { s.camera.distance = clamp(s.camera.distance * Math.exp(amount), MIN_DIST, s.maxDistance); return; }
     this.take();
     const now = performance.now(), z = this.zoom;

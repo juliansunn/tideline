@@ -18,6 +18,8 @@ import { Chimes } from '@/lib/chimes';
 import { PlayMenu } from './PlayMenu';
 import { Aircraft, type FlightState } from '@/sim/aircraft';
 import { CRAFTS, craftSpec, type CraftId } from '@/sim/craft';
+import { GroundRide, type RideKind } from '@/sim/groundRide';
+import { RideHud } from './RideHud';
 import { Traffic } from '@/sim/traffic';
 import { Cars } from '@/sim/cars';
 import { MooredBoats } from '@/sim/boats/moored';
@@ -227,6 +229,8 @@ type Session = {
   deck: CloudDeck;
   layers: Record<LayerKey, { enabled: boolean }> & { traffic: Traffic };
   plane: Aircraft;
+  /** the car and the boat */
+  ride: GroundRide;
   /** Glide the camera to a place (cancels any flight in progress). */
   flyTo(lat: number, lon: number, kind: string): void;
   /** Glide the camera to a point at an eye distance (m); moving() while it's under way. */
@@ -268,6 +272,7 @@ function attachWorld(engine: Engine, world: World, on: {
   const layers: Session['layers'] = { labels, clouds, detail, traffic, roads };
   const plane = new Aircraft(scene);
   plane.solids = detail;
+  const ride = new GroundRide(scene, detail, roads);
   // The last ride and way of flying.
   try {
     const c = localStorage.getItem('tl-craft');
@@ -282,6 +287,7 @@ function attachWorld(engine: Engine, world: World, on: {
   engine.setExposureSource(new SwellExposure(world.landFrom));
   offs.push(() => { world.landFrom = null; engine.setExposureSource(null); waterWorkers.dispose(); });
   offs.push(engine.addFrameHook((dt) => plane.update(dt)));
+  offs.push(engine.addFrameHook((dt) => ride.update(dt)));
   for (const k of Object.keys(layerOn) as LayerKey[]) layers[k].enabled = layerOn[k];
   scene.onRender = () => {
     labels.place();
@@ -299,10 +305,11 @@ function attachWorld(engine: Engine, world: World, on: {
     roads.update();
     boats.enabled = detail.enabled;
     boats.update(engine.qualityRung);
+    ride.render(engine.qualityRung);
     boats.updateWakes(engine.qualityRung, engine.t);
   };
   const stopFlight = () => rig.cancelMove();
-  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __boats: boats, __roads: roads, __plane: plane, __detail: detail });
+  if (process.env.NODE_ENV !== 'production' || new URLSearchParams(location.search).has('debug')) Object.assign(window, { __world: world, __closeup: closeup, __traffic: traffic, __boats: boats, __roads: roads, __plane: plane, __ride: ride, __detail: detail });
 
   // What's still loading, for the HUD ('' once everything is in): the
   // quadtree's wanted tiles, or the window's nine.
@@ -428,6 +435,7 @@ function attachWorld(engine: Engine, world: World, on: {
     stopFlight();
     scene.onRender = null;
     plane.dispose();
+    ride.dispose();
     labels.dispose();
     clouds.dispose();
     engine.weatherLocal = null;
@@ -440,7 +448,7 @@ function attachWorld(engine: Engine, world: World, on: {
     boats.dispose();
     world.dispose();
   };
-  return { layers, deck, plane, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };
+  return { layers, deck, plane, ride, flyTo: flyCam, goTo: (lat, lon, d) => rig.start(flyTo(scene, lon, lat, d)), moving: () => rig.moving, stopFlight, detach };
 }
 
 /** Instruments, the ride picker, controls help and a touch stick while flying. */
@@ -754,12 +762,33 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   const layerOnRef = useRef(layerOn);
   layerOnRef.current = layerOn;
   const [flying, setFlying] = useState(false);
+  /** Driving or boating: flying is on too, for everything that makes room for it. */
+  const [riding, setRiding] = useState<RideKind | null>(null);
+  const startRide = (kind: RideKind) => {
+    const ses = sessionRef.current;
+    if (!ses) return;
+    ses.stopFlight();
+    if (ses.plane.active) ses.plane.stop();
+    ses.ride.start(kind);
+    setRiding(kind);
+    setFlying(true);
+    setDrawerOpen(false);
+  };
   const toggleFlight = () => {
     const ses = sessionRef.current;
     if (!ses) return;
+    if (riding) { ses.ride.stop(); setRiding(null); setFlying(false); return; }
     const p = ses.plane;
     if (p.active) { p.stop(); setFlying(false); }
-    else { ses.stopFlight(); p.start(); setFlying(true); setDrawerOpen(false); }
+    else fly();
+  };
+  const fly = () => {
+    const ses = sessionRef.current;
+    if (!ses) return;
+    ses.stopFlight();
+    ses.plane.start();
+    setFlying(true);
+    setDrawerOpen(false);
   };
   /** A game is being picked or played (PlayMenu): it has the whole screen. */
   const [starTrail, setStarTrail] = useState(false);
@@ -770,6 +799,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
     if (!ses) return;
     ses.stopFlight();
     if (ses.plane.active) ses.plane.stop();
+    if (ses.ride.active) { ses.ride.stop(); setRiding(null); }
     // No names or plane cards in the way.
     ses.layers.labels.enabled = !on && layerOnRef.current.labels;
     ses.layers.traffic.enabled = !on && layerOnRef.current.traffic;
@@ -783,11 +813,12 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       const p = sessionRef.current?.plane;
       if (e.code !== 'Escape') return;
       if (starTrail) playStars(false);
+      else if (riding) toggleFlight();
       else if (p?.active) { p.stop(); setFlying(false); }
     };
     window.addEventListener('keydown', esc);
     return () => window.removeEventListener('keydown', esc);
-  }, [flying, starTrail]);
+  }, [flying, starTrail, riding]);
   /** Live planes have used up adsb.lol's limit: when it resets (unix ms). */
   const [planesRest, setPlanesRest] = useState<number | null>(null);
   const [highlight, setHighlight] = useState(false);
@@ -913,7 +944,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       diag.render = diag.work = null;
       const debug = window as unknown as Record<string, unknown>;
       if (engine && debug.__tideline === engine) {
-        for (const key of ['__tideline', '__plane', '__world', '__detail', '__closeup', '__traffic', '__boats', '__roads', '__harbour', '__tlDeck']) delete debug[key];
+        for (const key of ['__tideline', '__plane', '__ride', '__world', '__detail', '__closeup', '__traffic', '__boats', '__roads', '__harbour', '__tlDeck']) delete debug[key];
       }
     };
     // gpuOnly releases uploaded arrays. Stop this session before Three can
@@ -930,6 +961,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
       }
       dispose();
       setFlying(false);
+      setRiding(null);
       setStarTrail(false);
       setDrawerOpen(false);
       setViewReady(false);
@@ -998,7 +1030,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
           {!flying && <SearchBox near={() => ({ lat: posRef.current[0], lon: posRef.current[1] })} onPick={(p) => { setMeta((m) => (m ? { ...m, name: p.name } : m)); sessionRef.current?.flyTo(p.lat, p.lon, p.kind === 'place' ? 'town' : 'spot'); }} />}
           <div className="modes" role="group" aria-label="Mode">
             <button type="button" aria-pressed={!flying} title="Move around the world" onClick={() => flying && toggleFlight()}>Explore</button>
-            <button type="button" aria-pressed={flying} title="Fly a small plane from here" onClick={() => !flying && toggleFlight()}>✈ Fly</button>
+            <button type="button" aria-pressed={flying && !riding} title="Fly a small plane from here" onClick={() => { if (riding) toggleFlight(); if (!flying || riding) fly(); }}>✈ Fly</button>
+            <button type="button" aria-pressed={!!riding} disabled={!viewReady} title="Drive a car on the roads here, or take a boat out" onClick={() => !riding && startRide('car')}>Drive</button>
             <button type="button" aria-pressed={false} disabled={!viewReady} title="Flying games, for all ages" onClick={() => playStars(true)}>★ Play</button>
           </div>
           {!flying && <div ref={setAlertSlot} style={{ display: 'contents' }} />}
@@ -1009,7 +1042,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
         goTo={(la, lo, d) => sessionRef.current?.goTo(la, lo, d)} />
 
       {starTrail && sessionRef.current && <PlayMenu engineRef={engineRef} plane={sessionRef.current.plane} where={() => posRef.current} onExit={() => playStars(false)} />}
-      {flying && !starTrail && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
+      {riding && sessionRef.current && <RideHud ride={sessionRef.current.ride} onSwitch={startRide} />}
+      {flying && !starTrail && !riding && sessionRef.current && <FlightHud plane={sessionRef.current.plane} />}
       <AwayPause engineRef={engineRef} flying={flying} ready={viewReady} />
 
       {!starTrail && <button type="button" className="chrome-toggle" aria-pressed={chromeHidden}

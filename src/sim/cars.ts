@@ -291,6 +291,25 @@ function offsetRight(p: Float32Array, d: number) {
   return out;
 }
 
+/** How far along a lane (tile-local metres) a point beside it is; null: it isn't in the lane. */
+function alongLane(l: Lane, x: number, z: number, wide: number) {
+  if (x < l.x0 - wide || x > l.x1 + wide || z < l.z0 - wide || z > l.z1 + wide) return null;
+  for (let k = 0; k + 1 < l.cum.length; k++) {
+    const ax = l.pts[k * 3], az = l.pts[k * 3 + 2], dx = l.pts[k * 3 + 3] - ax, dz = l.pts[k * 3 + 5] - az, len = Math.hypot(dx, dz) || 1;
+    const s = ((x - ax) * dx + (z - az) * dz) / len;
+    if (s >= -1 && s <= len + 1 && Math.abs((x - ax) * dz - (z - az) * dx) / len < wide) return l.cum[k] + Math.max(0, Math.min(len, s));
+  }
+  return null;
+}
+
+/** The car being driven (groundRide.ts), drawn as one more of the traffic, which brakes for it.
+ *  m: its place (nose -z); vx, vz: over the ground (m/s). */
+export type PlayerCar = { m: THREE.Matrix4; kind: CarKind; color: THREE.Color; vx: number; vz: number; braking: boolean; /** drawn: not from the driver's seat */ seen: boolean };
+/** Traffic close to the player: place, way it points (unit), speed, half length. */
+export type NearCar = { x: number; y: number; z: number; hx: number; hz: number; v: number; half: number; hold: () => void };
+/** Traffic this near the player can be run into (m). */
+const BUMP_R = 14;
+
 type Leg = { road: number; dir: number; cls: number; hx: number; hz: number };
 type Junction = {
   legs: Leg[]; /** a main road's axis there (unit) */ ax: number; az: number; signals: boolean; offset: number;
@@ -479,7 +498,8 @@ function red(st: Stop, T: number, dist: number, v: number) {
 /** One step of the lane's cars: each follows the one ahead (IDM) and stops for red lights and stop signs. */
 /** step()'s accelerations, reused (grown as needed). */
 let accBuf = new Float32Array(64);
-export function step(l: Lane, dt: number, T: number) {
+/** block: something else in the lane (the car being driven): its back end along the lane (m), and its speed. */
+export function step(l: Lane, dt: number, T: number, block?: { s: number; v: number }) {
   const cs = l.cars, n = cs.length;
   if (!n) return;
   const v0 = l.v * 1.12;
@@ -499,6 +519,7 @@ export function step(l: Lane, dt: number, T: number) {
       if (st.kind === 'stop' && hold && d < GAP0 + 1 && c.v < 0.4 && (c.wait += dt) > STOP_HOLD) { c.done = st.s; c.wait = 0; }
       break;
     }
+    if (block && block.s > c.s && block.s - (c.s + half) < gap) { gap = block.s - (c.s + half); dv = c.v - block.v; }
     const want = GAP0 + Math.max(0, c.v * HEADWAY + (c.v * dv) / (2 * Math.sqrt(ACC * BRAKE)));
     acc[i] = ACC * (1 - (c.v / v0) ** 4 - (want / Math.max(0.1, gap)) ** 2);
   }
@@ -518,6 +539,8 @@ export function step(l: Lane, dt: number, T: number) {
 
 export class Cars {
   enabled = true;
+  player: PlayerCar | null = null;
+  readonly nearPlayer: NearCar[] = [];
   private tiles = new Map<string, RoadTile>();
   private carMesh: THREE.InstancedMesh;
   private truckMesh: THREE.InstancedMesh;
@@ -551,7 +574,7 @@ export class Cars {
     this.truckMesh = this.mesh(truckModel(false), MAX_TRUCKS);
     this.near = Object.fromEntries([...CAR_KINDS.map((k) => [k, this.mesh(carNear(k), NEAR_CARS)]), ['truck', this.mesh(truckModel(true), NEAR_TRUCKS)]]) as typeof this.near;
     this.underMat = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: UNDER_VS, fragmentShader: UNDER_FS, transparent: true, depthWrite: false, side: THREE.DoubleSide, uniforms: { ...scene.shared } });
-    this.under = this.mesh(new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2), NEAR_CARS * CAR_KINDS.length + NEAR_TRUCKS, this.underMat);
+    this.under = this.mesh(new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2), NEAR_CARS * CAR_KINDS.length + NEAR_TRUCKS + 1, this.underMat);
     this.under.renderOrder = 2; // after the water, which a bridge's deck covers
     const nL = (MAX_CARS + MAX_TRUCKS) * 4;
     const lg = new THREE.BufferGeometry();
@@ -697,7 +720,7 @@ export class Cars {
     const dt = this.prev ? Math.min(0.1, (nowMs - this.prev) / 1000) : 0;
     this.prev = nowMs;
     this.T += dt;
-    const on = this.enabled && !!far && sc.camera.distance < CAR_FAR;
+    const on = (this.enabled || !!this.player) && !!far && sc.camera.distance < CAR_FAR;
     for (const m of this.meshes()) m.visible = on;
     this.lights.visible = on;
     if (!on) return;
@@ -733,6 +756,25 @@ export class Cars {
         if (t && !t.ctl && t.retryAt <= now && t.lanes.length) { this.ask(r); break; }
       }
     }
+    const me = this.player, px = me?.m.elements[12] ?? 0, pz = me?.m.elements[14] ?? 0;
+    this.nearPlayer.length = 0;
+    if (!this.enabled) order.length = 0;
+    if (me) {
+      const kind = this.near[me.kind];
+      me.m.toArray(kind.instanceMatrix.array, 0);
+      me.color.toArray(kind.instanceColor!.array, 0);
+      kind.count = me.seen ? 1 : 0;
+      me.m.toArray(uM, 0);
+      uB.set(SHADE[me.kind], 0);
+      nu = me.seen ? 1 : 0;
+      if (night && me.seen) {
+        const e = me.m.elements, half = SHADE[me.kind][1];
+        for (const s of [-0.7, 0.7]) for (const end of [-1, 1]) {
+          const x = px + e[0] * s + e[8] * half * end, y = e[13] + 0.7 + e[9] * half * end, z = pz + e[2] * s + e[10] * half * end, b = me.braking ? 1 : 0.55;
+          if (end < 0) light(x, y, z, 1.6, 1.5, 1.25); else light(x, y, z, b, 0.06 * b, 0.04 * b);
+        }
+      }
+    }
     outer: for (const { r } of order) {
       const tile = this.tiles.get(r.key);
       if (!tile) continue;
@@ -742,7 +784,18 @@ export class Cars {
         const bx0 = r.ox + l.x0 * r.kx, bx1 = r.ox + l.x1 * r.kx, bz0 = r.oz + l.z0 * r.kz, bz1 = r.oz + l.z1 * r.kz;
         const dx = Math.max(bx0 - cx, 0, cx - bx1), dz = Math.max(bz0 - cz, 0, cz - bz1);
         if (dx * dx + dz * dz > R2) continue;
-        if (dt > 0) { const k = dt > 0.05 ? 2 : 1; for (let j = 0; j < k; j++) step(l, dt / k, this.T); }
+        if (dt > 0) { const k = dt > 0.05 ? 2 : 1; 
+          // The car being driven, if it's in this lane: what's behind it brakes.
+          const at = me ? alongLane(l, (px - r.ox) / r.kx, (pz - r.oz) / r.kz, 1.9) : null;
+          let block: { s: number; v: number } | undefined;
+          if (me && at !== null) {
+            let k2 = 0;
+            while (k2 < l.cum.length - 2 && l.cum[k2 + 1] < at) k2++;
+            const dx2 = l.pts[k2 * 3 + 3] - l.pts[k2 * 3], dz2 = l.pts[k2 * 3 + 5] - l.pts[k2 * 3 + 2];
+            block = { s: at - 2.4, v: Math.max(0, (me.vx * dx2 + me.vz * dz2) / (Math.hypot(dx2, dz2) || 1)) };
+          }
+          for (let j = 0; j < k; j++) step(l, dt / k, this.T, block);
+        }
         const P = l.pts, C = l.cum;
         let seg = 0;
         for (const car of l.cars) {
@@ -761,6 +814,7 @@ export class Cars {
           const hl = Math.hypot(hx, hz) || 1; hx /= hl; hz /= hl;
           const d = Math.hypot(x - eye.x, y - eye.y, z - eye.z);
           const len = truck ? TRUCK_LEN : CAR_LEN;
+          if (me && (x - px) ** 2 + (z - pz) ** 2 < BUMP_R * BUMP_R) this.nearPlayer.push({ x, y, z, hx, hz, v: car.v, half: len / 2, hold: () => { car.v = 0; } });
           const sz = Math.max(1, (d * MIN_CAR) / len);
           const close = d < NEAR ? this.near[truck ? 'truck' : carKind(hash(hk * 9.7))] : null;
           const near = close && close.count < (truck ? NEAR_TRUCKS : NEAR_CARS) ? close : null;
