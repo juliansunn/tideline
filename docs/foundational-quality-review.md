@@ -91,6 +91,19 @@ Both output grids and 205 additional seeded grids matched byte for byte. The [ed
 
 **No route-level speedup established.** The Wharf peak rose from 367 to 417 ms and forest from 217 to 550 ms. The return peak fell from 450 to 233 ms. Host load varied and the first run overlapped a test suite. Both journeys completed without blank flight frames or crashes. In the 550 ms gap, terrainChanged took 353 ms with 269 ms before elevChanged. Next, time Engine.refreshLand directly and separate map counting, shore buffering and exposure updates under controlled load. The gap currently includes any browser scheduling delays.
 
+### Shore buffer during land refresh
+
+A forced full refresh on the prior production build spent about 18 of 27 ms at the Wharf and 16 of 23 ms near UCSC in erodeLand. It scanned every cell twice, including large uninterrupted areas. Aligned runs of four land, ocean or unmapped cells can now be read together. Whole output rows use fill when a single row blocks every column or all blockers have expired. Mixed boundaries retain the column checks. [Tests](../tests/erodeLand.test.ts) compare against a brute-force square neighborhood on aligned and unaligned maps, including partial row updates.
+
+[Paired measurements and route](bench/foundation/followup/shore-buffer.json) used local production Chrome 159 on the shared M5 Mac at 960 × 600, DPR 1, rung 4. A temporary probe paused Explore 1.8 seconds after nine loaded tiles and a nonempty land count. It ran the TypeScript sources stripped of types in the same page, swapping only erodeLand from 4c6ef99 versus this revision. A sentinel in landSeen forced a full refresh before each call. The two standalone functions and the two refreshes ran in alternating forward/reverse order, four warmups then 20 measured rounds on each 2,880 × 1,920 map at radius five. All final masks matched the production implementation byte for byte.
+
+| Location | Shore buffer median ms | Full refresh median ms | Full refresh p95 ms |
+| --- | --- | --- | --- |
+| Wharf | 19.20 → 8.05 | 28.25 → 16.65 | 49.1 → 30.8 |
+| UCSC | 16.45 → 8.10 | 25.05 → 16.50 | 31.8 → 20.7 |
+
+The full route with STREAM_TIMINGS now includes refreshLand and refreshExposure. It completed without blank flight frames or crashes under high host load. Forest peaked at 300 ms, with a 142 ms refreshLand call. No refreshExposure call reached the 3 ms recording threshold. Wharf peaked at 267 ms with a 248 ms render and no recorded shift. **The controlled result applies to full map refreshes only.** Scheduling and streaming varied too much for a frame-rate conclusion. Repeat on an idle host before attributing the remaining spikes.
+
 ### Follow-up verification
 
 Use the server commands below. The current recovery probe waits up to 60 seconds for a replacement, then checks advancing draws twice per loss. The route permits startup callbacks before the first draw but rejects empty flight frames. New commands for the desktop repeat and the fixed view follow.

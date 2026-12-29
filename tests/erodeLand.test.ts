@@ -53,6 +53,27 @@ describe('erodeLand', () => {
     }
   });
 
+  it('matches a cell scan as solid and mixed rows enter and leave the shore buffer', () => {
+    const w = 24, h = 17;
+    for (const offset of [0, 1, 4]) {
+      const map = new Uint8Array(w * h + offset).subarray(offset).fill(1);
+      map.fill(2, 3 * w, 4 * w);
+      map.fill(0, 7 * w, 7 * w + 8);
+      map.fill(3, 7 * w + 9, 7 * w + 13);
+      map.fill(2, 7 * w + 16, 8 * w);
+      map[12 * w + 21] = 0;
+      for (const r of [0, 1, 2, 5]) {
+        const expected = brute(map, w, h, r);
+        expect(erodeLand(map, w, h, r)).toEqual(expected);
+        const out = new Uint8Array(w * h).fill(7);
+        erodeLand(map, w, h, r, out, 4, 15);
+        expect(out.slice(4 * w, 15 * w)).toEqual(expected.slice(4 * w, 15 * w));
+        expect(out[4 * w - 1]).toBe(7);
+        expect(out[15 * w]).toBe(7);
+      }
+    }
+  });
+
   it('changedRows finds the band', () => {
     const a = new Uint8Array(12 * 5), b = a.slice();
     expect(changedRows(a, b, 12, 5)).toBe(null);

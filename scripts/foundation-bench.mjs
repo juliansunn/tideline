@@ -48,7 +48,7 @@ try {
     window.streamTimings = [];
     for (const [obj, methods] of [
       [window.__world, ['shift', 'rebuild', 'sampleWindow', 'levelWindowLakes']],
-      [e, ['shiftWorld', 'terrainChanged', 'imageryChanged']],
+      [e, ['shiftWorld', 'terrainChanged', 'refreshLand', 'refreshExposure', 'imageryChanged']],
       [s, ['render', 'elevChanged', 'sendChanged', 'setMask', 'updateElevGrad', 'updateSoftElev']],
       [window.__detail, ['commit']],
     ]) {
