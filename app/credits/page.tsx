@@ -12,7 +12,7 @@ const SOURCES: { what: string; who: string; href: string; licence?: { name: stri
   { what: 'Roads, buildings, water, place names, docks, bridges and traffic signs', who: '© OpenStreetMap contributors', href: 'https://www.openstreetmap.org/copyright', licence: ODBL },
   { what: 'Map tiles', who: 'OpenFreeMap', href: 'https://openfreemap.org/' },
   { what: 'Map tile design', who: '© OpenMapTiles', href: 'https://www.openmaptiles.org/' },
-  { what: 'More buildings', who: '© OpenStreetMap contributors, Overture Maps Foundation', href: 'https://docs.overturemaps.org/attribution/', licence: ODBL },
+  { what: 'More buildings and street furniture', who: '© OpenStreetMap contributors, Overture Maps Foundation', href: 'https://docs.overturemaps.org/attribution/', licence: ODBL },
   { what: 'Weather and wave forecasts', who: 'Weather data by Open-Meteo.com', href: 'https://open-meteo.com/', licence: CC_BY },
   { what: 'Aerial imagery, US', who: 'USDA NAIP and USGS The National Map', href: 'https://www.usgs.gov/programs/national-geospatial-program/national-map' },
   { what: 'Satellite imagery, distant land and outside the US', who: EOX_ATTRIBUTION, href: 'https://cloudless.eox.at/', licence: { name: 'CC BY-NC-SA 4.0', href: 'https://creativecommons.org/licenses/by-nc-sa/4.0/' } },

@@ -49,7 +49,7 @@ should run its own copies or pay for a plan.
 | Service | Used for | Terms and limits |
 | --- | --- | --- |
 | [OpenFreeMap](https://openfreemap.org/) | Map tiles | Credit © OpenMapTiles and OpenStreetMap (ODbL) |
-| [Overture Maps](https://docs.overturemaps.org/attribution/) | More buildings | ODbL, credit OpenStreetMap contributors and Overture Maps Foundation |
+| [Overture Maps](https://docs.overturemaps.org/attribution/) | More buildings; stop signs, signals, hydrants, benches and bins while driving | ODbL, credit OpenStreetMap contributors and Overture Maps Foundation |
 | [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) | Traffic signs and signals | ODbL; fair use |
 | [Photon](https://photon.komoot.io/) | Place search | Fair use; heavy use is throttled |
 | [Nominatim](https://operations.osmfoundation.org/policies/nominatim/) | Search when Photon is down | At most 1 request a second, no autocomplete, identify your app, cache results |
