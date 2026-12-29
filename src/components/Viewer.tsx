@@ -767,6 +767,8 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
   };
   /** A game is being picked or played (PlayMenu): it has the whole screen. */
   const [starTrail, setStarTrail] = useState(false);
+  const inGame = useRef(false);
+  inGame.current = starTrail;
   const playStars = (on: boolean) => {
     const ses = sessionRef.current;
     if (!ses) return;
@@ -896,7 +898,7 @@ export default function Viewer({ lat, lon, name, stream }: { stream?: { connect(
     });
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest('input, select, textarea')) return;
-      if (e.code === 'Space') {
+      if (e.code === 'Space' && !inGame.current) {
         e.preventDefault();
         engineRef.current?.togglePlay();
       }
