@@ -74,6 +74,23 @@ For pixel checks, freeze time and redraw reflections every frame. At offsets 10,
 
 Flight rows cover 3.5-second Skylark approaches. Here n counts frames, every gives the interval, draws counts near refreshes, mean and groupTris give triangle submissions per frame, ms lists median/p95/p99/max and stalls counts frames over 50/100 ms. Forest submissions fell from 19–20M to about 13.2M. Wharf loading varied too much for a comparison. **Stalls persist and no consistent frame-time gain is established.**
 
+### Terrain stall attribution
+
+Run `STREAM_TIMINGS=1 DESKTOP=1 node scripts/foundation-bench.mjs /tmp/flight` against the production server below. The optional wrappers record synchronous calls taking at least 3 ms as method, page start time and duration in ms. Compare starts against sample.begin + slowFrame.at. Times are inclusive, so a shift can contain lake leveling and a terrain refresh can contain elevation uploads. They include scheduling delays and do not measure GPU execution.
+
+[Measurements](bench/foundation/followup/stream-timings.json) cover Chrome 159 on the shared M5 Mac at 960 × 600, DPR 1, rung 4. Before and after use the local water-mask preparation, shadow changes and updated main. Each route row gives frame count, median/p95/p99/max ms, counts over 50/100 ms and longest observed calls. Selected shift records use leg-relative starts. A 367 ms Wharf frame gap included a 135 ms window shift (39 ms leveling lakes), 32 ms shifting the engine and 110 ms refreshing terrain. Other gaps coincided with render alone among the measured methods.
+
+Lake leveling previously read every sampled height, even on dry land. It now collects the height range while sampling water, combines visitation and component labels, and sizes traversal buffers by wet sample count. In a paused Chrome page, a temporary probe alternated old and new functions on identical input copies, four warmups then 30 timings per implementation (times arrays in that order, excluding copies).
+
+| Input | Median ms before → after | p95 ms before → after |
+| --- | --- | --- |
+| Wharf window, 2,880 × 1,920, 14,100 inland cells | 7.8 → 6.4 | 10.4 → 7.4 |
+| Dense 1,792² fixture from levelLakes.test.ts | 20.8 → 20.6 | 21.0 → 20.8 |
+
+Both output grids and 205 additional seeded grids matched byte for byte. The [edge test](../tests/levelLakes.test.ts) covers separate components, coastal exclusion and partial coarse blocks.
+
+**No route-level speedup established.** The Wharf peak rose from 367 to 417 ms and forest from 217 to 550 ms. The return peak fell from 450 to 233 ms. Host load varied and the first run overlapped a test suite. Both journeys completed without blank flight frames or crashes. In the 550 ms gap, terrainChanged took 353 ms with 269 ms before elevChanged. Next, time Engine.refreshLand directly and separate map counting, shore buffering and exposure updates under controlled load. The gap currently includes any browser scheduling delays.
+
 ### Follow-up verification
 
 Use the server commands below. The current recovery probe waits up to 60 seconds for a replacement, then checks advancing draws twice per loss. The route permits startup callbacks before the first draw but rejects empty flight frames. New commands for the desktop repeat and the fixed view follow.
