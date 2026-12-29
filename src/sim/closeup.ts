@@ -43,8 +43,7 @@ const latOf = (y: number, z: number) => Math.atan(Math.sinh(Math.PI * (1 - (2 * 
 const FINE_OFFSET = 8 * 8;
 export const CLOSE_FADE_COUNT = FINE_OFFSET + 4 * 4;
 
-/** GLSL for the terrain shader: the close-up colour at local x, z, mixed over base. */
-export const CLOSEUP_GLSL = /* glsl */ `
+const LEVELS_GLSL = /* glsl */ `
 uniform sampler2D uClose0;
 uniform sampler2D uClose1;
 uniform vec4 uCloseFade[${CLOSE_FADE_COUNT / 4}];
@@ -75,6 +74,18 @@ vec4 closeLevel(sampler2D atlas, int fadeOffset, vec4 m, vec4 sl, float lw, vec2
   w *= smoothstep(0.015, 0.05, max(c.r, max(c.g, c.b)));
   return vec4(c, w);
 }
+`;
+/** The same for a vertex shader: no derivatives, the sharpest there is. */
+export const CLOSEUP_POINT_GLSL = /* glsl */ `${LEVELS_GLSL}
+vec3 closeUpPoint(vec2 xz, sampler2D imagery, vec2 uv) {
+  vec4 fine = closeLevel(uClose1, ${FINE_OFFSET}, uCloseMap1, uCloseSlot1, uCloseW.y, xz, vec2(0.0), vec2(0.0));
+  if (fine.a >= 1.0) return fine.rgb;
+  vec4 near = closeLevel(uClose0, 0, uCloseMap0, uCloseSlot0, uCloseW.x, xz, vec2(0.0), vec2(0.0));
+  return mix(mix(textureLod(imagery, uv, 0.0).rgb, near.rgb, near.a), fine.rgb, fine.a);
+}
+`;
+/** GLSL for the terrain shader: the close-up colour at local x, z, mixed over base. */
+export const CLOSEUP_GLSL = /* glsl */ `${LEVELS_GLSL}
 vec3 closeUp(vec2 xz, sampler2D imagery, vec2 uv) {
   // Take derivatives before adjacent pixels can pick different levels.
   vec2 dx = dFdx(xz), dy = dFdy(xz), du = dFdx(uv), dv = dFdy(uv);

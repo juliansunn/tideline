@@ -15,6 +15,7 @@ import { BoatModel, CarModel, G, type Controls } from './rideModel';
 import { RoadIndex, type RoadHit } from './roadIndex';
 import { Spray } from './spray';
 import { StreetProps } from './streetProps';
+import { GroundCover } from './groundCover';
 
 export type RideKind = 'car' | 'boat';
 export type RideState = {
@@ -54,6 +55,7 @@ export class GroundRide {
   stick = { throttle: 0, steer: 0 };
   readonly spray: Spray;
   readonly props: StreetProps;
+  readonly cover: GroundCover;
   private kind: RideKind = 'car';
   private phase: RideState['phase'] = 'looking';
   private looked = 0;
@@ -95,6 +97,7 @@ export class GroundRide {
   constructor(private scene: Scene, private detail: Detail, private cars: Cars) {
     this.spray = new Spray(scene);
     this.props = new StreetProps(scene);
+    this.cover = new GroundCover(scene);
     void loadBoatModels().then((models) => {
       if (this.disposed) return;
       this.fleet = new BoatFleet(models, scene.shared);
@@ -144,6 +147,8 @@ export class GroundRide {
     if (this.fleet) this.fleet.visible = false;
     this.spray.clear();
     this.props.hide();
+    this.cover.hide();
+    s.shared.uNearGround.value = 0;
     this.keys.clear();
     this.stick = { throttle: 0, steer: 0 };
     this.abort.abort();
@@ -296,6 +301,8 @@ export class GroundRide {
       else if (this.looked > LOOK_S) this.phase = 'none';
     }
     if (this.phase !== 'riding') { this.wait(x, z); return; }
+    const ng = s.shared.uNearGround;
+    ng.value = Math.min(1, ng.value + dt / 1.5);
     const c = this.controls(), n = Math.ceil(dt / 0.0168);
     for (let i = 0; i < n; i++) if (this.kind === 'car') this.drive(dt / n, c); else this.sail(dt / n, c);
     if (this.kind === 'car') this.poseCar(dt, c);
@@ -477,9 +484,10 @@ export class GroundRide {
     this.spray.update(dt);
   }
 
-  /** Draw the boat (after the camera is set: Scene.onRender). */
+  /** Draw the boat, and the grass round the car (after the camera is set: Scene.onRender). */
   render(rung: number) {
     const f = this.fleet, s = this.scene;
+    if (this.phase === 'riding' && this.active && this.kind === 'car') this.cover.update(rung, this.index); else this.cover.hide();
     if (!f?.visible) return;
     const [x, z] = s.farField!.toLocal(this.lon, this.lat), w = s.waterAt(x, z), m = this.boat;
     f.level = s.level; f.exag = s.exag; f.detail = boatDetail(Math.min(rung, 2));
@@ -553,5 +561,6 @@ export class GroundRide {
     this.fleet?.dispose();
     this.spray.dispose();
     this.props.dispose();
+    this.cover.dispose();
   }
 }

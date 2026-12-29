@@ -73,6 +73,11 @@ describe('roads', () => {
   it("gives a bridge its deck's height", () => {
     expect(ix.near(1201, 150, 5)[0].deck).toBeCloseTo(17.5);
   });
+  it('lists the pieces of road about a point, to keep the grass off them', () => {
+    const got = new Set<string>();
+    ix.pieces(1190, 100, 30, (x0, z0, x1, z1, half, bridge) => got.add([x0, z0, x1, z1, half, bridge].join()));
+    expect([...got].sort()).toEqual(['1000,100,1100,100,6,false', '1100,100,1300,100,6,false', '1200,0,1200,200,6,true'].filter((k) => !k.startsWith('1000')));
+  });
 });
 
 describe('traffic', () => {

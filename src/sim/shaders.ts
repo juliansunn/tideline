@@ -5,6 +5,7 @@ import { WAKE_GLSL } from './boats/wakes';
 import { HEIGHT_EASE_GLSL } from './heightEase';
 import { GDRAW_GLSL, RING_MAP_GLSL } from './groundMap';
 import { CLIP_GLSL } from './clipmap';
+import { NEAR_GROUND_GLSL } from './nearGround';
 import { CLOSEUP_GLSL } from './closeup';
 import { NOISE_N } from './noiseLattice';
 //
@@ -1113,7 +1114,7 @@ export const TERRAIN_CLIP_VS = terrainVS(false, true);
 export const TERRAIN_CLIP_HEIGHT_VS = terrainVS(true, true);
 export const TERRAIN_CLIP_HEIGHT_FS = withClip(TERRAIN_HEIGHT_FS);
 
-export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}${CLOSEUP_GLSL}
+export const TERRAIN_FS = /* glsl */ `${COMMON}${WAVES}${CLOSEUP_GLSL}${NEAR_GROUND_GLSL}
 in vec2 vUV;
 in vec3 vPos;
 in float vH;
@@ -1186,6 +1187,7 @@ void main() {
     // The photo covers the cells' full width, the mesh their centres.
     photo = closeUp(vPos.xz, uImagery, (vUV * vec2(uSize - 1) + 0.5) / vec2(uSize));
     vec3 img = liftShadows(photo);
+    if (uNearGround > 0.0 && e > uLevel) img = nearGround(img, vPos.xz + uOceanOffset, length(uEye - vPos), footAt(vPos));
     // Steep faces: imagery is smeared there, so rock instead (rockFace).
     albedo = rockFace(vPos, n, img, length(uEye - vPos));
     // Outside the aerial photo's coverage (offshore rocks) the image is black.

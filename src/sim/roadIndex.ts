@@ -50,6 +50,21 @@ export class RoadIndex {
     for (const k of this.grids.keys()) if (!seen.has(k)) this.grids.delete(k);
   }
 
+  /** Each piece of road that may come within r metres of a local point (some twice): its ends, half width, and whether it's a bridge. */
+  pieces(x: number, z: number, r: number, each: (x0: number, z0: number, x1: number, z1: number, half: number, bridge: boolean) => void) {
+    for (const t of this.tiles) {
+      const g = this.grids.get(t.key);
+      if (!g) continue;
+      const px = (x - t.ox) / t.kx, pz = (z - t.oz) / t.kz, S = g.segs;
+      for (let cx = Math.floor((px - r) / CELL); cx <= Math.floor((px + r) / CELL); cx++)
+        for (let cz = Math.floor((pz - r) / CELL); cz <= Math.floor((pz + r) / CELL); cz++)
+          for (const s of g.cells.get(cellKey(cx, cz)) ?? []) {
+            const o = s * SEG;
+            each(t.ox + S[o] * t.kx, t.oz + S[o + 2] * t.kz, t.ox + S[o + 3] * t.kx, t.oz + S[o + 5] * t.kz, S[o + 6], S[o + 9] > 0);
+          }
+    }
+  }
+
   /** Every road within r metres of a local point, nearest first. */
   near(x: number, z: number, r: number): RoadHit[] {
     const out: RoadHit[] = [];
