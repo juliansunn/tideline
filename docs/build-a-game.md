@@ -11,7 +11,7 @@ breaks, the world goes back to how it was.
 2. Copy `src/games/example/` to `src/games/your-game/`. It has three files:
    - `index.ts`: the menu entry
    - `balloons.ts`: the rules, without React, so tests can play them
-   - `Balloons.tsx`: the screens
+   - `BalloonsView.tsx`: the screens
 3. In your `index.ts`, change the `id`, name, icon and colours, and rename the export.
 4. Add it to `GAMES` in `src/games/index.ts`.
 

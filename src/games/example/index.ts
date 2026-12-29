@@ -4,5 +4,5 @@ import type { GameDef } from '../api';
 export const example: GameDef = {
   id: 'example', icon: '🎈', name: 'Balloons', what: 'The example to copy',
   colours: ['#ff9db0', '#ffe3e8'],
-  load: () => import('./Balloons').then((m) => ({ default: m.Balloons })),
+  load: () => import('./BalloonsView').then((m) => ({ default: m.Balloons })),
 };
