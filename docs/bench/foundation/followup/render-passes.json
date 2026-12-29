@@ -1,0 +1,807 @@
+{
+  "loadedFlight": [
+    {
+      "name": "explore",
+      "ms": [
+        16.7,
+        100,
+        200,
+        233.4
+      ],
+      "n": 160,
+      "stalls": [
+        27,
+        8
+      ],
+      "calls": 204,
+      "tris": 636126,
+      "maxMs": {
+        "elevChanged": 65.2,
+        "levelWindowLakes": 29.4,
+        "main": 16.3,
+        "otherPass": 20.9,
+        "reflection": 25.5,
+        "refreshLand": 45.9,
+        "render": 44.4,
+        "ringMap": 20.4,
+        "sendChanged": 50.8,
+        "terrainChanged": 114.4,
+        "updateSoftElev": 21.1
+      },
+      "over50": {
+        "elevChanged": 4,
+        "sendChanged": 1,
+        "terrainChanged": 6
+      }
+    },
+    {
+      "name": "west",
+      "ms": [
+        66.7,
+        233.4,
+        333.3,
+        333.3
+      ],
+      "n": 75,
+      "stalls": [
+        40,
+        18
+      ],
+      "calls": 361,
+      "tris": 5292594,
+      "maxMs": {
+        "groundMap": 146.4,
+        "main": 158.8,
+        "otherPass": 7.5,
+        "post": 35.8,
+        "reflection": 101.5,
+        "render": 194.8,
+        "shadow": 61.1
+      },
+      "over50": {
+        "groundMap": 1,
+        "main": 4,
+        "reflection": 2,
+        "render": 9,
+        "shadow": 1
+      }
+    },
+    {
+      "name": "point",
+      "ms": [
+        33.4,
+        100,
+        166.8,
+        200
+      ],
+      "n": 127,
+      "stalls": [
+        42,
+        5
+      ],
+      "calls": 351,
+      "tris": 3213189,
+      "maxMs": {
+        "groundMap": 6.1,
+        "main": 90.2,
+        "post": 14.9,
+        "reflection": 188.2,
+        "render": 199.8,
+        "ringMap": 3.3,
+        "shadow": 34.5
+      },
+      "over50": {
+        "main": 1,
+        "reflection": 1,
+        "render": 6
+      }
+    },
+    {
+      "name": "ocean",
+      "ms": [
+        150,
+        566.6,
+        1016.7,
+        1016.7
+      ],
+      "n": 31,
+      "stalls": [
+        29,
+        22
+      ],
+      "calls": 391,
+      "tris": 4935206,
+      "maxMs": {
+        "commit": 27.1,
+        "elevChanged": 209.5,
+        "groundMap": 3,
+        "levelWindowLakes": 96,
+        "main": 130.7,
+        "otherPass": 3.8,
+        "reflection": 523.5,
+        "refreshLand": 21.6,
+        "render": 851.1,
+        "sendChanged": 173.2,
+        "shadow": 286.4,
+        "terrainChanged": 259.2,
+        "updateSoftElev": 3.8
+      },
+      "over50": {
+        "elevChanged": 2,
+        "levelWindowLakes": 1,
+        "main": 3,
+        "reflection": 3,
+        "render": 15,
+        "sendChanged": 2,
+        "shadow": 1,
+        "terrainChanged": 2
+      }
+    },
+    {
+      "name": "wharf",
+      "ms": [
+        100,
+        1199.9,
+        1316.6,
+        1316.6
+      ],
+      "n": 28,
+      "stalls": [
+        25,
+        14
+      ],
+      "calls": 395,
+      "tris": 6289399,
+      "maxMs": {
+        "groundMap": 8,
+        "main": 99.5,
+        "post": 10.1,
+        "reflection": 839.8,
+        "render": 1240.5,
+        "shadow": 291.6
+      },
+      "over50": {
+        "main": 5,
+        "reflection": 4,
+        "render": 12,
+        "shadow": 1
+      }
+    },
+    {
+      "name": "downtown",
+      "ms": [
+        100,
+        333.3,
+        416.6,
+        416.6
+      ],
+      "n": 49,
+      "stalls": [
+        35,
+        24
+      ],
+      "calls": 194,
+      "tris": 4069944,
+      "maxMs": {
+        "groundMap": 34.3,
+        "main": 288,
+        "post": 6.1,
+        "reflection": 106.4,
+        "render": 400.4,
+        "shadow": 147.3
+      },
+      "over50": {
+        "main": 7,
+        "reflection": 1,
+        "render": 11,
+        "shadow": 1
+      }
+    },
+    {
+      "name": "forest",
+      "ms": [
+        16.7,
+        50.1,
+        133.4,
+        333.4
+      ],
+      "n": 227,
+      "stalls": [
+        13,
+        4
+      ],
+      "calls": 209,
+      "tris": 10367763,
+      "maxMs": {
+        "elevChanged": 101.4,
+        "groundMap": 5,
+        "levelWindowLakes": 35.7,
+        "main": 26.2,
+        "refreshLand": 143.6,
+        "render": 82.4,
+        "ringMap": 4,
+        "sendChanged": 72.8,
+        "setMask": 36.3,
+        "shadow": 6.2,
+        "shift": 58.2,
+        "shiftWorld": 43.5,
+        "terrainChanged": 194.4
+      },
+      "over50": {
+        "elevChanged": 1,
+        "refreshLand": 1,
+        "render": 1,
+        "sendChanged": 1,
+        "shift": 1,
+        "terrainChanged": 2
+      }
+    },
+    {
+      "name": "return",
+      "ms": [
+        16.7,
+        116.6,
+        250,
+        1116.6
+      ],
+      "n": 159,
+      "stalls": [
+        16,
+        8
+      ],
+      "calls": 357,
+      "tris": 5475581,
+      "maxMs": {
+        "elevChanged": 19.8,
+        "levelWindowLakes": 3,
+        "main": 14,
+        "otherPass": 12,
+        "post": 62,
+        "reflection": 860.7,
+        "refreshLand": 93.5,
+        "render": 1097.2,
+        "ringMap": 46.7,
+        "sendChanged": 17.2,
+        "setMask": 39.6,
+        "shadow": 57.6,
+        "shift": 26.9,
+        "shiftWorld": 41.2,
+        "terrainChanged": 119.1
+      },
+      "over50": {
+        "post": 1,
+        "reflection": 5,
+        "refreshLand": 1,
+        "render": 9,
+        "shadow": 1,
+        "terrainChanged": 1
+      }
+    },
+    {
+      "name": "exit",
+      "ms": [
+        16.7,
+        33.3,
+        50.1,
+        66.7
+      ],
+      "n": 325,
+      "stalls": [
+        5,
+        0
+      ],
+      "calls": 229,
+      "tris": 1970363,
+      "maxMs": {
+        "main": 53.4,
+        "reflection": 20.4,
+        "render": 70.6,
+        "sendChanged": 12.7,
+        "setMask": 15.2,
+        "shadow": 57
+      },
+      "over50": {
+        "main": 1,
+        "render": 3,
+        "shadow": 1
+      }
+    }
+  ],
+  "repeatFlight": [
+    {
+      "name": "explore",
+      "ms": [
+        16.7,
+        16.8,
+        16.8,
+        33.4
+      ],
+      "n": 359,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 204,
+      "tris": 805963,
+      "maxMs": {
+        "elevChanged": 11.2,
+        "levelWindowLakes": 4.9,
+        "main": 5.5,
+        "reflection": 13.9,
+        "refreshLand": 24.9,
+        "render": 17.2,
+        "ringMap": 5.2,
+        "sendChanged": 9.2,
+        "setMask": 5.7,
+        "shadow": 9.2,
+        "terrainChanged": 34.8
+      },
+      "over50": {}
+    },
+    {
+      "name": "west",
+      "ms": [
+        16.7,
+        16.8,
+        33.4,
+        50.1
+      ],
+      "n": 351,
+      "stalls": [
+        1,
+        0
+      ],
+      "calls": 359,
+      "tris": 5295559,
+      "maxMs": {
+        "elevChanged": 16,
+        "levelWindowLakes": 3.1,
+        "reflection": 50,
+        "render": 64.5,
+        "sendChanged": 12.1,
+        "setMask": 4.5,
+        "shadow": 56.8,
+        "terrainChanged": 20
+      },
+      "over50": {
+        "render": 3,
+        "shadow": 1
+      }
+    },
+    {
+      "name": "point",
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 347,
+      "tris": 3211577,
+      "maxMs": {
+        "reflection": 24.6,
+        "render": 26.2,
+        "ringMap": 5.5
+      },
+      "over50": {}
+    },
+    {
+      "name": "ocean",
+      "ms": [
+        16.7,
+        16.8,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 365,
+      "tris": 3811291,
+      "maxMs": {
+        "reflection": 18.3,
+        "render": 21.1,
+        "shadow": 5.4
+      },
+      "over50": {}
+    },
+    {
+      "name": "wharf",
+      "ms": [
+        16.7,
+        33.3,
+        50,
+        66.7
+      ],
+      "n": 330,
+      "stalls": [
+        2,
+        0
+      ],
+      "calls": 407,
+      "tris": 6648761,
+      "maxMs": {
+        "elevChanged": 22.8,
+        "levelWindowLakes": 4.1,
+        "reflection": 56.6,
+        "refreshLand": 24.2,
+        "render": 59.3,
+        "ringMap": 12.1,
+        "sendChanged": 14,
+        "setMask": 6.3,
+        "shadow": 55.2,
+        "shift": 10.6,
+        "shiftWorld": 7.1,
+        "terrainChanged": 35.3
+      },
+      "over50": {
+        "reflection": 4,
+        "render": 5,
+        "shadow": 1
+      }
+    },
+    {
+      "name": "downtown",
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 202,
+      "tris": 4822969,
+      "maxMs": {
+        "main": 19.8,
+        "render": 23.1,
+        "sendChanged": 3.3,
+        "setMask": 3.7,
+        "shadow": 3.1
+      },
+      "over50": {}
+    },
+    {
+      "name": "forest",
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        83.4
+      ],
+      "n": 357,
+      "stalls": [
+        1,
+        0
+      ],
+      "calls": 213,
+      "tris": 12011899,
+      "maxMs": {
+        "elevChanged": 12,
+        "levelWindowLakes": 3.2,
+        "main": 8.9,
+        "refreshLand": 49.1,
+        "render": 10,
+        "sendChanged": 9.4,
+        "setMask": 4.7,
+        "shift": 11.1,
+        "shiftWorld": 4.1,
+        "terrainChanged": 62.1
+      },
+      "over50": {
+        "terrainChanged": 1
+      }
+    },
+    {
+      "name": "return",
+      "ms": [
+        16.7,
+        33.4,
+        66.6,
+        83.3
+      ],
+      "n": 313,
+      "stalls": [
+        5,
+        0
+      ],
+      "calls": 358,
+      "tris": 5305153,
+      "maxMs": {
+        "elevChanged": 13.9,
+        "groundMap": 80.4,
+        "reflection": 62.9,
+        "refreshLand": 32.3,
+        "render": 84,
+        "sendChanged": 7.9,
+        "setMask": 4.1,
+        "shadow": 5.1,
+        "shift": 6.7,
+        "shiftWorld": 4.9,
+        "terrainChanged": 49.5
+      },
+      "over50": {
+        "groundMap": 1,
+        "reflection": 4,
+        "render": 6
+      }
+    },
+    {
+      "name": "exit",
+      "ms": [
+        16.7,
+        16.8,
+        33.4,
+        83.4
+      ],
+      "n": 345,
+      "stalls": [
+        3,
+        0
+      ],
+      "calls": 231,
+      "tris": 2086385,
+      "maxMs": {
+        "main": 4.8,
+        "reflection": 67.5,
+        "render": 91.5,
+        "shadow": 63
+      },
+      "over50": {
+        "reflection": 1,
+        "render": 3,
+        "shadow": 2
+      }
+    }
+  ],
+  "firstPair": [
+    {
+      "name": "idle0",
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        33.3
+      ],
+      "n": 360,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 0,
+      "tris": 0,
+      "maxMs": {},
+      "over50": {}
+    },
+    {
+      "name": "pan1",
+      "ms": [
+        16.7,
+        16.8,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 271,
+      "tris": 5371268,
+      "maxMs": {
+        "main": 5.3,
+        "render": 6.6
+      },
+      "over50": {}
+    },
+    {
+      "name": "noReflection2",
+      "ms": [
+        16.7,
+        33.3,
+        33.4,
+        33.5
+      ],
+      "n": 340,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 141,
+      "tris": 2908091,
+      "maxMs": {
+        "render": 4.7
+      },
+      "over50": {}
+    },
+    {
+      "name": "noReflection3",
+      "ms": [
+        16.7,
+        33.3,
+        33.4,
+        33.4
+      ],
+      "n": 331,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 141,
+      "tris": 2908031,
+      "maxMs": {
+        "render": 6.6
+      },
+      "over50": {}
+    },
+    {
+      "name": "pan4",
+      "ms": [
+        16.7,
+        33.3,
+        33.4,
+        33.4
+      ],
+      "n": 331,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 271,
+      "tris": 5374148,
+      "maxMs": {
+        "main": 5,
+        "render": 7.7
+      },
+      "over50": {}
+    },
+    {
+      "name": "idle5",
+      "ms": [
+        16.7,
+        16.8,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 0,
+      "tris": 0,
+      "maxMs": {},
+      "over50": {}
+    }
+  ],
+  "repeatPair": [
+    {
+      "name": "idle0",
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 0,
+      "tris": 0,
+      "maxMs": {},
+      "over50": {}
+    },
+    {
+      "name": "pan1",
+      "ms": [
+        16.7,
+        16.8,
+        16.8,
+        33.3
+      ],
+      "n": 359,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 273,
+      "tris": 5379772,
+      "maxMs": {
+        "main": 5.9,
+        "reflection": 4.9,
+        "render": 13.3
+      },
+      "over50": {}
+    },
+    {
+      "name": "noReflection2",
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 142,
+      "tris": 2910783,
+      "maxMs": {
+        "render": 8.9
+      },
+      "over50": {}
+    },
+    {
+      "name": "noReflection3",
+      "ms": [
+        16.7,
+        16.8,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 142,
+      "tris": 2910903,
+      "maxMs": {
+        "render": 5.2
+      },
+      "over50": {}
+    },
+    {
+      "name": "pan4",
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 273,
+      "tris": 5379532,
+      "maxMs": {
+        "render": 5.7
+      },
+      "over50": {}
+    },
+    {
+      "name": "idle5",
+      "ms": [
+        16.7,
+        16.7,
+        16.8,
+        16.8
+      ],
+      "n": 361,
+      "stalls": [
+        0,
+        0
+      ],
+      "calls": 0,
+      "tris": 0,
+      "maxMs": {},
+      "over50": {}
+    }
+  ]
+}

@@ -104,6 +104,29 @@ A forced full refresh on the prior production build spent about 18 of 27 ms at t
 
 The full route with STREAM_TIMINGS now includes refreshLand and refreshExposure. It completed without blank flight frames or crashes under high host load. Forest peaked at 300 ms, with a 142 ms refreshLand call. No refreshExposure call reached the 3 ms recording threshold. Wharf peaked at 267 ms with a 248 ms render and no recorded shift. **The controlled result applies to full map refreshes only.** Scheduling and streaming varied too much for a frame-rate conclusion. Repeat on an idle host before attributing the remaining spikes.
 
+### Separating draw stalls from terrain work
+
+Run these against the local production server below. The first repeats the flight with individual Three.js passes timed. The second starts at the Wharf, waits for nine loaded tiles, no active refinement and at least 20 detail tiles, then gives the scene seven more seconds. It pauses the engine and uses six-second animation callback samples in this order — idle, normal pan, two pans without reflections, normal pan, idle. Paused callbacks draw nothing during idle. The pan advances yaw by 0.04 radians per second with a fixed wave clock. Pending asynchronous work may still finish.
+
+```sh
+STREAM_TIMINGS=1 DESKTOP=1 node scripts/foundation-bench.mjs /tmp/flight-passes
+SETTLED=1 DESKTOP=1 node scripts/foundation-bench.mjs /tmp/wharf-passes
+```
+
+[Measurements](bench/foundation/followup/render-passes.json) used the same 481c093 production build on the shared M5 Mac, Chrome 159, 960 × 600, DPR 1, rung 4. Each row lists frame interval median/p95/p99/max in ms, frame count, stalls above 50/100 ms, and median calls and triangles. maxMs and over50 are inclusive wall times and counts for individual methods. Only calls of at least 3 ms appear. A long renderer call can include browser scheduling or waiting for earlier GPU work. These timings cannot isolate GPU execution.
+
+| Live leg | Under high load, median / max ms | Repeat, median / max ms | Repeat observation |
+| --- | --- | --- | --- |
+| Wharf | 100 / 1,316.6 | 16.7 / 66.7 | Reflection and shadow calls each peaked near 56 ms. |
+| Forest | 16.7 / 333.4 | 16.7 / 83.4 | The gap included a shift and 62.1 ms terrain refresh, of which 49.1 ms was refreshLand. |
+| Return | 16.7 / 1,116.6 | 16.7 / 83.3 | The worst gap coincided with an 80.4 ms ground map call. |
+
+The host's one-minute load average exceeded 150 during the first run and fell below 30 during the repeat. The Wharf shift also occurred at different points along the route. The spread between these runs on unchanged code makes one-off comparisons unreliable. Even on the repeat, the long calls occurred in several passes.
+
+Both paired sessions had a 16.7 ms median and zero gaps over 50 ms across idle and drawing samples. On the repeat, temporarily disabling reflections reduced median calls from 273 to 142 and triangles from 5.38M to 2.91M. The normal pan already met the 60 Hz display limit for most frames. This result gives no reason to trade away the visible pier reflection. An earlier exploratory pan without the paired comparison did reach 100.1 ms, so the settled scene can still stall. This control does not reproduce low-altitude flight, live updates or sustained GPU saturation.
+
+Compare the [normal pan](bench/foundation/followup/wharf-pan.jpg) and [reflection diagnostic](bench/foundation/followup/wharf-no-reflection.jpg). Both show orange lines over the water at left. Their origin is unresolved. The captures are at slightly different headings. Next, profile the same terrain shift repeatedly with controlled inputs, including land counting and shore buffering separately, before changing rendering quality.
+
 ### Follow-up verification
 
 Use the server commands below. The current recovery probe waits up to 60 seconds for a replacement, then checks advancing draws twice per loss. The route permits startup callbacks before the first draw but rejects empty flight frames. New commands for the desktop repeat and the fixed view follow.
