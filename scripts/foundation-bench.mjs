@@ -40,6 +40,32 @@ try {
     e.setTime(+noon / 1000);
     return { readyMs: performance.now(), time: new Date(e.t * 1000).toISOString() };
   });
+  // Optional inclusive wall times. Nested calls overlap. Track absolute page
+  // timestamps so work between animation callbacks can be matched to gaps.
+  const trace = process.env.STREAM_TIMINGS === '1';
+  if (trace) await page.evaluate(() => {
+    const e = window.__tideline, s = e.scene;
+    window.streamTimings = [];
+    for (const [obj, methods] of [
+      [window.__world, ['shift', 'rebuild', 'sampleWindow', 'levelWindowLakes']],
+      [e, ['shiftWorld', 'terrainChanged', 'imageryChanged']],
+      [s, ['render', 'elevChanged', 'sendChanged', 'setMask', 'updateElevGrad', 'updateSoftElev']],
+      [window.__detail, ['commit']],
+    ]) {
+      for (const method of methods) {
+        const original = obj[method];
+        if (typeof original !== 'function') throw Error('Missing probe target ' + method);
+        obj[method] = function (...args) {
+          const start = performance.now();
+          try { return original.apply(this, args); }
+          finally {
+            const ms = performance.now() - start;
+            if (ms >= 3) window.streamTimings.push([method, +start.toFixed(1), +ms.toFixed(1)]);
+          }
+        };
+      }
+    }
+  });
   const pass = async (name, leg) => {
     const sample = await page.evaluate(async leg => {
       const e = window.__tideline, s = e.scene, a = window.__plane, w = window.__world;
@@ -50,6 +76,7 @@ try {
         solidTiles: [...window.__detail.tiles.values()].filter(t => t.solids).length,
         quad: q && [q.drawnCount, q.tileCount, q.pending, q.timings.failed], rung: e.qualityRung,
       });
+      if (window.streamTimings) window.streamTimings.length = 0;
       const start = tiles();
       let t = await frame();
       if (leg) {
@@ -82,6 +109,7 @@ try {
       } finally { info.autoReset = reset; }
       const percentile = (arr, p) => arr.sort((x, y) => x - y)[Math.ceil(arr.length * p) - 1];
       return {
+        ...(window.streamTimings && { begin, timings: window.streamTimings }),
         start, end: tiles(), slowFrames: stalls, blank: calls.filter(v => !v).length,
         lost: s.renderer.getContext().isContextLost(), elapsed: t - begin,
         cappedMs: Math.round(ms.reduce((sum, x) => sum + Math.max(0, x - 100), 0)),
