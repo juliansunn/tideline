@@ -43,6 +43,32 @@ export const SHORE_BUFFER_M = 30;
 /** The height (m MLLW) below which mapped land is protected, for a sea raised by rise (m) over a place with this MHHW. */
 export const guardBelow = (rise: number, mhhw: number) => (rise <= LEVEE_HOLD_M ? mhhw + PROTECT_ABOVE_MHHW_M : -Infinity);
 
+const fourLand = MAP_LAND * 0x01010101, fourOcean = MAP_OCEAN * 0x01010101;
+
+/** Count only mapped land and open water. Most aligned groups are a single code. */
+export function countLand(map: Uint8Array) {
+  let land = 0, ocean = 0;
+  const words = map.byteOffset % 4 === 0 ? new Uint32Array(map.buffer, map.byteOffset, map.length >> 2) : null;
+  let i = 0;
+  if (words) for (let k = 0; k < words.length; k++) {
+    const codes = words[k];
+    if (codes === fourLand) land += 4;
+    else if (codes === fourOcean) ocean += 4;
+    else if (codes !== 0) {
+      for (let j = i; j < i + 4; j++) {
+        if (map[j] === MAP_LAND) land++;
+        else if (map[j] === MAP_OCEAN) ocean++;
+      }
+    }
+    i += 4;
+  }
+  for (; i < map.length; i++) {
+    if (map[i] === MAP_LAND) land++;
+    else if (map[i] === MAP_OCEAN) ocean++;
+  }
+  return { land, ocean };
+}
+
 /** The rows [y0, y1) between the first and last that differ in a and b (width × height grids), or null when none do. */
 export function changedRows(a: Uint8Array, b: Uint8Array, width: number, height: number): [number, number] | null {
   // Four bytes at a time when the rows line up.
@@ -66,24 +92,43 @@ export function erodeLand(land: Uint8Array, width: number, height: number, r: nu
   // deadline. Emit a row once we've seen the bottom of its square window.
   const blockedUntil = new Int32Array(width); // exclusive, zero means clear
   const last = Math.min(height, y1 + r);
-  let next = y0;
+  // Most map rows contain long runs of solid land or ocean. Aligned
+  // groups of four identical codes have the same value on either endian.
+  const words = width % 4 === 0 && land.byteOffset % 4 === 0
+    ? new Uint32Array(land.buffer, land.byteOffset, land.length >> 2) : null;
+  // One fully blocking row clears the whole output row until it expires.
+  // Once even the latest blocker expires, the entire row is land.
+  let next = y0, allBlockedUntil = 0, anyBlockedUntil = 0;
   for (let y = Math.max(0, y0 - r); y < last; y++) {
     const offset = y * width;
     // Merge overlapping ranges so even a checkerboard writes each column once.
     let start = 0, end = 0;
     for (let x = 0; x < width; x++) {
-      if (land[offset + x] === MAP_LAND) continue;
+      let span = 1;
+      if (words && !(x & 3)) {
+        const codes = words[(offset + x) >> 2];
+        if (codes === fourLand) { x += 3; continue; }
+        if (codes === fourOcean || codes === 0) span = 4;
+      }
+      if (span === 1 && land[offset + x] === MAP_LAND) continue;
       if (x - r > end) {
         if (end) blockedUntil.fill(y + r + 1, start, end);
         start = x - r;
       }
+      x += span - 1;
       end = x + r + 1;
     }
-    if (end) blockedUntil.fill(y + r + 1, start, end);
+    if (end) {
+      blockedUntil.fill(y + r + 1, start, end);
+      anyBlockedUntil = y + r + 1;
+      if (start === 0 && end >= width) allBlockedUntil = anyBlockedUntil;
+    }
     // At the bottom edge there are no more blockers outside the grid.
     while (next < y1 && (next + r <= y || y === height - 1)) {
       const row = next * width;
-      for (let col = 0; col < width; col++) out[row + col] = blockedUntil[col] <= next ? 1 : 0;
+      if (next < allBlockedUntil) out.fill(0, row, row + width);
+      else if (next >= anyBlockedUntil) out.fill(1, row, row + width);
+      else for (let col = 0; col < width; col++) out[row + col] = blockedUntil[col] <= next ? 1 : 0;
       next++;
     }
   }

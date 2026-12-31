@@ -1,0 +1,421 @@
+{
+  "version": "159.0.8154.113",
+  "viewport": {
+    "width": 960,
+    "height": 600
+  },
+  "flight": [
+    {
+      "name": "wharf3",
+      "every": 1,
+      "ms": [
+        50,
+        600,
+        699.9,
+        699.9
+      ],
+      "n": 31,
+      "draws": 31,
+      "mean": 5273807,
+      "groupTris": {
+        "other position": 15,
+        "other aUV": 545550,
+        "ortho build": 542418,
+        "ortho tree": 460421,
+        "ortho position/normal/color": 1517,
+        "mirror build": 858080,
+        "mirror tree": 813889,
+        "mirror aUV": 257870,
+        "mirror position/normal/color": 2619,
+        "mirror position/normal/uv": 881,
+        "mirror pole": 51335,
+        "mirror road": 46692,
+        "mirror position/color/kind": 0,
+        "mirror position/color": 0,
+        "main build": 858080,
+        "main tree": 813889,
+        "main aUV": 617356,
+        "main position/normal/color": 2619,
+        "main position/normal/uv": 881,
+        "main pole": 51335,
+        "main road": 46692,
+        "main position/color/kind": 0,
+        "main position/color": 0
+      },
+      "stalls": [
+        14,
+        10
+      ]
+    },
+    {
+      "name": "wharf4",
+      "every": 3,
+      "ms": [
+        66.8,
+        383.3,
+        516.6,
+        516.6
+      ],
+      "n": 27,
+      "draws": 10,
+      "mean": 5927963,
+      "groupTris": {
+        "other position": 16,
+        "other aUV": 527638,
+        "mirror tree": 1374739,
+        "mirror build": 1009792,
+        "mirror aUV": 274134,
+        "mirror position/normal/color": 2944,
+        "mirror position/normal/uv": 953,
+        "mirror pole": 55572,
+        "mirror road": 74653,
+        "mirror position/color/kind": 0,
+        "mirror position/color": 0,
+        "main tree": 1513693,
+        "main build": 1009792,
+        "main aUV": 663292,
+        "main position/normal/color": 2944,
+        "main position/normal/uv": 953,
+        "main pole": 55572,
+        "main road": 74653,
+        "main position/color/kind": 0,
+        "main position/color": 0,
+        "ortho tree": 411886,
+        "ortho build": 242502,
+        "ortho position/normal/color": 597
+      },
+      "stalls": [
+        17,
+        11
+      ]
+    },
+    {
+      "name": "wharf5",
+      "every": 3,
+      "ms": [
+        116.6,
+        316.7,
+        399.9,
+        399.9
+      ],
+      "n": 24,
+      "draws": 9,
+      "mean": 6356354,
+      "groupTris": {
+        "other position": 14,
+        "other aUV": 539630,
+        "mirror build": 1104273,
+        "mirror tree": 1570386,
+        "mirror aUV": 280528,
+        "mirror position/normal/color": 2998,
+        "mirror position/normal/uv": 975,
+        "mirror pole": 56835,
+        "mirror road": 76350,
+        "mirror position/color/kind": 0,
+        "mirror position/color": 0,
+        "main build": 1104273,
+        "main tree": 1710793,
+        "main aUV": 678530,
+        "main position/normal/color": 2998,
+        "main position/normal/uv": 975,
+        "main pole": 56835,
+        "main road": 76350,
+        "main position/color/kind": 0,
+        "main position/color": 0,
+        "ortho build": 277042,
+        "ortho tree": 459096,
+        "ortho position/normal/color": 616
+      },
+      "stalls": [
+        18,
+        13
+      ]
+    },
+    {
+      "name": "wharf6",
+      "every": 1,
+      "ms": [
+        33.3,
+        100,
+        150,
+        150
+      ],
+      "n": 87,
+      "draws": 87,
+      "mean": 8088229,
+      "groupTris": {
+        "other position": 13,
+        "other aUV": 501174,
+        "ortho build": 784800,
+        "ortho tree": 1281785,
+        "ortho position/normal/color": 1560,
+        "mirror build": 1104851,
+        "mirror tree": 1687857,
+        "mirror aUV": 259839,
+        "mirror position/normal/color": 2873,
+        "mirror position/normal/uv": 906,
+        "mirror pole": 52785,
+        "mirror road": 70909,
+        "mirror position/color/kind": 0,
+        "mirror position/color": 0,
+        "main build": 1104851,
+        "main tree": 1819164,
+        "main aUV": 629478,
+        "main position/normal/color": 2873,
+        "main position/normal/uv": 906,
+        "main pole": 52785,
+        "main road": 70909,
+        "main position/color/kind": 0,
+        "main position/color": 0
+      },
+      "stalls": [
+        23,
+        3
+      ]
+    },
+    {
+      "name": "forest9",
+      "every": 1,
+      "ms": [
+        16.7,
+        50,
+        116.7,
+        133.3
+      ],
+      "n": 153,
+      "draws": 153,
+      "mean": 20176720,
+      "groupTris": {
+        "other position": 13,
+        "other aUV": 453629,
+        "ortho build": 171137,
+        "ortho tree": 9658615,
+        "ortho position/normal/color": 1414,
+        "main build": 175174,
+        "main tree": 10104290,
+        "main aUV": 564796,
+        "main position/normal/color": 3629,
+        "main position/normal/uv": 821,
+        "main pole": 34379,
+        "main road": 34187,
+        "main position/color/kind": 0,
+        "main position/color": 0
+      },
+      "stalls": [
+        5,
+        2
+      ]
+    },
+    {
+      "name": "forest10",
+      "every": 3,
+      "ms": [
+        16.7,
+        16.8,
+        33.4,
+        50
+      ],
+      "n": 204,
+      "draws": 68,
+      "mean": 13253361,
+      "groupTris": {
+        "other position": 11,
+        "other aUV": 441654,
+        "main build": 170556,
+        "main tree": 9314348,
+        "main aUV": 549920,
+        "main position/normal/color": 3529,
+        "main position/normal/uv": 799,
+        "main pole": 33870,
+        "main road": 33284,
+        "main position/color/kind": 0,
+        "main position/color": 0,
+        "ortho build": 55808,
+        "ortho tree": 2989486,
+        "ortho position/normal/color": 461
+      },
+      "stalls": [
+        0,
+        0
+      ]
+    },
+    {
+      "name": "forest11",
+      "every": 3,
+      "ms": [
+        16.7,
+        33.4,
+        83.4,
+        150
+      ],
+      "n": 177,
+      "draws": 60,
+      "mean": 13204849,
+      "groupTris": {
+        "other position": 11,
+        "other aUV": 440830,
+        "main build": 170238,
+        "main tree": 9221035,
+        "main aUV": 548929,
+        "main position/normal/color": 3532,
+        "main position/normal/uv": 798,
+        "main pole": 33535,
+        "main road": 33222,
+        "main position/color/kind": 0,
+        "main position/color": 0,
+        "ortho build": 56051,
+        "ortho tree": 2978121,
+        "ortho position/normal/color": 463
+      },
+      "stalls": [
+        5,
+        1
+      ]
+    },
+    {
+      "name": "forest12",
+      "every": 1,
+      "ms": [
+        33.2,
+        100.1,
+        166.7,
+        166.7
+      ],
+      "n": 92,
+      "draws": 92,
+      "mean": 19024256,
+      "groupTris": {
+        "other position": 12,
+        "other aUV": 477945,
+        "ortho build": 180318,
+        "ortho tree": 9582630,
+        "ortho position/normal/color": 1490,
+        "main build": 184571,
+        "main tree": 10000706,
+        "main aUV": 595162,
+        "main position/normal/color": 3789,
+        "main position/normal/uv": 865,
+        "main pole": 36499,
+        "main road": 36019,
+        "main position/color/kind": 0,
+        "main position/color": 0
+      },
+      "stalls": [
+        21,
+        5
+      ]
+    }
+  ],
+  "pan": [
+    {
+      "name": "wharf",
+      "rows": [
+        {
+          "n": 1,
+          "ms": 426,
+          "draws": 18,
+          "tris": 7344287
+        },
+        {
+          "n": 3,
+          "ms": 375,
+          "draws": 7,
+          "tris": 6138683
+        },
+        {
+          "n": 3,
+          "ms": 379,
+          "draws": 7,
+          "tris": 6138717
+        },
+        {
+          "n": 1,
+          "ms": 393,
+          "draws": 18,
+          "tris": 7344407
+        }
+      ],
+      "checks": [
+        {
+          "reused": true,
+          "noise": 0,
+          "changed": 2,
+          "pixels": 576000,
+          "mean": 0.0009079861111111111
+        },
+        {
+          "reused": true,
+          "noise": 0,
+          "changed": 2,
+          "pixels": 576000,
+          "mean": 0.0008958333333333333
+        },
+        {
+          "reused": true,
+          "noise": 0,
+          "changed": 0,
+          "pixels": 576000,
+          "mean": 0.0008142361111111111
+        }
+      ],
+      "tiles": 25,
+      "lost": false,
+      "casters": 15
+    },
+    {
+      "name": "forest",
+      "rows": [
+        {
+          "n": 1,
+          "ms": 301,
+          "draws": 18,
+          "tris": 12615586
+        },
+        {
+          "n": 3,
+          "ms": 304,
+          "draws": 7,
+          "tris": 9033112
+        },
+        {
+          "n": 3,
+          "ms": 302,
+          "draws": 7,
+          "tris": 9033145
+        },
+        {
+          "n": 1,
+          "ms": 306,
+          "draws": 18,
+          "tris": 12615646
+        }
+      ],
+      "checks": [
+        {
+          "reused": true,
+          "noise": 0,
+          "changed": 34,
+          "pixels": 576000,
+          "mean": 0.0028697916666666668
+        },
+        {
+          "reused": true,
+          "noise": 0,
+          "changed": 9,
+          "pixels": 576000,
+          "mean": 0.001001736111111111
+        },
+        {
+          "reused": true,
+          "noise": 0,
+          "changed": 16,
+          "pixels": 576000,
+          "mean": 0.002699652777777778
+        }
+      ],
+      "tiles": 25,
+      "lost": false,
+      "casters": 18
+    }
+  ]
+}

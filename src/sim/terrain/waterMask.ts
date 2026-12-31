@@ -103,25 +103,37 @@ export function levelLakes(elev: Float32Array, lake: Uint8Array, w: number, h: n
   const isWet = code === undefined ? (v: number) => v >= 128 : (v: number) => v === code;
   const k = w * h > 1 << 20 ? 4 : 1;
   const cw = Math.ceil(w / k), ch = Math.ceil(h / k), N = cw * ch;
-  const wet = new Uint8Array(N), e = new Float32Array(N);
+  // Only read heights for wet samples. Collect the histogram range in
+  // this pass and size the traversal buffers to the actual water coverage.
+  // Zero is dry, -1 is unvisited water, positive labels index surface.
+  const label = new Int32Array(N), e = new Float32Array(N);
+  let lo = Infinity, hi = -Infinity, total = 0;
   for (let cy = 0; cy < ch; cy++) for (let cx = 0; cx < cw; cx++) {
     const i = cy * k * w + cx * k;
-    wet[cy * cw + cx] = isWet(lake[i]) ? 1 : 0;
-    e[cy * cw + cx] = elev[i];
+    if (!isWet(lake[i])) continue;
+    const c = cy * cw + cx;
+    label[c] = -1;
+    total++;
+    const v = elev[i];
+    e[c] = v;
+    if (Number.isFinite(v)) {
+      const bin = Math.round(v * 2);
+      if (bin < lo) lo = bin;
+      if (bin > hi) hi = bin;
+    }
   }
-  const label = new Int32Array(N).fill(-1), stack = new Int32Array(N), order = new Int32Array(N);
-  const surface: number[] = [];
+  if (!total) return;
+  const stack = new Int32Array(total), order = new Int32Array(total);
+  const surface: number[] = [NaN];
   // Height histogram in 0.5 m bins as a flat array over the grid's range
   // (a Map per cell was most of this function's time), cleared bin by bin.
-  let lo = Infinity, hi = -Infinity;
-  for (let i = 0; i < N; i++) if (wet[i] && Number.isFinite(e[i])) { const b = Math.round(e[i] * 2); if (b < lo) lo = b; if (b > hi) hi = b; }
   const counts = new Int32Array(Number.isFinite(lo) ? hi - lo + 3 : 1);
   const used: number[] = [];
   const binN = (bin: number) => { const j = bin - lo + 1; return j >= 0 && j < counts.length ? counts[j] : 0; };
   const minC = Math.max(4, Math.round(minCells / (k * k)));
   let on = 0;
   for (let s = 0; s < N; s++) {
-    if (label[s] !== -1 || !wet[s]) continue;
+    if (label[s] !== -1) continue;
     const id = surface.length, start = on;
     let top = 0, best = 0, bestN = 0;
     stack[top++] = s;
@@ -139,10 +151,10 @@ export function levelLakes(elev: Float32Array, lake: Uint8Array, w: number, h: n
         if (v > bestN) { bestN = v; best = bin; }
       }
       const x = c % cw;
-      if (x > 0 && label[c - 1] === -1 && wet[c - 1]) { label[c - 1] = id; stack[top++] = c - 1; }
-      if (x < cw - 1 && label[c + 1] === -1 && wet[c + 1]) { label[c + 1] = id; stack[top++] = c + 1; }
-      if (c >= cw && label[c - cw] === -1 && wet[c - cw]) { label[c - cw] = id; stack[top++] = c - cw; }
-      if (c < N - cw && label[c + cw] === -1 && wet[c + cw]) { label[c + cw] = id; stack[top++] = c + cw; }
+      if (x > 0 && label[c - 1] === -1) { label[c - 1] = id; stack[top++] = c - 1; }
+      if (x < cw - 1 && label[c + 1] === -1) { label[c + 1] = id; stack[top++] = c + 1; }
+      if (c >= cw && label[c - cw] === -1) { label[c - cw] = id; stack[top++] = c - cw; }
+      if (c < N - cw && label[c + cw] === -1) { label[c + cw] = id; stack[top++] = c + cw; }
     }
     const n = on - start;
     // (the bins either side count too: a surface right on a bin edge)
@@ -157,7 +169,7 @@ export function levelLakes(elev: Float32Array, lake: Uint8Array, w: number, h: n
     const y1 = Math.min(h, cy * k + k);
     for (let cx = 0; cx < cw; cx++) {
       const id = label[cy * cw + cx];
-      if (id < 0) continue;
+      if (!id) continue;
       const sv = surface[id];
       if (Number.isNaN(sv)) continue;
       const x1 = Math.min(w, cx * k + k);
@@ -174,8 +186,9 @@ export const LAND_FLOOR_M = -10;
 /** The water map's verdict (MAP_* in flood.ts: land, ocean, inland water; 0
  *  where no mask) on a cols × rows grid of cell centres over a lon/lat box
  *  (w s e n), row 0 north, from the zoom-z masks that get() returns. Null when
- *  no mask could be had. */
-export async function landGrid(box: [number, number, number, number], cols: number, rows: number, z: number, get: (z: number, x: number, y: number) => Promise<WaterMask | null>): Promise<Uint8Array | null> {
+ *  no mask could be had. Advance preparation requires complete coverage
+ *  and yields between strips. Visible tiles can use partial data immediately. */
+export async function landGrid(box: [number, number, number, number], cols: number, rows: number, z: number, get: (z: number, x: number, y: number) => Promise<WaterMask | null>, preparing?: () => boolean): Promise<Uint8Array | null> {
   const [w, s, e, n] = box, Z = 2 ** z;
   const fxOf = (lon: number) => ((lon + 180) / 360) * Z;
   const fyOf = (lat: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Z; };
@@ -186,11 +199,15 @@ export async function landGrid(box: [number, number, number, number], cols: numb
     const x = x0 + (k % mw), y = y0 + Math.floor(k / mw);
     return get(z, x, y).catch(() => null).then((m) => { masks[k] = m; m?.image.close(); });
   }));
-  if (!masks.some(Boolean)) return null;
+  if (!masks.some(Boolean) || (preparing && (!masks.every(Boolean) || !preparing()))) return null;
   const out = new Uint8Array(cols * rows);
   const fx = new Float64Array(cols);
   for (let c = 0; c < cols; c++) fx[c] = fxOf(w + ((c + 0.5) / cols) * (e - w));
   for (let r = 0; r < rows; r++) {
+    if (preparing && r && r % 80 === 0) {
+      await new Promise(requestAnimationFrame);
+      if (!preparing()) return null;
+    }
     const fy = fyOf(n - ((r + 0.5) / rows) * (n - s)), ty = Math.floor(fy);
     for (let c = 0; c < cols; c++) {
       const tx = Math.floor(fx[c]), m = tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1 ? masks[(ty - y0) * mw + tx - x0] : null;

@@ -49,6 +49,102 @@ On top of `f4edfc6`, [erodeLand](../src/sim/flood.ts) now tracks the last row bl
 * The separate [full desktop journey](bench/foundation/followup/land-mask.json) on the same patched base finished without a crash or page error. Twelve flight intervals exceeded 100 ms. The Wharf and return each had a 33.3 ms median, with worst flight interval 216.7 ms at the Wharf. The faster mask alone does not ensure smooth rendering.
 * Remaining work includes measuring the land counts and texture uploads separately. Keep the main-thread trace aligned to the callback preceding each gap. Severe host memory pressure was not reproduced in this comparison.
 
+### Incoming water masks at the Wharf
+
+The eastward window shift exposed three new tiles. Their elevation data was already available, but the land grid began with 1,843,200 unknown cells. That meant a second flood-guard rebuild and texture upload once water classification caught up. The new [window preparation](../src/sim/world.ts) uses only cached masks, working on one tile at a time in 80-row strips during the approach and outgoing fade. Three prepared tiles use 1.84 MB in the existing cache. Missing or incomplete inputs still take the normal path on entry. [Tests](../tests/windowLand.test.ts) cover missing data, cancellation and incoming lake levels.
+
+[Wharf measurements](bench/foundation/followup/wharf-masks.json) used separate production Chrome sessions at 960 × 600, fixed rung 4, six seconds each of Explore, ocean and Wharf using the reference placements. A temporary wrapper logged the shift, land counts following refresh, and changed rectangles returned by Scene.sendChanged for the one-byte land texture. The first pair (upload1, upload3) tested d760c0c without and with preparation. The second pair (wharf-control, wharf-final) used the patch on 1090a0d with the outgoing fade. The control disabled prepareLand in the page. Shift records give start and elapsed ms, direction, cached elevations and ready masks. Refresh records give start and elapsed ms followed by land and ocean counts.
+
+Both pairs went from two land uploads totalling 7,372,800 bytes to one of 2,580,480 bytes (65% less). Both prepared runs reached the same 2,409,782 land and 3,105,718 ocean cells at the first refresh as the controls reached at the second. These figures exclude other textures and driver overhead. **Frame stalls persist.** The integrated Wharf runs both had a 33.3 ms median and the prepared run still peaked at 216.6 ms. An earlier full journey before integrating the outgoing fade completed but peaked at 449.9 ms over the forest. Host load and arrivals varied. No reliable speedup is established.
+
+### Moving shadow maps
+
+Moving cameras forced a near shadow redraw every frame even on settings configured for two or three frames between updates. Scene now counts moving frames and can reuse the map and its projection together. [Regression tests](../tests/shadows.test.ts) check both intervals and immediate redraws after invalidation, large movements, turns, radius changes and sun shifts.
+
+[Measurements](bench/foundation/followup/near-shadows.json) used production headless Chrome 159 on a shared M5 Mac, 960 × 600, DPR 1, fixed rung 4. A temporary page probe alternated shadowEvery in order 1, 3, 3, 1 to compare forced redraws against the configured interval in the same build.
+
+| Clear Explore pan | Near redraws per 18 frames | Mean submitted triangles/frame, all passes | Total ms per pass in run order |
+| --- | --- | --- | --- |
+| Wharf (36.958, −122.017) | 18 → 7 | 7.34M → 6.14M (−16%) | 426, 375, 379, 393 |
+| UCSC (36.9968, −122.057) | 18 → 7 | 12.62M → 9.03M (−28%) | 301, 304, 302, 306 |
+
+For pan rows, n is the interval. Set distance 220, pitch 0.45, yaw 0.24 at local noon. Wait for nine loaded world tiles, no active refinement and at least 20 detail tiles, then seven seconds more. Pause simulation, reset the shadow counter and invalidate before each pass. Render at fixed wave time with camera target x offsets 0–17 m in 1 m steps, resetting renderer.info each frame.
+
+For pixel checks, freeze time and redraw reflections every frame. At offsets 10, 40 and 75 m, move two more metres and compare the reused map against a forced refresh at the same pose. At most 2 Wharf and 34 forest pixels out of 576,000 changed by more than 8 in any RGB channel. Two forced refreshes differed by zero pixels at that threshold (noise). Mean is the average largest channel difference. An earlier uncontrolled forest pair differed by about 30% with only nine detail tiles loaded. Its cause remains unresolved. These settled samples cannot rule out flicker during streaming or turns.
+
+Flight rows cover 3.5-second Skylark approaches. Here n counts frames, every gives the interval, draws counts near refreshes, mean and groupTris give triangle submissions per frame, ms lists median/p95/p99/max and stalls counts frames over 50/100 ms. Forest submissions fell from 19–20M to about 13.2M. Wharf loading varied too much for a comparison. **Stalls persist and no consistent frame-time gain is established.**
+
+### Terrain stall attribution
+
+Run `STREAM_TIMINGS=1 DESKTOP=1 node scripts/foundation-bench.mjs /tmp/flight` against the production server below. The optional wrappers record synchronous calls taking at least 3 ms as method, page start time and duration in ms. Compare starts against sample.begin + slowFrame.at. Times are inclusive, so a shift can contain lake leveling and a terrain refresh can contain elevation uploads. They include scheduling delays and do not measure GPU execution.
+
+[Measurements](bench/foundation/followup/stream-timings.json) cover Chrome 159 on the shared M5 Mac at 960 × 600, DPR 1, rung 4. Before and after use the local water-mask preparation, shadow changes and updated main. Each route row gives frame count, median/p95/p99/max ms, counts over 50/100 ms and longest observed calls. Selected shift records use leg-relative starts. A 367 ms Wharf frame gap included a 135 ms window shift (39 ms leveling lakes), 32 ms shifting the engine and 110 ms refreshing terrain. Other gaps coincided with render alone among the measured methods.
+
+Lake leveling previously read every sampled height, even on dry land. It now collects the height range while sampling water, combines visitation and component labels, and sizes traversal buffers by wet sample count. In a paused Chrome page, a temporary probe alternated old and new functions on identical input copies, four warmups then 30 timings per implementation (times arrays in that order, excluding copies).
+
+| Input | Median ms before → after | p95 ms before → after |
+| --- | --- | --- |
+| Wharf window, 2,880 × 1,920, 14,100 inland cells | 7.8 → 6.4 | 10.4 → 7.4 |
+| Dense 1,792² fixture from levelLakes.test.ts | 20.8 → 20.6 | 21.0 → 20.8 |
+
+Both output grids and 205 additional seeded grids matched byte for byte. The [edge test](../tests/levelLakes.test.ts) covers separate components, coastal exclusion and partial coarse blocks.
+
+**No route-level speedup established.** The Wharf peak rose from 367 to 417 ms and forest from 217 to 550 ms. The return peak fell from 450 to 233 ms. Host load varied and the first run overlapped a test suite. Both journeys completed without blank flight frames or crashes. In the 550 ms gap, terrainChanged took 353 ms with 269 ms before elevChanged. Next, time Engine.refreshLand directly and separate map counting, shore buffering and exposure updates under controlled load. The gap currently includes any browser scheduling delays.
+
+### Shore buffer during land refresh
+
+A forced full refresh on the prior production build spent about 18 of 27 ms at the Wharf and 16 of 23 ms near UCSC in erodeLand. It scanned every cell twice, including large uninterrupted areas. Aligned runs of four land, ocean or unmapped cells can now be read together. Whole output rows use fill when a single row blocks every column or all blockers have expired. Mixed boundaries retain the column checks. [Tests](../tests/erodeLand.test.ts) compare against a brute-force square neighborhood on aligned and unaligned maps, including partial row updates.
+
+[Paired measurements and route](bench/foundation/followup/shore-buffer.json) used local production Chrome 159 on the shared M5 Mac at 960 × 600, DPR 1, rung 4. A temporary probe paused Explore 1.8 seconds after nine loaded tiles and a nonempty land count. It ran the TypeScript sources stripped of types in the same page, swapping only erodeLand from 4c6ef99 versus this revision. A sentinel in landSeen forced a full refresh before each call. The two standalone functions and the two refreshes ran in alternating forward/reverse order, four warmups then 20 measured rounds on each 2,880 × 1,920 map at radius five. All final masks matched the production implementation byte for byte.
+
+| Location | Shore buffer median ms | Full refresh median ms | Full refresh p95 ms |
+| --- | --- | --- | --- |
+| Wharf | 19.20 → 8.05 | 28.25 → 16.65 | 49.1 → 30.8 |
+| UCSC | 16.45 → 8.10 | 25.05 → 16.50 | 31.8 → 20.7 |
+
+The full route with STREAM_TIMINGS now includes refreshLand and refreshExposure. It completed without blank flight frames or crashes under high host load. Forest peaked at 300 ms, with a 142 ms refreshLand call. No refreshExposure call reached the 3 ms recording threshold. Wharf peaked at 267 ms with a 248 ms render and no recorded shift. **The controlled result applies to full map refreshes only.** Scheduling and streaming varied too much for a frame-rate conclusion. Repeat on an idle host before attributing the remaining spikes.
+
+### Separating draw stalls from terrain work
+
+Run these against the local production server below. The first repeats the flight with individual Three.js passes timed. The second starts at the Wharf, waits for nine loaded tiles, no active refinement and at least 20 detail tiles, then gives the scene seven more seconds. It pauses the engine and uses six-second animation callback samples in this order — idle, normal pan, two pans without reflections, normal pan, idle. Paused callbacks draw nothing during idle. The pan advances yaw by 0.04 radians per second with a fixed wave clock. Pending asynchronous work may still finish.
+
+```sh
+STREAM_TIMINGS=1 DESKTOP=1 node scripts/foundation-bench.mjs /tmp/flight-passes
+SETTLED=1 DESKTOP=1 node scripts/foundation-bench.mjs /tmp/wharf-passes
+```
+
+[Measurements](bench/foundation/followup/render-passes.json) used the same 481c093 production build on the shared M5 Mac, Chrome 159, 960 × 600, DPR 1, rung 4. Each row lists frame interval median/p95/p99/max in ms, frame count, stalls above 50/100 ms, and median calls and triangles. maxMs and over50 are inclusive wall times and counts for individual methods. Only calls of at least 3 ms appear. A long renderer call can include browser scheduling or waiting for earlier GPU work. These timings cannot isolate GPU execution.
+
+| Live leg | Under high load, median / max ms | Repeat, median / max ms | Repeat observation |
+| --- | --- | --- | --- |
+| Wharf | 100 / 1,316.6 | 16.7 / 66.7 | Reflection and shadow calls each peaked near 56 ms. |
+| Forest | 16.7 / 333.4 | 16.7 / 83.4 | The gap included a shift and 62.1 ms terrain refresh, of which 49.1 ms was refreshLand. |
+| Return | 16.7 / 1,116.6 | 16.7 / 83.3 | The worst gap coincided with an 80.4 ms ground map call. |
+
+The host's one-minute load average exceeded 150 during the first run and fell below 30 during the repeat. The Wharf shift also occurred at different points along the route. The spread between these runs on unchanged code makes one-off comparisons unreliable. Even on the repeat, the long calls occurred in several passes.
+
+Both paired sessions had a 16.7 ms median and zero gaps over 50 ms across idle and drawing samples. On the repeat, temporarily disabling reflections reduced median calls from 273 to 142 and triangles from 5.38M to 2.91M. The normal pan already met the 60 Hz display limit for most frames. This result gives no reason to trade away the visible pier reflection. An earlier exploratory pan without the paired comparison did reach 100.1 ms, so the settled scene can still stall. This control does not reproduce low-altitude flight, live updates or sustained GPU saturation.
+
+Compare the [normal pan](bench/foundation/followup/wharf-pan.jpg) and [reflection diagnostic](bench/foundation/followup/wharf-no-reflection.jpg). Both show orange lines over the water at left. Their origin is unresolved. The captures are at slightly different headings. Next, profile the same terrain shift repeatedly with controlled inputs, including land counting and shore buffering separately, before changing rendering quality.
+
+### Replaying land changes
+
+The forest shift changed rows 0–1705 of 1920. Counting the old and new values for that band read 9.83 million cells, versus 5.53 million for a fresh count. Engine.refreshLand now recounts once when at least half the rows change. Smaller edits still subtract the old band and add the new one. Both paths group four identical land or ocean codes where aligned and copy only the edited rows to the snapshot. The shore buffer still uses the original band and radius. [Regression tests](../tests/landCounts.test.ts) compare counts, snapshots, sea classification and partial erosion with full scans.
+
+[Replay and live samples](bench/foundation/followup/land-counts.json) used headless Chrome 159 on the shared M5 Mac. A temporary probe on f2d84c9 captured landSeen, land, prior counts and grid dimensions at the first refresh after shiftWorld during the desktop reference journey. In a separate Chrome page it ran the old and new TypeScript methods stripped of types, restoring the previous snapshot, counts and shore mask outside the timer. The order reversed each round. Six warmups preceded 30 measured pairs per shift. The replay excludes scene callbacks, live exposure updates and GPU work. Counts agreed between versions, snapshots matched the new input, and shore masks matched full recomputation.
+
+| Shift | Counts and snapshot median ms | Shore buffer median ms | Refresh median ms | Refresh p95 ms |
+| --- | --- | --- | --- | --- |
+| Wharf | 4.60 → 2.60 | 2.30 → 2.30 | 7.55 → 5.60 | 7.90 → 5.90 |
+| Forest | 7.60 → 2.60 | 3.70 → 3.80 | 11.45 → 6.45 | 11.70 → 6.80 |
+| Return | 7.45 → 2.70 | 4.40 → 4.40 | 12.00 → 7.20 | 12.60 → 7.40 |
+
+Replay times list old then new samples, each containing total, counts with snapshot, and shore buffer in ms. Band end is exclusive. The measurements isolate repeatable CPU work. They do not explain the full 49 ms outlier in the earlier live run.
+
+With the production build at 960 × 600 and rung 4, STREAM_TIMINGS recorded a 16.7 ms median on every leg. The only interval above 50 ms was 83.2 ms near UCSC. That gap included 12.6 ms in shift and 58.1 ms in terrainChanged, of which 46.4 ms was refreshLand. The route completed without blank flight frames or crashes. **The faster isolated refresh has not eliminated the live stall.**
+
+In a separate diagnostic run, a page wrapper called the production refresh 12 times synchronously per shift, restoring the previous snapshot, counts and shore mask between calls. The first three Wharf calls took 21–25 ms, then 6.9–7.3 ms. All forest calls took 5.7–6.4 ms after that earlier repetition. This is consistent with warmup effects, but the extra calls also change scheduling and caches. Do not use that run for frame timings. Next, compare first visits across fresh browser sessions with a CPU profile before considering more changes.
+
 ### Follow-up verification
 
 Use the server commands below. The current recovery probe waits up to 60 seconds for a replacement, then checks advancing draws twice per loss. The route permits startup callbacks before the first draw but rejects empty flight frames. New commands for the desktop repeat and the fixed view follow.

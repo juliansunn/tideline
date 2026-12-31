@@ -1,0 +1,776 @@
+{
+  "version": "159.0.8154.113",
+  "results": [
+    {
+      "name": "wharf",
+      "width": 2880,
+      "height": 1920,
+      "wet": 14100,
+      "times": [
+        [
+          5.1,
+          5.2,
+          9.1,
+          9.6,
+          7.6,
+          7.5,
+          7.8,
+          7.5,
+          9.2,
+          7.8,
+          7.5,
+          7.6,
+          7.7,
+          9.6,
+          8.9,
+          9.7,
+          8.9,
+          9.6,
+          9,
+          10.4,
+          9.9,
+          10.4,
+          9.3,
+          8.9,
+          6.3,
+          6.2,
+          6.5,
+          6.3,
+          5.5,
+          5.6
+        ],
+        [
+          3.8,
+          7.2,
+          7.1,
+          6.8,
+          7.1,
+          5.5,
+          5.6,
+          6.4,
+          6.7,
+          5.5,
+          5.6,
+          5.7,
+          6.4,
+          6.1,
+          7.1,
+          6.9,
+          7.3,
+          6.7,
+          7,
+          6.7,
+          7.5,
+          7.1,
+          7.4,
+          5.6,
+          5.2,
+          4.5,
+          4.5,
+          4.6,
+          4.3,
+          4.7
+        ]
+      ]
+    },
+    {
+      "name": "dense",
+      "width": 1792,
+      "height": 1792,
+      "wet": 2327808,
+      "times": [
+        [
+          20.9,
+          20.8,
+          21,
+          20.8,
+          20.9,
+          20.9,
+          20.8,
+          21,
+          20.6,
+          21.3,
+          20.7,
+          20.9,
+          20.8,
+          20.8,
+          20.8,
+          20.7,
+          21,
+          21,
+          20.8,
+          21,
+          20.8,
+          20.8,
+          20.7,
+          20.8,
+          20.8,
+          20.7,
+          20.8,
+          20.8,
+          20.8,
+          20.8
+        ],
+        [
+          20.7,
+          20.6,
+          20.7,
+          20.5,
+          20.6,
+          20.6,
+          20.7,
+          20.4,
+          20.8,
+          20.3,
+          20.5,
+          20.6,
+          20.6,
+          20.6,
+          20.6,
+          20.8,
+          20.5,
+          20.5,
+          20.7,
+          20.7,
+          20.5,
+          20.5,
+          20.3,
+          20.3,
+          20.4,
+          20.5,
+          20.3,
+          20.7,
+          20.6,
+          20.5
+        ]
+      ]
+    }
+  ],
+  "before": [
+    {
+      "name": "explore",
+      "n": 252,
+      "ms": [
+        16.7,
+        66.6,
+        116.6,
+        183.3
+      ],
+      "stalls": [
+        14,
+        5
+      ],
+      "maxMs": {
+        "elevChanged": 82,
+        "levelWindowLakes": 22.5,
+        "render": 99.1,
+        "sendChanged": 63.4,
+        "setMask": 11.9,
+        "terrainChanged": 102.2
+      }
+    },
+    {
+      "name": "west",
+      "n": 210,
+      "ms": [
+        16.7,
+        66.7,
+        116.7,
+        116.7
+      ],
+      "stalls": [
+        14,
+        4
+      ],
+      "maxMs": {
+        "render": 122.2
+      }
+    },
+    {
+      "name": "point",
+      "n": 217,
+      "ms": [
+        33.3,
+        50,
+        83.3,
+        133.3
+      ],
+      "stalls": [
+        7,
+        1
+      ],
+      "maxMs": {
+        "render": 138.3,
+        "sendChanged": 18.4,
+        "setMask": 19.4
+      }
+    },
+    {
+      "name": "ocean",
+      "n": 177,
+      "ms": [
+        33.3,
+        83.3,
+        116.6,
+        133.4
+      ],
+      "stalls": [
+        13,
+        3
+      ],
+      "maxMs": {
+        "render": 139.9
+      }
+    },
+    {
+      "name": "wharf",
+      "n": 140,
+      "ms": [
+        33.3,
+        116.6,
+        233.4,
+        366.8
+      ],
+      "stalls": [
+        24,
+        9
+      ],
+      "maxMs": {
+        "elevChanged": 98.7,
+        "levelWindowLakes": 38.7,
+        "render": 223.3,
+        "sendChanged": 57.8,
+        "setMask": 26.2,
+        "shift": 134.8,
+        "shiftWorld": 32.2,
+        "terrainChanged": 110.9
+      },
+      "shifts": [
+        [
+          "levelWindowLakes",
+          956.9,
+          38.7
+        ],
+        [
+          "shift",
+          866.7,
+          134.8
+        ],
+        [
+          "shiftWorld",
+          1001.5,
+          32.2
+        ],
+        [
+          "elevChanged",
+          1075.5,
+          54.9
+        ],
+        [
+          "terrainChanged",
+          1034.0,
+          110
+        ],
+        [
+          "levelWindowLakes",
+          3594.2,
+          23.5
+        ],
+        [
+          "elevChanged",
+          3665.1,
+          98.7
+        ],
+        [
+          "terrainChanged",
+          3656.9,
+          110.9
+        ],
+        [
+          "levelWindowLakes",
+          3838.4,
+          28.9
+        ],
+        [
+          "elevChanged",
+          4091.0,
+          33.8
+        ],
+        [
+          "terrainChanged",
+          4087.7,
+          38
+        ]
+      ]
+    },
+    {
+      "name": "downtown",
+      "n": 285,
+      "ms": [
+        16.7,
+        50,
+        66.7,
+        83.3
+      ],
+      "stalls": [
+        9,
+        0
+      ],
+      "maxMs": {
+        "render": 45
+      }
+    },
+    {
+      "name": "forest",
+      "n": 296,
+      "ms": [
+        16.7,
+        49.9,
+        83.3,
+        216.6
+      ],
+      "stalls": [
+        8,
+        1
+      ],
+      "maxMs": {
+        "commit": 3.3,
+        "elevChanged": 55.3,
+        "levelWindowLakes": 21.8,
+        "render": 83.2,
+        "sendChanged": 49.2,
+        "setMask": 16.6,
+        "shift": 61.6,
+        "shiftWorld": 22.1,
+        "terrainChanged": 92.7
+      },
+      "shifts": [
+        [
+          "levelWindowLakes",
+          2075.7,
+          12.1
+        ],
+        [
+          "shift",
+          2036.8,
+          61.6
+        ],
+        [
+          "shiftWorld",
+          2098.4,
+          22.1
+        ],
+        [
+          "elevChanged",
+          2175.0,
+          28.2
+        ],
+        [
+          "terrainChanged",
+          2120.6,
+          92.7
+        ],
+        [
+          "levelWindowLakes",
+          4671.0,
+          10.7
+        ],
+        [
+          "levelWindowLakes",
+          4717.7,
+          14.5
+        ],
+        [
+          "levelWindowLakes",
+          4765.6,
+          21.8
+        ],
+        [
+          "elevChanged",
+          4823.4,
+          55.3
+        ],
+        [
+          "terrainChanged",
+          4815.7,
+          65.7
+        ]
+      ]
+    },
+    {
+      "name": "return",
+      "n": 156,
+      "ms": [
+        33.3,
+        66.7,
+        116.7,
+        450
+      ],
+      "stalls": [
+        16,
+        4
+      ],
+      "maxMs": {
+        "elevChanged": 25.4,
+        "render": 116.2,
+        "sendChanged": 47.2,
+        "setMask": 66.8,
+        "shift": 24.4,
+        "shiftWorld": 70.9,
+        "terrainChanged": 309.2
+      },
+      "shifts": [
+        [
+          "shift",
+          2037.2,
+          24.4
+        ],
+        [
+          "shiftWorld",
+          2061.6,
+          70.9
+        ],
+        [
+          "elevChanged",
+          2409.3,
+          25.4
+        ],
+        [
+          "terrainChanged",
+          2132.6,
+          309.2
+        ]
+      ]
+    },
+    {
+      "name": "exit",
+      "n": 304,
+      "ms": [
+        16.7,
+        33.4,
+        83.3,
+        166.6
+      ],
+      "stalls": [
+        5,
+        1
+      ],
+      "maxMs": {
+        "render": 170.6
+      }
+    }
+  ],
+  "after": [
+    {
+      "name": "explore",
+      "n": 218,
+      "ms": [
+        16.7,
+        66.7,
+        116.8,
+        200
+      ],
+      "stalls": [
+        20,
+        5
+      ],
+      "maxMs": {
+        "elevChanged": 78.9,
+        "levelWindowLakes": 29.8,
+        "render": 73.5,
+        "sendChanged": 63.5,
+        "setMask": 6.8,
+        "terrainChanged": 190.6
+      }
+    },
+    {
+      "name": "west",
+      "n": 204,
+      "ms": [
+        33.2,
+        66.7,
+        99.9,
+        133.4
+      ],
+      "stalls": [
+        16,
+        1
+      ],
+      "maxMs": {
+        "render": 127.4,
+        "sendChanged": 8.2,
+        "setMask": 15.9
+      }
+    },
+    {
+      "name": "point",
+      "n": 224,
+      "ms": [
+        33.2,
+        50,
+        83.3,
+        83.4
+      ],
+      "stalls": [
+        7,
+        0
+      ],
+      "maxMs": {
+        "render": 83.6
+      }
+    },
+    {
+      "name": "ocean",
+      "n": 215,
+      "ms": [
+        16.8,
+        50.1,
+        100,
+        100.1
+      ],
+      "stalls": [
+        12,
+        1
+      ],
+      "maxMs": {
+        "render": 108.6
+      }
+    },
+    {
+      "name": "wharf",
+      "n": 158,
+      "ms": [
+        33.3,
+        83.4,
+        200.1,
+        416.6
+      ],
+      "stalls": [
+        17,
+        5
+      ],
+      "maxMs": {
+        "elevChanged": 31.2,
+        "levelWindowLakes": 29,
+        "render": 186.3,
+        "sendChanged": 29.1,
+        "setMask": 67.6,
+        "shift": 104.2,
+        "shiftWorld": 88.7,
+        "terrainChanged": 158.7
+      },
+      "shifts": [
+        [
+          "levelWindowLakes",
+          2195.2,
+          29
+        ],
+        [
+          "shift",
+          2145.6,
+          104.2
+        ],
+        [
+          "shiftWorld",
+          2249.8,
+          88.7
+        ],
+        [
+          "elevChanged",
+          2454.6,
+          31.2
+        ],
+        [
+          "terrainChanged",
+          2339.3,
+          158.7
+        ],
+        [
+          "levelWindowLakes",
+          4638,
+          20.3
+        ],
+        [
+          "levelWindowLakes",
+          4854.2,
+          26.5
+        ],
+        [
+          "elevChanged",
+          4913,
+          25.5
+        ],
+        [
+          "terrainChanged",
+          4909.6,
+          32.8
+        ]
+      ]
+    },
+    {
+      "name": "downtown",
+      "n": 273,
+      "ms": [
+        16.7,
+        50,
+        66.8,
+        100
+      ],
+      "stalls": [
+        11,
+        0
+      ],
+      "maxMs": {
+        "render": 72
+      }
+    },
+    {
+      "name": "forest",
+      "n": 253,
+      "ms": [
+        16.7,
+        50,
+        83.4,
+        550
+      ],
+      "stalls": [
+        8,
+        1
+      ],
+      "maxMs": {
+        "elevChanged": 74,
+        "levelWindowLakes": 20.5,
+        "render": 106.4,
+        "sendChanged": 29.3,
+        "setMask": 20.6,
+        "shift": 88.6,
+        "shiftWorld": 26,
+        "terrainChanged": 353
+      },
+      "shifts": [
+        [
+          "levelWindowLakes",
+          2163.0,
+          19.2
+        ],
+        [
+          "shift",
+          2110.3,
+          88.6
+        ],
+        [
+          "shiftWorld",
+          2198.9,
+          26
+        ],
+        [
+          "elevChanged",
+          2493.5,
+          74
+        ],
+        [
+          "terrainChanged",
+          2224.9,
+          353
+        ],
+        [
+          "levelWindowLakes",
+          4813.5,
+          20.5
+        ],
+        [
+          "levelWindowLakes",
+          4915.4,
+          10.4
+        ],
+        [
+          "elevChanged",
+          4941.6,
+          35.1
+        ],
+        [
+          "terrainChanged",
+          4936.6,
+          41.9
+        ],
+        [
+          "levelWindowLakes",
+          4991.4,
+          8
+        ],
+        [
+          "elevChanged",
+          5289.3,
+          25.2
+        ],
+        [
+          "terrainChanged",
+          5286.5,
+          29.2
+        ]
+      ]
+    },
+    {
+      "name": "return",
+      "n": 199,
+      "ms": [
+        33.3,
+        50.1,
+        116.7,
+        233.2
+      ],
+      "stalls": [
+        13,
+        3
+      ],
+      "maxMs": {
+        "elevChanged": 26.7,
+        "render": 102.3,
+        "sendChanged": 38.6,
+        "setMask": 49.8,
+        "shift": 22.2,
+        "shiftWorld": 54.2,
+        "terrainChanged": 139.3
+      },
+      "shifts": [
+        [
+          "shift",
+          1955.0,
+          22.2
+        ],
+        [
+          "shiftWorld",
+          1977.2,
+          54.2
+        ],
+        [
+          "elevChanged",
+          2134.8,
+          26.7
+        ],
+        [
+          "terrainChanged",
+          2031.4,
+          139.3
+        ]
+      ]
+    },
+    {
+      "name": "exit",
+      "n": 295,
+      "ms": [
+        16.7,
+        33.4,
+        83.4,
+        116.7
+      ],
+      "stalls": [
+        6,
+        1
+      ],
+      "maxMs": {
+        "render": 105.6
+      }
+    }
+  ]
+}

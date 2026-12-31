@@ -370,8 +370,12 @@ function attachWorld(engine: Engine, world: World, on: {
     const tiles = (f: number) => (f < 1 / 3 - m || f > 2 / 3 + m ? Math.floor(f * 3) - 1 : 0);
     const di = tiles(fx);
     const dj = -tiles(fz);
-    if (!scene.readyToShift(di, dj)) return; // the tiles left behind fade out first
-    if (!world.shift(di, dj)) return;
+    // Use the margin and outgoing fade to prepare the incoming water masks.
+    if (!scene.readyToShift(di, dj) || !world.shift(di, dj)) {
+      const east = Math.floor(fx * 3) - 1, north = 1 - Math.floor(fz * 3);
+      if (east || north) void world.prepareLand(east, north);
+      return;
+    }
     engine.shiftWorld(di, dj, world.tileM, world.bbox());
     scene.setTileReady(world.tileReady(), true, [di, dj]);
     engine.terrainChanged();
