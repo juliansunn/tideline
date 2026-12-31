@@ -5,7 +5,7 @@ import { streamStartup } from '../stream/startup';
 
 import { packHeights, type Rect } from './textureEdits';
 import { TideChart } from './chart';
-import { changedRows, erodeLand, MAP_OCEAN, findOceanSeeds, flood, guardBelow, INTERTIDAL, markIntertidal, SHORE_BUFFER_M, reachMask, MAX_SWASH_M, WATER, type FloodGuard, type FloodScratch } from './flood';
+import { changedRows, countLand, erodeLand, MAP_OCEAN, findOceanSeeds, flood, guardBelow, INTERTIDAL, markIntertidal, SHORE_BUFFER_M, reachMask, MAX_SWASH_M, WATER, type FloodGuard, type FloodScratch } from './flood';
 import { shiftGrid } from './shift';
 import { bakeLight, type LightMap } from './lighting';
 import { surfFocus, type Focus } from './focus';
@@ -806,18 +806,21 @@ export class Engine {
       [y0, y1] = band;
     }
     this.landVer++;
-    // Counts: take the changed rows' old counts off, the new ones on.
-    const c = y0 === 0 && y1 === height ? { land: 0, ocean: 0 } : this.landCounts;
+    // A delta reads both maps. Once half the rows change it costs less
+    // to count the entire new map. Keep erosion limited to the dirty band.
+    let c = { land: 0, ocean: 0 };
     if (map) {
-      if (c !== this.landCounts) for (let i = 0; i < map.length; i++) { if (map[i] === 1) c.land++; else if (map[i] === MAP_OCEAN) c.ocean++; }
-      else for (let i = y0 * width; i < y1 * width; i++) {
-        const o = seen![i], v = map[i];
-        if (o === 1) c.land--; else if (o === MAP_OCEAN) c.ocean--;
-        if (v === 1) c.land++; else if (v === MAP_OCEAN) c.ocean++;
-      }
+      const start = y0 * width, end = y1 * width;
+      if (seen && 2 * (y1 - y0) < height) {
+        const old = countLand(seen.subarray(start, end));
+        const next = countLand(map.subarray(start, end));
+        c.land = this.landCounts.land + next.land - old.land;
+        c.ocean = this.landCounts.ocean + next.ocean - old.ocean;
+      } else c = countLand(map);
+      if (!seen || seen.length !== map.length) this.landSeen = map.slice();
+      else seen.set(map.subarray(start, end), start);
     }
     this.landCounts = c;
-    if (map) (this.landSeen ??= new Uint8Array(map.length)).set(map);
     const { land, ocean } = c;
     const partial = !!this.landCore && !(y0 === 0 && y1 === height);
     this.landCore = map && land ? erodeLand(map, width, height, r, partial ? this.landCore! : undefined, partial ? Math.max(0, y0 - r) : 0, partial ? Math.min(height, y1 + r) : height) : null;

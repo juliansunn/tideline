@@ -127,6 +127,24 @@ Both paired sessions had a 16.7 ms median and zero gaps over 50 ms across idle a
 
 Compare the [normal pan](bench/foundation/followup/wharf-pan.jpg) and [reflection diagnostic](bench/foundation/followup/wharf-no-reflection.jpg). Both show orange lines over the water at left. Their origin is unresolved. The captures are at slightly different headings. Next, profile the same terrain shift repeatedly with controlled inputs, including land counting and shore buffering separately, before changing rendering quality.
 
+### Replaying land changes
+
+The forest shift changed rows 0–1705 of 1920. Counting the old and new values for that band read 9.83 million cells, versus 5.53 million for a fresh count. Engine.refreshLand now recounts once when at least half the rows change. Smaller edits still subtract the old band and add the new one. Both paths group four identical land or ocean codes where aligned and copy only the edited rows to the snapshot. The shore buffer still uses the original band and radius. [Regression tests](../tests/landCounts.test.ts) compare counts, snapshots, sea classification and partial erosion with full scans.
+
+[Replay and live samples](bench/foundation/followup/land-counts.json) used headless Chrome 159 on the shared M5 Mac. A temporary probe on f2d84c9 captured landSeen, land, prior counts and grid dimensions at the first refresh after shiftWorld during the desktop reference journey. In a separate Chrome page it ran the old and new TypeScript methods stripped of types, restoring the previous snapshot, counts and shore mask outside the timer. The order reversed each round. Six warmups preceded 30 measured pairs per shift. The replay excludes scene callbacks, live exposure updates and GPU work. Counts agreed between versions, snapshots matched the new input, and shore masks matched full recomputation.
+
+| Shift | Counts and snapshot median ms | Shore buffer median ms | Refresh median ms | Refresh p95 ms |
+| --- | --- | --- | --- | --- |
+| Wharf | 4.60 → 2.60 | 2.30 → 2.30 | 7.55 → 5.60 | 7.90 → 5.90 |
+| Forest | 7.60 → 2.60 | 3.70 → 3.80 | 11.45 → 6.45 | 11.70 → 6.80 |
+| Return | 7.45 → 2.70 | 4.40 → 4.40 | 12.00 → 7.20 | 12.60 → 7.40 |
+
+Replay times list old then new samples, each containing total, counts with snapshot, and shore buffer in ms. Band end is exclusive. The measurements isolate repeatable CPU work. They do not explain the full 49 ms outlier in the earlier live run.
+
+With the production build at 960 × 600 and rung 4, STREAM_TIMINGS recorded a 16.7 ms median on every leg. The only interval above 50 ms was 83.2 ms near UCSC. That gap included 12.6 ms in shift and 58.1 ms in terrainChanged, of which 46.4 ms was refreshLand. The route completed without blank flight frames or crashes. **The faster isolated refresh has not eliminated the live stall.**
+
+In a separate diagnostic run, a page wrapper called the production refresh 12 times synchronously per shift, restoring the previous snapshot, counts and shore mask between calls. The first three Wharf calls took 21–25 ms, then 6.9–7.3 ms. All forest calls took 5.7–6.4 ms after that earlier repetition. This is consistent with warmup effects, but the extra calls also change scheduling and caches. Do not use that run for frame timings. Next, compare first visits across fresh browser sessions with a CPU profile before considering more changes.
+
 ### Follow-up verification
 
 Use the server commands below. The current recovery probe waits up to 60 seconds for a replacement, then checks advancing draws twice per loss. The route permits startup callbacks before the first draw but rejects empty flight frames. New commands for the desktop repeat and the fixed view follow.
