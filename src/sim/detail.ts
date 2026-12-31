@@ -15,7 +15,7 @@ import { depthMaterial } from './shadows';
 import { overtureTile } from './overture';
 import { coarseTrees, treeFootprint } from './treeLod';
 import { fetchCanopy } from './canopy';
-import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type BuildOutput } from './detailBuild';
+import { buildTile, decodeImage, GROUND_N, TREE_GAIN, type BuildInput, type BuildOutput, type Trees } from './detailBuild';
 import { marinaTile } from './boats/placement';
 import type { Scene } from './scene';
 import { stats } from './stats';
@@ -26,6 +26,7 @@ import { budget, lowMemory } from './budget';
 import { gpuOnly, gpuOnlyTex } from './gpuOnly';
 import { roadsWanted } from './roads';
 import { ROAD_FAR, ROAD_FS, ROAD_ORDER, ROAD_VS } from './roadSurface';
+import { NEAR_TREES_GLSL, type NearTree } from './nearTrees';
 import { hitSolids, roofOf, trunkAt, type Hit, type Solids } from './solids';
 
 const Z = 14;
@@ -724,7 +725,7 @@ void main() {
 // cover stays the same (up to 1.6×); a tree leaving shrinks away (no dither), as
 // does one under ~1.5 px across (after taking on the photo's look: FAR_LOOK),
 // and a newly arrived tile's trees grow in.
-const TREE_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}
+const TREE_VS = /* glsl */ `${COMMON}${GROUND_MAP_GLSL}${NEAR_TREES_GLSL}
 in vec3 position;
 in vec3 normal;
 in vec3 color;
@@ -775,7 +776,10 @@ void main() {
   mat2 rot = mat2(aShape.x, aShape.y, -aShape.y, aShape.x);
   // Shrinking away: the whole tree, evenly (squashing only its height left pale,
   // wrongly lit discs lying over the ground and roads).
-  vec3 p = position * vec3(aShape.z * aInst.w, aInst.w, aShape.z * aInst.w) * (grow * keep);
+  // Beside the car a detailed tree takes this one's place (nearTrees.ts).
+  vec4 own = uReflPass > 0.5 || uFade < 1.0 ? vec4(position, 1.0) : giveWay(position, color.r, dist);
+  if (own.w < 0.5) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+  vec3 p = own.xyz * vec3(aShape.z * aInst.w, aInst.w, aShape.z * aInst.w) * (grow * keep);
   p.xz = rot * p.xz;
   vec3 n = normal;
   n.xz = rot * n.xz;
@@ -784,7 +788,7 @@ void main() {
   w.y -= dot(d, d) / (2.0 * 6371000.0);
   vPos = w.xyz;
   vN = n;
-  vCol = color * aTint;
+  vCol = color * (uNearTrees.y > 0.0 ? treeTint(aTint) : aTint);
   // Local metres keep the foliage fixed while the tile origin moves.
   // The crown vertices are white before tinting, the trunk is brown.
   vCrown = vec4(position * aInst.w + aRank * 37.0, color.r);
@@ -927,6 +931,8 @@ type Tile = {
   boats?: BuildOutput['boats'];
   /** what can be flown into (solids.ts) */
   solids?: Solids | null;
+  /** its trees as built (the GPU's copies drop theirs), for the detailed ones near the car */
+  planted?: ((Trees & { bounds: [number, number, number, number] }) | null)[];
   /** metres per degree when built (the local frame can be re-centred) */
   scale: [number, number];
   /** what drew the ground at a few points when built (see groundSig) */
@@ -1400,6 +1406,7 @@ export class Detail {
       const point = new THREE.Vector2();
       for (let i = 0; i < n; i++) bounds.expandByPoint(point.set(t.aInst[i * 4], t.aInst[i * 4 + 2]));
       g.userData.canopy = bounds;
+      (tile.planted ??= [null, null])[s] = { ...t, bounds: [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y] };
       const m = this.material(TREE_VS, TREE_FS, THREE.FrontSide, this.treeR);
       treeMats.push(m);
       const mesh = new THREE.Mesh(g, m);
@@ -1462,6 +1469,27 @@ export class Detail {
   /** What stands at a local point (y as drawn): a building, a big bridge, a tree or nothing. */
   hitAt(x: number, y: number, z: number, trees = true): Hit | null {
     return this.solid(x, z, (s, px, pz, ground, treesReady) => hitSolids(s, px, y, pz, ground, this.scene.exag, trees && treesReady))[0] ?? null;
+  }
+
+  /** Every full-grown tree within r metres of a local point; kind: 0 conifer, 1 broadleaf (nearTrees.ts). */
+  nearTrees(x: number, z: number, r: number, each: (kind: number, t: NearTree) => void) {
+    const far = this.scene.farField;
+    if (!far || !this.enabled) return;
+    for (const [key, t] of this.tiles) {
+      if (!t.planted || t.treeFade < 1) continue;
+      const [tx, ty] = key.split('/').map(Number), [ox, oz] = far.toLocal(lonOf(tx), latOf(ty));
+      const kx = far.scale.x / t.scale[0], kz = far.scale.y / t.scale[1], px = (x - ox) / kx, pz = (z - oz) / kz;
+      t.planted.forEach((p, kind) => {
+        const b = p?.bounds;
+        if (!p || !b || px < b[0] - r || pz < b[1] - r || px > b[2] + r || pz > b[3] + r) return;
+        const { aInst: a, aShape: s, aTint: c, aRank } = p;
+        for (let i = 0; i < aRank.length; i++) {
+          const dx = a[i * 4] - px, dz = a[i * 4 + 2] - pz;
+          if (dx * dx + dz * dz > r * r) continue;
+          each(kind, { x: ox + a[i * 4] * kx, ground: a[i * 4 + 1], z: oz + a[i * 4 + 2] * kz, h: a[i * 4 + 3], cos: s[i * 3], sin: s[i * 3 + 1], wide: s[i * 3 + 2], r: c[i * 3], g: c[i * 3 + 1], b: c[i * 3 + 2], seed: aRank[i] });
+        }
+      });
+    }
   }
 
   /** Whether a tree's trunk stands within r metres of a local point. */

@@ -695,6 +695,7 @@ export class Scene {
       // and the rings-only one the window's tiles grow out of.
       uGDraw: { value: new THREE.Vector3(0, 0, 1) },
       // Close-up imagery levels (closeup.ts); off until a CloseUp drives them.
+      uNearTrees: { value: new THREE.Vector2() }, // where simple trees give way to detailed ones (nearTrees.ts)
       uNearGround: { value: 0 }, // street-level ground (nearGround.ts), while driving
       uClose0: { value: null },
       uClose1: { value: null },

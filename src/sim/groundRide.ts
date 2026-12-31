@@ -16,6 +16,7 @@ import { RoadIndex, type RoadHit } from './roadIndex';
 import { Spray } from './spray';
 import { StreetProps } from './streetProps';
 import { GroundCover } from './groundCover';
+import { NearTrees } from './nearTrees';
 
 export type RideKind = 'car' | 'boat';
 export type RideState = {
@@ -56,6 +57,7 @@ export class GroundRide {
   readonly spray: Spray;
   readonly props: StreetProps;
   readonly cover: GroundCover;
+  readonly trees: NearTrees;
   private kind: RideKind = 'car';
   private phase: RideState['phase'] = 'looking';
   private looked = 0;
@@ -98,6 +100,7 @@ export class GroundRide {
     this.spray = new Spray(scene);
     this.props = new StreetProps(scene);
     this.cover = new GroundCover(scene);
+    this.trees = new NearTrees(scene, this.detail);
     void loadBoatModels().then((models) => {
       if (this.disposed) return;
       this.fleet = new BoatFleet(models, scene.shared);
@@ -148,6 +151,7 @@ export class GroundRide {
     this.spray.clear();
     this.props.hide();
     this.cover.hide();
+    this.trees.hide();
     s.shared.uNearGround.value = 0;
     this.keys.clear();
     this.stick = { throttle: 0, steer: 0 };
@@ -488,6 +492,10 @@ export class GroundRide {
   render(rung: number) {
     const f = this.fleet, s = this.scene;
     if (this.phase === 'riding' && this.active && this.kind === 'car') this.cover.update(rung, this.index); else this.cover.hide();
+    if (this.phase === 'riding' && this.active) {
+      const [x, z] = s.farField!.toLocal(this.lon, this.lat);
+      this.trees.update(rung, this.view === 'driver' ? null : { x, y: this.bodyY + 1, z });
+    } else this.trees.hide();
     if (!f?.visible) return;
     const [x, z] = s.farField!.toLocal(this.lon, this.lat), w = s.waterAt(x, z), m = this.boat;
     f.level = s.level; f.exag = s.exag; f.detail = boatDetail(Math.min(rung, 2));
@@ -562,5 +570,6 @@ export class GroundRide {
     this.spray.dispose();
     this.props.dispose();
     this.cover.dispose();
+    this.trees.dispose();
   }
 }

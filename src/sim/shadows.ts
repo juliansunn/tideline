@@ -28,7 +28,8 @@ export function depthMaterial(m: THREE.Material) {
   if (!d) {
     const src = m as THREE.RawShaderMaterial;
     // Depth only: no colour written (the target's colour buffer is never read).
-    d = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: src.vertexShader, fragmentShader: DEPTH_FS, uniforms: src.uniforms, side: src.side, colorWrite: false });
+    d = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, // (Trees keep their whole simple shape as casters: nearTrees.ts.)
+      vertexShader: src.vertexShader.replace('GIVES_WAY = true', 'GIVES_WAY = false'), fragmentShader: DEPTH_FS, uniforms: src.uniforms, side: src.side, colorWrite: false });
     depthMats.set(m, d);
   }
   return d;
